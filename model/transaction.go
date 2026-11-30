@@ -162,7 +162,7 @@ func processFixedDistributions(distributions []Distribution, state *distribution
 			return errors.New("fixed amount exceeds remaining transaction amount")
 		}
 
-		state.fixedAmounts[dist.Identifier] = fixedAmountDec
+		state.fixedAmounts[dist.Identifier] = state.fixedAmounts[dist.Identifier].Add(fixedAmountDec)
 		state.fixedTotalDec = state.fixedTotalDec.Add(fixedAmountDec)
 		state.amountLeftDec = state.amountLeftDec.Sub(fixedAmountDec)
 	}
@@ -216,11 +216,11 @@ func processPercentageDistributions(distributions []Distribution, state *distrib
 
 		rawAmountDec := state.totalAmountDec.Mul(percentageDec).Div(hundredDec)
 
-		if rawAmountDec.Sign() > 0 && rawAmountDec.Cmp(minValueDec) < 0 {
-			state.percentAmounts[dist.Identifier] = decimal.Zero
-		} else {
-			state.percentAmounts[dist.Identifier] = rawAmountDec
+		shareDec := rawAmountDec
+		if shareDec.Sign() > 0 && shareDec.Cmp(minValueDec) < 0 {
+			shareDec = decimal.Zero
 		}
+		state.percentAmounts[dist.Identifier] = state.percentAmounts[dist.Identifier].Add(shareDec)
 	}
 	return nil
 }
@@ -279,7 +279,12 @@ func combineDistributions(state *distributionState) {
 	}
 
 	for id, amountDec := range state.percentAmounts {
-		state.result[id] = amountDec.BigInt()
+		pctBig := amountDec.BigInt()
+		if existing, ok := state.result[id]; ok {
+			state.result[id] = new(big.Int).Add(existing, pctBig)
+		} else {
+			state.result[id] = pctBig
+		}
 		state.amountLeftDec = state.amountLeftDec.Sub(amountDec)
 	}
 }

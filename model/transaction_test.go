@@ -323,3 +323,65 @@ func TestGetEffectiveDate(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitTransactionPrecise_AccumulatesDuplicateIdentifierShares(t *testing.T) {
+	t.Run("mixed fixed and percentage shares for same destination", func(t *testing.T) {
+		txn := Transaction{
+			TransactionID: "txn-dup-mixed",
+			Amount:        100,
+			PreciseAmount: big.NewInt(10000),
+			Precision:     100,
+			Currency:      "USD",
+			Source:        "@treasury",
+			Destinations: []Distribution{
+				{Identifier: "@alice", Distribution: "20"},
+				{Identifier: "@alice", Distribution: "30%"},
+				{Identifier: "@bob", Distribution: "left"},
+			},
+		}
+
+		legs, err := txn.SplitTransactionPrecise(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		got := map[string]*big.Int{}
+		for _, leg := range legs {
+			got[leg.Destination] = leg.PreciseAmount
+		}
+
+		if got["@alice"].Cmp(big.NewInt(5000)) != 0 || got["@bob"].Cmp(big.NewInt(5000)) != 0 {
+			t.Fatalf("expected @alice=5000 @bob=5000, got @alice=%v @bob=%v", got["@alice"], got["@bob"])
+		}
+	})
+
+	t.Run("two fixed shares for same destination", func(t *testing.T) {
+		txn := Transaction{
+			TransactionID: "txn-dup-fixed",
+			Amount:        100,
+			PreciseAmount: big.NewInt(10000),
+			Precision:     100,
+			Currency:      "USD",
+			Source:        "@treasury",
+			Destinations: []Distribution{
+				{Identifier: "@alice", Distribution: "20"},
+				{Identifier: "@alice", Distribution: "30"},
+				{Identifier: "@bob", Distribution: "left"},
+			},
+		}
+
+		legs, err := txn.SplitTransactionPrecise(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		got := map[string]*big.Int{}
+		for _, leg := range legs {
+			got[leg.Destination] = leg.PreciseAmount
+		}
+
+		if got["@alice"].Cmp(big.NewInt(5000)) != 0 || got["@bob"].Cmp(big.NewInt(5000)) != 0 {
+			t.Fatalf("expected @alice=5000 @bob=5000, got @alice=%v @bob=%v", got["@alice"], got["@bob"])
+		}
+	})
+}
