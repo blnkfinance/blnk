@@ -19,6 +19,7 @@ package files
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -147,4 +148,37 @@ func TestProcessJSON_LargeInputStreams(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, count, n)
 	assert.Equal(t, count, stored)
+}
+
+// Small CSV used by the detection tests: far below the 512-byte sniff window.
+const smallCSV = "ID,Amount,Currency,Reference,Description,Date\n" +
+	"ext-1,100.50,USD,ref-1,test row,2024-01-01T10:00:00Z\n"
+
+func TestDetectByContent_CSV(t *testing.T) {
+	// http.DetectContentType reports plain text as "text/plain; charset=utf-8".
+	got, err := DetectByContent([]byte(smallCSV))
+	require.NoError(t, err)
+	assert.Equal(t, "text/csv", got)
+}
+
+func TestDetectByContent_JSON(t *testing.T) {
+	got, err := DetectByContent([]byte(`[{"id":"ext-1","amount":1}]`))
+	require.NoError(t, err)
+	assert.Equal(t, "application/json", got)
+}
+
+// Without a known extension (or without a system mime table, as in the Debian slim
+// image) detection falls back to content sniffing on the file header.
+func TestDetectFileTypeFromTempFile_SmallCSVWithoutExtension(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "upload")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	_, err = f.WriteString(smallCSV)
+	require.NoError(t, err)
+	_, err = f.Seek(0, 0)
+	require.NoError(t, err)
+
+	got, err := detectFileTypeFromTempFile(f, "upload")
+	require.NoError(t, err)
+	assert.Equal(t, "text/csv", got)
 }
