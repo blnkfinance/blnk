@@ -262,6 +262,11 @@ func (l *Blnk) commitInflightTransaction(ctx context.Context, transactionID stri
 	defer l.releaseSingleLock(ctx, locker)
 
 	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionCommit, amount, reference); err != nil || existing != nil {
+		if err == nil {
+			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowCommit); shadowErr != nil {
+				return existing, shadowErr
+			}
+		}
 		return existing, err
 	}
 
@@ -367,9 +372,11 @@ func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *mode
 			return nil, err
 		}
 	}
-	// Settle shadows only after the main queued commitment is recorded.
+	// The main posting may have succeeded while shadow processing or its
+	// outbox write failed. Replay the idempotent shadow work using the durable
+	// child's ID and amount, without applying the main movement again.
 	if err := l.queueShadowWork(ctx, hold.TransactionID, committed, model.LineageTypeShadowCommit); err != nil {
-		logrus.WithError(err).WithField("transaction_id", hold.TransactionID).Error("failed to queue shadow commit")
+		return committed, err
 	}
 	return committed, nil
 }
@@ -588,6 +595,11 @@ func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string
 	defer l.releaseSingleLock(ctx, locker)
 
 	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionVoid, nil, reference); err != nil || existing != nil {
+		if err == nil {
+			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowVoid); shadowErr != nil {
+				return existing, shadowErr
+			}
+		}
 		return existing, err
 	}
 
