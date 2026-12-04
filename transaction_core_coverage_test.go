@@ -554,6 +554,21 @@ func TestRejectTransaction_AtomicBatchItemWaitsForTheMark(t *testing.T) {
 	b, ds := newCoreTestBlnk(t)
 	ctx := context.Background()
 
+	// Register hooks before this client can be used. Funding and posting below
+	// start background cache writes, and go-redis AddHook is not concurrency-safe.
+	// Use a separate client with no eager idle dials so even initial pool setup
+	// cannot race with hook registration. Other components keep their original
+	// unhooked client; only the batch failure mark needs fault injection.
+	originalRedis := b.redis.(*redis.Client)
+	options := *originalRedis.Options()
+	options.MinIdleConns = 0
+	markedRedis := redis.NewClient(&options)
+	hook := &failingMarkHook{}
+	markedRedis.AddHook(hook)
+	b.redis = markedRedis
+	t.Cleanup(func() { _ = originalRedis.Close() })
+	t.Cleanup(func() { hook.on.Store(false) })
+
 	funding, src := newBalancePair(t, ds)
 	recordAppliedTxn(t, b, funding.BalanceID, src.BalanceID, 100)
 	dst, refusedDst := newBalancePair(t, ds)
@@ -603,10 +618,7 @@ func TestRejectTransaction_AtomicBatchItemWaitsForTheMark(t *testing.T) {
 		return txn
 	}
 
-	hook := &failingMarkHook{}
 	hook.on.Store(true)
-	b.redis.AddHook(hook)
-	t.Cleanup(func() { hook.on.Store(false) })
 
 	_, err = b.RejectTransaction(ctx, refused(), "insufficient funds")
 	require.Error(t, err, "the item must not be rejected while its batch cannot be marked as failed")
