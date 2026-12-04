@@ -3,6 +3,7 @@ package blnk
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -157,6 +158,44 @@ func TestInflightResolveDoesNotHideInfrastructureNotFound(t *testing.T) {
 			ds.AssertExpectations(t)
 		})
 	}
+}
+
+func TestQueuedCommitReplayRepairsShadowOutboxWithoutPosting(t *testing.T) {
+	b, ds, _ := newSettlementMock(t)
+	hold := settlementHold()
+	child := &model.Transaction{
+		TransactionID: "commit", ParentTransaction: "hold", Reference: "commit_ref", Status: StatusApplied,
+		Source: "source", Destination: "destination", Currency: "USD", Precision: 100, PreciseAmount: big.NewInt(2000),
+		MetaData: map[string]interface{}{LineageFundAllocation: map[string]interface{}{}},
+	}
+	ds.On("GetTransaction", mock.Anything, "hold").Return(hold, nil).Twice()
+	ds.On("TransactionExistsByRef", mock.Anything, child.Reference).Return(true, nil).Twice()
+	ds.On("GetTransactionByRef", mock.Anything, child.Reference).Return(*child, nil).Twice()
+	ds.On("GetTransaction", mock.Anything, child.TransactionID).Return(child, nil).Twice()
+	ds.On("GetOutboxByTransactionID", mock.Anything, "hold").Return(&model.LineageOutbox{Status: model.OutboxStatusPending}, nil).Twice()
+	ds.On("GetOutboxByTransactionID", mock.Anything, "hold_commit_shadow_commit").Return((*model.LineageOutbox)(nil), nil).Twice()
+	matchWork := mock.MatchedBy(func(entry *model.LineageOutbox) bool {
+		var payload shadowWorkPayload
+		return entry.TransactionID == "hold_commit_shadow_commit" && entry.LineageType == model.LineageTypeShadowCommit &&
+			json.Unmarshal(entry.Payload, &payload) == nil && payload.ParentTransactionID == "hold" && payload.CommitID == "commit" && payload.Amount == "2000"
+	})
+	cause := errors.New("outbox unavailable")
+	ds.On("InsertLineageOutbox", mock.Anything, matchWork).Return(cause).Once()
+	ds.On("InsertLineageOutbox", mock.Anything, matchWork).Return(nil).Once()
+	payload := *child
+	payload.Status = StatusCommit
+	for i := 0; i < 2; i++ {
+		result, err := b.ProcessQueuedTransaction(context.Background(), &payload, false)
+		if i == 0 {
+			require.ErrorIs(t, err, cause, "the worker must retry when shadow work is not durable")
+			require.Nil(t, result)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Equal(t, child.TransactionID, result.TransactionID)
+	}
+	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertExpectations(t)
 }
 
 func TestRefundWorkersPropagateReadFailuresWithoutPosting(t *testing.T) {

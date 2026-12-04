@@ -696,6 +696,11 @@ func (m *MockDataSource) InsertLineageOutbox(ctx context.Context, outbox *model.
 	return args.Error(0)
 }
 
+func (m *MockDataSource) UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error {
+	args := m.Called(ctx, transactionID, payload)
+	return args.Error(0)
+}
+
 func (m *MockDataSource) ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) {
 	args := m.Called(ctx, batchSize, lockDuration)
 	if args.Get(0) == nil {

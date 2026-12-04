@@ -762,6 +762,7 @@ func (l *Blnk) processBalances(ctx context.Context, transaction *model.Transacti
 // buildTransactionExecutionWork converts an in-memory-applied transaction into the shared
 // persistence and post-commit work shape used by both single and batched execution paths.
 func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *model.Transaction, sourceBalance, destinationBalance *model.Balance) (queuedBatchPostCommitWork, bool) {
+	settlementStatus := transaction.Status
 	transaction = l.updateTransactionDetails(ctx, transaction, sourceBalance, destinationBalance)
 	if transaction.PreciseAmount != nil && transaction.PreciseAmount.Cmp(big.NewInt(0)) == 0 {
 		return queuedBatchPostCommitWork{
@@ -771,7 +772,12 @@ func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *m
 		}, true
 	}
 
-	outbox := l.prepareTransactionOutbox(ctx, transaction, sourceBalance, destinationBalance)
+	var outbox *model.LineageOutbox
+	if settlementStatus == StatusCommit || settlementStatus == StatusVoid {
+		outbox = l.prepareSettlementShadowOutbox(transaction, sourceBalance, destinationBalance, settlementStatus)
+	} else {
+		outbox = l.prepareTransactionOutbox(ctx, transaction, sourceBalance, destinationBalance)
+	}
 	clearTerminalInflightMetadata(transaction)
 
 	return queuedBatchPostCommitWork{
