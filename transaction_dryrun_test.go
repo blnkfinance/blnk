@@ -2,6 +2,7 @@ package blnk
 
 import (
 	"context"
+	"database/sql"
 	"math/big"
 	"regexp"
 	"testing"
@@ -51,12 +52,9 @@ func newPreviewTestBlnk(t *testing.T, enableQueuedChecks bool) (*Blnk, sqlmock.S
 	require.NoError(t, err)
 	dbMock.MatchExpectationsInOrder(false)
 
-	blnk, err := NewBlnk(datasource)
-	require.NoError(t, err)
-
 	redisClient, redisMock := redismock.NewClientMock()
-	blnk.redis = redisClient
-	blnk.config = cnf
+	blnk := &Blnk{datasource: datasource, redis: redisClient, config: cnf}
+	t.Cleanup(func() { _ = redisClient.Close() })
 
 	return blnk, dbMock, redisMock
 }
@@ -241,7 +239,7 @@ func TestPreviewTransactionVirtualIndicatorIsNotCreated(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version`)).
 		WithArgs("@NewRevenue", "USD").
-		WillReturnError(sqlmock.ErrCancelled)
+		WillReturnError(sql.ErrNoRows)
 	expectBalanceLite(dbMock, previewDestinationID, "USD", 0, 0, 0, 0)
 	allowLockRoundTrip(redisMock)
 
