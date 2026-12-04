@@ -41,8 +41,8 @@ type QueuedTransactionRecoveryProcessor struct {
 	pollInterval             time.Duration
 	stuckThreshold           time.Duration
 	maxRecoveryAttempts      int
-	stopCh                   chan struct{}
-	wg                       sync.WaitGroup
+	cancel                   context.CancelFunc
+	done                     chan struct{}
 	running                  bool
 	mu                       sync.Mutex
 	processQueuedTransaction func(ctx context.Context, txn *model.Transaction, hotLane bool) (transactionExecutionResult, error)
@@ -58,7 +58,6 @@ func NewQueuedTransactionRecoveryProcessor(blnk *Blnk) *QueuedTransactionRecover
 		pollInterval:             30 * time.Minute,
 		stuckThreshold:           2 * time.Hour,
 		maxRecoveryAttempts:      3,
-		stopCh:                   make(chan struct{}),
 		processQueuedTransaction: blnk.processQueuedTransaction,
 	}
 }
@@ -70,13 +69,22 @@ func (p *QueuedTransactionRecoveryProcessor) Start(ctx context.Context) {
 		p.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	p.running = true
-	p.stopCh = make(chan struct{})
+	p.cancel = cancel
+	p.done = done
 	p.mu.Unlock()
 
-	p.wg.Add(1)
 	go func() {
-		defer p.wg.Done()
+		defer func() {
+			cancel()
+			p.mu.Lock()
+			p.running = false
+			p.cancel = nil
+			close(done)
+			p.mu.Unlock()
+		}()
 		p.run(ctx)
 	}()
 
@@ -90,11 +98,13 @@ func (p *QueuedTransactionRecoveryProcessor) Stop() {
 		p.mu.Unlock()
 		return
 	}
-	p.running = false
-	close(p.stopCh)
+	cancel, done := p.cancel, p.done
+	cancel()
 	p.mu.Unlock()
 
-	p.wg.Wait()
+	// Wait for this generation only. Keeping running true until it exits
+	// prevents a concurrent Start from overlapping an in-progress recovery.
+	<-done
 	logrus.Info("Queued transaction recovery processor stopped")
 }
 
@@ -114,9 +124,6 @@ func (p *QueuedTransactionRecoveryProcessor) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			logrus.Info("Queued transaction recovery processor context cancelled")
-			return
-		case <-p.stopCh:
-			logrus.Info("Queued transaction recovery processor stop signal received")
 			return
 		case <-ticker.C:
 			p.processBatch(ctx)
@@ -147,6 +154,9 @@ func (b *Blnk) RecoverQueuedTransactions(ctx context.Context, threshold time.Dur
 
 // recoverWithThreshold loads currently stuck queued transactions and reprocesses them serially.
 func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Context, threshold time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	stuckTxns, err := p.blnk.datasource.GetStuckQueuedTransactions(ctx, threshold, p.batchSize)
 	if err != nil {
 		logrus.Errorf("failed to get stuck queued transactions: %v", err)
@@ -162,6 +172,9 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 	var recovered int
 	var failures []error
 	for _, txn := range stuckTxns {
+		if err := ctx.Err(); err != nil {
+			return recovered, errors.Join(append(failures, err)...)
+		}
 		if err := p.processStuckTransaction(ctx, txn); err != nil {
 			logrus.Errorf("failed to process stuck transaction %s: %v", txn.TransactionID, err)
 			failures = append(failures, fmt.Errorf("%s: %w", txn.TransactionID, err))
