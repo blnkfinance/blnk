@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,6 +154,37 @@ func TestInflightResolveDoesNotHideInfrastructureNotFound(t *testing.T) {
 			ds.On("GetTransaction", mock.Anything, "hold").Return((*model.Transaction)(nil), cause).Once()
 			_, err := b.resolveInflightTransaction(context.Background(), "hold")
 			require.ErrorIs(t, err, cause)
+			ds.AssertExpectations(t)
+		})
+	}
+}
+
+func TestRefundWorkersPropagateReadFailuresWithoutPosting(t *testing.T) {
+	for _, workerKind := range []string{"legacy", "queue option", "refund options"} {
+		t.Run(workerKind, func(t *testing.T) {
+			b, ds, mr := newSettlementMock(t)
+			cause := errors.New("refund original read failed")
+			ds.On("GetTransaction", mock.Anything, "original").Return((*model.Transaction)(nil), cause).Once()
+			worker := b.RefundWorker
+			if workerKind == "queue option" {
+				worker = b.RefundWorkerWithOptions(true)
+			} else if workerKind == "refund options" {
+				worker = b.RefundWorkerWithRefundOptions(RefundOptions{SkipQueue: true, Description: "reversal"})
+			}
+			jobs := make(chan *model.Transaction, 1)
+			results := make(chan BatchJobResult, 1)
+			jobs <- &model.Transaction{TransactionID: "original"}
+			close(jobs)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			worker(context.Background(), jobs, results, &wg, nil)
+			wg.Wait()
+			result := <-results
+			require.ErrorIs(t, result.Error, cause)
+			assert.Nil(t, result.Txn)
+			assert.False(t, mr.Exists("refund:original"))
+			ds.AssertNotCalled(t, "IsTransactionRefunded", mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertExpectations(t)
 		})
 	}
