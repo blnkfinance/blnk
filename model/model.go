@@ -192,10 +192,10 @@ func canProcessTransaction(transaction *Transaction, sourceBalance *Balance) err
 		// Convert overdraft limit to big.Int with precision applied using
 		// decimal arithmetic: int64(limit*precision) truncates binary-float
 		// products (0.29*100 -> 28), rejecting transactions exactly at the
-		// configured limit.
-		overdraftLimitPrecise := decimal.NewFromFloat(transaction.OverdraftLimit).
-			Mul(decimal.NewFromFloat(transaction.Precision)).Round(0).IntPart()
-		overdraftLimitBigInt := new(big.Int).SetInt64(overdraftLimitPrecise)
+		// configured limit. Keep the result as a big.Int too: a valid limit
+		// at a large precision can exceed int64 even for small major amounts.
+		overdraftLimitBigInt := decimal.NewFromFloat(transaction.OverdraftLimit).
+			Mul(decimal.NewFromFloat(transaction.Precision)).Round(0).BigInt()
 
 		// Negative of overdraft limit (as balance will be negative)
 		negativeOverdraftLimit := new(big.Int).Neg(overdraftLimitBigInt)
@@ -413,8 +413,12 @@ func convertPreciseToDecimal(transaction *Transaction) {
 	// Create decimal for precision
 	precisionDec := decimal.NewFromFloat(transaction.Precision)
 
-	// Perform division with exact decimal arithmetic
-	resultDec := preciseAmountDec.Div(precisionDec)
+	// Keep enough decimal places to retain one minor unit. The default
+	// division scale is 16, which rounds one unit at precision 1e18 to zero.
+	// For non-terminating divisions, this also keeps the rounding error below
+	// half a minor unit so the stored amount can recover the precise amount.
+	decimalPlaces := max(int32(decimal.DivisionPrecision), int32(precisionDec.NumDigits())+precisionDec.Exponent())
+	resultDec := preciseAmountDec.DivRound(precisionDec, decimalPlaces)
 
 	// Store the exact string representation
 	transaction.AmountString = resultDec.String()
