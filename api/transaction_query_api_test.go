@@ -27,7 +27,6 @@ import (
 
 	"github.com/blnkfinance/blnk"
 	model2 "github.com/blnkfinance/blnk/api/model"
-	"github.com/blnkfinance/blnk/config"
 	"github.com/blnkfinance/blnk/internal/request"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/brianvoe/gofakeit/v6"
@@ -325,14 +324,7 @@ func TestGetTransactionLineage(t *testing.T) {
 }
 
 func TestRecoverQueuedTransactions(t *testing.T) {
-	router, b, err := setupRouter()
-	if err != nil {
-		t.Fatalf("Failed to setup router: %v", err)
-	}
-	cnf, err := config.Fetch()
-	if err != nil {
-		t.Fatalf("Failed to fetch config: %v", err)
-	}
+	router, b, db := isolatedRecoveryRouter(t)
 
 	t.Run("Invalid threshold", func(t *testing.T) {
 		var response map[string]interface{}
@@ -362,7 +354,7 @@ func TestRecoverQueuedTransactions(t *testing.T) {
 		}
 		assert.Equal(t, http.StatusOK, resp.Code)
 		assert.Equal(t, "24h0m0s", response["threshold"])
-		assert.Contains(t, response, "recovered")
+		assert.Equal(t, float64(0), response["recovered"])
 	})
 
 	t.Run("Recovers backdated queued transaction", func(t *testing.T) {
@@ -400,7 +392,7 @@ func TestRecoverQueuedTransactions(t *testing.T) {
 		require.NoError(t, err, "queued transaction row was not saved")
 		require.Equal(t, blnk.StatusQueued, queuedTxn.Status)
 
-		backdateTransaction(t, cnf, queuedTxn.TransactionID, 10*time.Minute)
+		backdateTransactionInDB(t, db, queuedTxn.TransactionID, 10*time.Minute)
 
 		var response map[string]interface{}
 		recoverResp, err := SetUpTestRequest(TestRequest{
@@ -413,9 +405,19 @@ func TestRecoverQueuedTransactions(t *testing.T) {
 			t.Fatal(err)
 		}
 		assert.Equal(t, http.StatusOK, recoverResp.Code)
-		recovered, ok := response["recovered"].(float64)
-		if assert.True(t, ok, "recovered should be a number") {
-			assert.GreaterOrEqual(t, recovered, float64(1))
+		require.Equal(t, float64(1), response["recovered"])
+		children, err := b.GetDataSource().GetTransactionsByParent(context.Background(), queuedTxn.TransactionID, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, children, 1)
+		require.Equal(t, blnk.StatusApplied, children[0].Status)
+		require.Equal(t, "5000", children[0].PreciseAmount.String())
+		for _, expected := range []struct{ id, balance string }{{source.BalanceID, "-5000"}, {destination.BalanceID, "5000"}} {
+			balance, err := b.GetDataSource().GetBalanceByIDLite(expected.id)
+			require.NoError(t, err)
+			require.Equal(t, expected.balance, balance.Balance.String())
 		}
+		replay := doJSONRequest(router, "POST", "/transactions/recover?threshold=5m", nil)
+		require.Equal(t, http.StatusOK, replay.Code)
+		assert.JSONEq(t, `{"recovered":0,"threshold":"5m0s"}`, replay.Body.String())
 	})
 }

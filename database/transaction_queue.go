@@ -230,6 +230,12 @@ func (d Datasource) IsTransactionRefunded(ctx context.Context, transaction *mode
 	defer span.End()
 
 	var exists bool
+	source, destination := transaction.Destination, transaction.Source
+	if transaction.Status == "VOID" {
+		// A void reversal reopens the original reservations in their original
+		// direction. Applied-payment refunds instead reverse settled money.
+		source, destination = transaction.Source, transaction.Destination
+	}
 	err := d.Conn.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 
@@ -238,7 +244,7 @@ func (d Datasource) IsTransactionRefunded(ctx context.Context, transaction *mode
 			AND source = $2 
 			AND destination = $3
 		)
-	`, transaction.TransactionID, transaction.Destination, transaction.Source).Scan(&exists)
+	`, transaction.TransactionID, source, destination).Scan(&exists)
 	if err != nil {
 		span.RecordError(err)
 		return false, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check refund status", err)
