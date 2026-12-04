@@ -274,6 +274,26 @@ func (d Datasource) InsertLineageOutbox(ctx context.Context, outbox *model.Linea
 	return nil
 }
 
+// UpdateLineageOutboxPayload saves an allocation plan on the existing durable
+// work item before any shadow balances move. Delivery state and retry counters
+// remain unchanged; an absent row cannot safely acknowledge the saved plan.
+func (d Datasource) UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error {
+	result, err := d.Conn.ExecContext(ctx, `
+		UPDATE blnk.lineage_outbox SET payload = $1 WHERE transaction_id = $2
+	`, payload, transactionID)
+	if err != nil {
+		return fmt.Errorf("failed to save lineage allocation plan for %s: %w", transactionID, err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to confirm lineage allocation plan for %s: %w", transactionID, err)
+	}
+	if count != 1 {
+		return fmt.Errorf("expected one lineage outbox entry for %s, updated %d", transactionID, count)
+	}
+	return nil
+}
+
 // ClaimPendingOutboxEntries claims a batch of pending outbox entries for processing.
 // It uses SELECT FOR UPDATE SKIP LOCKED to allow concurrent processors.
 func (d Datasource) ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) {
@@ -449,17 +469,17 @@ func (d Datasource) HasPendingCreditOutbox(ctx context.Context, balanceID string
 }
 
 // GetPendingShadowCommitOutbox lists the shadow commit outbox entries of a parent
-// transaction that are still waiting to be processed. Their payloads hold the
-// amounts the failed commit still owes each shadow.
+// transaction that remain unfinished, including exhausted retries. Their
+// payloads reserve amounts that later commits and voids must not consume.
 func (d Datasource) GetPendingShadowCommitOutbox(ctx context.Context, parentTransactionID string) ([]model.LineageOutbox, error) {
 	rows, err := d.Conn.QueryContext(ctx, `
 		SELECT id, transaction_id, lineage_type, payload, status, attempts, max_attempts, created_at
 		FROM blnk.lineage_outbox
 		WHERE lineage_type = $1
-		  AND status IN ($2, $3)
-		  AND payload->>'parent_transaction_id' = $4
-		ORDER BY created_at ASC
-	`, model.LineageTypeShadowCommit, model.OutboxStatusPending, model.OutboxStatusProcessing, parentTransactionID)
+		  AND status IN ($2, $3, $4)
+		  AND payload->>'parent_transaction_id' = $5
+		ORDER BY created_at ASC, id ASC
+	`, model.LineageTypeShadowCommit, model.OutboxStatusPending, model.OutboxStatusProcessing, model.OutboxStatusFailed, parentTransactionID)
 	if err != nil {
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to get pending shadow commit outbox entries", err)
 	}
