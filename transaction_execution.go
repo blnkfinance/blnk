@@ -449,6 +449,10 @@ func (l *Blnk) executeTransactionPlan(ctx context.Context, plan transactionExecu
 // processQueuedTransaction routes queued work through the shared executor so the planner can
 // choose between normal queued batching, hot-lane batching, and single-transaction fallback.
 func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.Transaction, hotLane bool) (transactionExecutionResult, error) {
+	if transaction.Status == StatusCommit {
+		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
+		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
+	}
 	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
 }
 
