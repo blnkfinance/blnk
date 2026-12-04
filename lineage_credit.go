@@ -22,7 +22,6 @@ import (
 	"math/big"
 
 	"github.com/blnkfinance/blnk/model"
-	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -55,9 +54,10 @@ func (l *Blnk) processLineageCredit(ctx context.Context, txn *model.Transaction,
 	}
 
 	if err := l.upsertCreditLineageMapping(ctx, destBalance, provider, shadowBalance, aggregateBalance, identityID); err != nil {
-		logrus.Errorf("failed to create lineage mapping after shadow transaction: %v (txn: %s, provider: %s)", err, txn.TransactionID, provider)
 		span.RecordError(err)
-		// Don't return error - shadow transaction succeeded, mapping is for optimization
+		// Debits discover their providers through this mapping. Keep the outbox
+		// retryable until it exists, even if the shadow credit already committed.
+		return err
 	}
 
 	span.AddEvent("Lineage credit processed", trace.WithAttributes(
@@ -166,6 +166,27 @@ func (l *Blnk) queueShadowCreditTransaction(ctx context.Context, txn *model.Tran
 	}
 
 	_, err := l.QueueTransaction(ctx, shadowTxn)
+	if IsDuplicateReferenceError(err) {
+		prior, readErr := l.datasource.GetTransactionByRef(ctx, shadowTxn.Reference)
+		if readErr != nil {
+			return fmt.Errorf("failed to load prior shadow credit: %w", readErr)
+		}
+		wantStatus := StatusApplied
+		if txn.Inflight {
+			wantStatus = StatusInflight
+		}
+		// A prior attempt may have committed the shadow before the mapping or
+		// outbox acknowledgement failed. Only that exact durable credit makes
+		// the retry safe; an unrelated reference collision must remain an error.
+		if prior.Source != shadowTxn.Source || prior.Destination != shadowTxn.Destination ||
+			prior.Currency != shadowTxn.Currency || prior.PreciseAmount == nil ||
+			prior.PreciseAmount.Cmp(shadowTxn.PreciseAmount) != 0 || prior.Status != wantStatus ||
+			prior.MetaData["_shadow_for"] != txn.TransactionID || prior.MetaData["_provider"] != provider ||
+			prior.MetaData["_lineage_type"] != "credit" || prior.MetaData["_main_balance"] != destBalance.BalanceID {
+			return fmt.Errorf("prior shadow credit %s does not match lineage credit", shadowTxn.Reference)
+		}
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to queue shadow credit transaction: %w", err)
 	}

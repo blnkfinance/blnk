@@ -50,8 +50,10 @@ func (l *Blnk) processLineage(ctx context.Context, txn *model.Transaction, sourc
 		))
 	}
 
-	// Credit must run before debit: debit allocates from the shadow balances credit creates.
-	if validatedProvider != "" && destinationBalance != nil && destinationBalance.TrackFundLineage {
+	// A tracked source transfers its existing provider allocations through the
+	// debit path's receives. An additional provider credit would count the same
+	// incoming funds twice. Explicit credits originate outside tracked balances.
+	if (sourceBalance == nil || !sourceBalance.TrackFundLineage) && validatedProvider != "" && destinationBalance != nil && destinationBalance.TrackFundLineage {
 		if err := l.processLineageCredit(ctx, txn, destinationBalance, validatedProvider); err != nil {
 			span.RecordError(err)
 			notification.NotifyError(err)
