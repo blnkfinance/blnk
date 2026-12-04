@@ -231,15 +231,16 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 
 	if stuckTxn.Atomic {
 		if parentID, ok := stuckTxn.MetaData["QUEUED_PARENT_TRANSACTION"].(string); ok && parentID != "" {
-			siblings, err := p.blnk.datasource.GetTransactionsByParent(ctx, parentID, 100, 0)
+			// Redis markers may expire or be lost. Use durable rejection
+			// evidence, including the children of queued siblings, rather than
+			// a cached first page of the immutable QUEUED originals.
+			rejected, err := p.blnk.datasource.BatchHasRejectedTransaction(ctx, parentID)
 			if err != nil {
 				return err
 			}
-			for _, sibling := range siblings {
-				if sibling.Status == StatusRejected {
-					logrus.Infof("Skipping stuck transaction %s: sibling %s is REJECTED in atomic group", stuckTxn.TransactionID, sibling.TransactionID)
-					return nil
-				}
+			if rejected {
+				logrus.Infof("Rejecting stuck transaction %s: an atomic sibling is REJECTED", stuckTxn.TransactionID)
+				return p.rejectStuckTransaction(ctx, stuckTxn, ErrAtomicBatchFailed.Error())
 			}
 		}
 	}
