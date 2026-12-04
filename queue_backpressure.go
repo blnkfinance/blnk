@@ -139,6 +139,19 @@ func queuePendingTotal(inspector *asynq.Inspector, queueName string) (int, error
 		if errors.Is(err, asynq.ErrQueueNotFound) {
 			return 0, nil
 		}
+		// GetQueueInfo in Asynq 0.25 returns an internal not-found error
+		// without wrapping ErrQueueNotFound. Confirm absence through its
+		// public queue listing so one uninitialized shard cannot hide the
+		// backlog in other shards and turn admission control off.
+		queues, listErr := inspector.Queues()
+		if listErr == nil {
+			for _, existing := range queues {
+				if existing == queueName {
+					return 0, err
+				}
+			}
+			return 0, nil
+		}
 		return 0, err
 	}
 	return info.Pending + info.Scheduled + info.Retry, nil

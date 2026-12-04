@@ -545,6 +545,11 @@ func (l *Blnk) recordTransactionSingle(ctx context.Context, transaction *model.T
 		}
 
 		// Process the balances by applying the transaction
+		if viaQueue {
+			if err := l.consumeQueuedReservation(ctx, transaction, sourceBalance, destinationBalance); err != nil {
+				return nil, err
+			}
+		}
 		if err := l.processBalances(ctx, transaction, sourceBalance, destinationBalance); err != nil {
 			span.RecordError(err)
 			return nil, err
