@@ -209,6 +209,7 @@ func NewRedisClient(addresses []string, skipTLSVerify bool, pool ...*PoolConfig)
 	defer cancel()
 	_, err := client.Ping(ctx).Result()
 	if err != nil {
+		_ = client.Close()
 		return nil, err
 	}
 	return &Redis{addresses: addresses, client: client}, nil
