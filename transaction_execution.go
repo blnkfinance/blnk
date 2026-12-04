@@ -449,6 +449,10 @@ func (l *Blnk) executeTransactionPlan(ctx context.Context, plan transactionExecu
 // processQueuedTransaction routes queued work through the shared executor so the planner can
 // choose between normal queued batching, hot-lane batching, and single-transaction fallback.
 func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.Transaction, hotLane bool) (transactionExecutionResult, error) {
+	if transaction.Status == StatusCommit {
+		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
+		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
+	}
 	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
 }
 
@@ -545,6 +549,11 @@ func (l *Blnk) recordTransactionSingle(ctx context.Context, transaction *model.T
 		}
 
 		// Process the balances by applying the transaction
+		if viaQueue {
+			if err := l.consumeQueuedReservation(ctx, transaction, sourceBalance, destinationBalance); err != nil {
+				return nil, err
+			}
+		}
 		if err := l.processBalances(ctx, transaction, sourceBalance, destinationBalance); err != nil {
 			span.RecordError(err)
 			return nil, err
@@ -753,6 +762,7 @@ func (l *Blnk) processBalances(ctx context.Context, transaction *model.Transacti
 // buildTransactionExecutionWork converts an in-memory-applied transaction into the shared
 // persistence and post-commit work shape used by both single and batched execution paths.
 func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *model.Transaction, sourceBalance, destinationBalance *model.Balance) (queuedBatchPostCommitWork, bool) {
+	settlementStatus := transaction.Status
 	transaction = l.updateTransactionDetails(ctx, transaction, sourceBalance, destinationBalance)
 	if transaction.PreciseAmount != nil && transaction.PreciseAmount.Cmp(big.NewInt(0)) == 0 {
 		return queuedBatchPostCommitWork{
@@ -762,7 +772,12 @@ func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *m
 		}, true
 	}
 
-	outbox := l.prepareTransactionOutbox(ctx, transaction, sourceBalance, destinationBalance)
+	var outbox *model.LineageOutbox
+	if settlementStatus == StatusCommit || settlementStatus == StatusVoid {
+		outbox = l.prepareSettlementShadowOutbox(transaction, sourceBalance, destinationBalance, settlementStatus)
+	} else {
+		outbox = l.prepareTransactionOutbox(ctx, transaction, sourceBalance, destinationBalance)
+	}
 	clearTerminalInflightMetadata(transaction)
 
 	return queuedBatchPostCommitWork{

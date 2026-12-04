@@ -19,6 +19,7 @@ package blnk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -46,17 +47,7 @@ func (l *Blnk) commitShadowTransactions(ctx context.Context, parentTransactionID
 	ctx, span := tracer.Start(ctx, "CommitShadowTransactions")
 	defer span.End()
 
-	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, parentTransactionID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get shadow transactions: %w", err)
-	}
-
-	amounts, err := l.shadowCommitAmounts(ctx, parentTransactionID, commitID, shadowTxns, amount)
-	if err != nil {
-		return nil, err
-	}
-
-	return amounts, l.commitShadowAmounts(ctx, parentTransactionID, commitID, shadowTxns, amounts)
+	return l.runShadowCommit(ctx, parentTransactionID, commitID, amount, nil)
 }
 
 // shadowCommitReference is the reference of the child transaction that commits
@@ -181,9 +172,23 @@ func (l *Blnk) owedShadowCommits(ctx context.Context, parentTransactionID, commi
 	}
 
 	owed := make(map[string]*big.Int)
-	for _, entry := range entries {
+	current := len(entries)
+	for i, entry := range entries {
 		var payload shadowWorkPayload
-		if err := json.Unmarshal(entry.Payload, &payload); err != nil || len(payload.Amounts) == 0 {
+		if json.Unmarshal(entry.Payload, &payload) == nil && payload.CommitID == commitID {
+			current = i
+			break
+		}
+	}
+	for i, entry := range entries {
+		var payload shadowWorkPayload
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("failed to read pending shadow commitment: %w", err)
+		}
+		if payload.Amounts == nil && i < current {
+			return nil, fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentTransactionID)
+		}
+		if len(payload.Amounts) == 0 {
 			continue
 		}
 		if payload.CommitID == "" || payload.CommitID == commitID {
@@ -313,6 +318,22 @@ func splitShadowCommit(shadows []model.Transaction, remaining []*big.Int, amount
 func (l *Blnk) voidShadowTransactions(ctx context.Context, parentTransactionID string) error {
 	ctx, span := tracer.Start(ctx, "VoidShadowTransactions")
 	defer span.End()
+	locker, err := l.lockShadowSettlement(ctx, parentTransactionID)
+	if err != nil {
+		return err
+	}
+	defer l.releaseSingleLock(ctx, locker)
+	workID := parentTransactionID + "_" + model.LineageTypeShadowVoid
+	entry, err := l.datasource.GetOutboxByTransactionID(ctx, workID)
+	if err != nil {
+		return err
+	}
+	if entry != nil && entry.Status == model.OutboxStatusCompleted {
+		return nil
+	}
+	if err := l.requireShadowCommitsLanded(ctx, parentTransactionID); err != nil {
+		return err
+	}
 
 	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, parentTransactionID)
 	if err != nil {
@@ -324,6 +345,7 @@ func (l *Blnk) voidShadowTransactions(ctx context.Context, parentTransactionID s
 		_, err := l.VoidInflightTransaction(ctx, shadow.TransactionID)
 		if err != nil {
 			if strings.Contains(err.Error(), "already committed") ||
+				strings.Contains(err.Error(), "already been voided") ||
 				strings.Contains(err.Error(), "not in inflight status") {
 				span.AddEvent("Shadow transaction already processed, skipping", trace.WithAttributes(
 					attribute.String("shadow.id", shadow.TransactionID),
@@ -342,6 +364,9 @@ func (l *Blnk) voidShadowTransactions(ctx context.Context, parentTransactionID s
 
 	if len(failedShadows) > 0 {
 		return fmt.Errorf("failed to void %d shadow transactions: %v", len(failedShadows), failedShadows)
+	}
+	if entry != nil {
+		return l.datasource.MarkOutboxCompleted(ctx, entry.ID)
 	}
 
 	return nil
@@ -407,6 +432,74 @@ type shadowWorkPayload struct {
 	Amounts             map[string]string `json:"amounts,omitempty"`
 }
 
+// prepareSettlementShadowOutbox keeps shadow settlement recoverable even if
+// the process exits immediately after committing the main balance movement.
+// The caller persists this entry in the same database transaction as the
+// settlement. Already resolved balances avoid another eligibility lookup.
+func (l *Blnk) prepareSettlementShadowOutbox(txn *model.Transaction, source, destination *model.Balance, status string) *model.LineageOutbox {
+	if txn.ParentTransaction == "" {
+		return nil
+	}
+	if _, shadow := txn.MetaData["_lineage_type"]; shadow {
+		return nil
+	}
+	_, allocated := txn.MetaData[LineageFundAllocation]
+	needsDebit := source != nil && source.TrackFundLineage
+	needsCredit := destination != nil && destination.TrackFundLineage && l.getLineageProvider(txn) != ""
+	if !allocated && !needsDebit && !needsCredit {
+		return nil
+	}
+	kind := model.LineageTypeShadowCommit
+	if status == StatusVoid {
+		kind = model.LineageTypeShadowVoid
+	}
+	return settlementShadowWork(txn.ParentTransaction, txn, kind, nil)
+}
+
+func settlementShadowWork(parentID string, txn *model.Transaction, kind string, amounts map[string]*big.Int) *model.LineageOutbox {
+	workID := fmt.Sprintf("%s_%s", parentID, kind)
+	payload := shadowWorkPayload{ParentTransactionID: parentID}
+	if kind == model.LineageTypeShadowCommit {
+		if txn.TransactionID != "" && txn.TransactionID != parentID {
+			payload.CommitID = txn.TransactionID
+			workID = fmt.Sprintf("%s_%s_%s", parentID, txn.TransactionID, kind)
+		}
+		if amounts != nil {
+			payload.Amounts = make(map[string]string, len(amounts))
+			for id, amount := range amounts {
+				payload.Amounts[id] = amount.String()
+			}
+		} else if txn.PreciseAmount != nil {
+			payload.Amount = txn.PreciseAmount.String()
+		}
+	}
+	// The payload consists solely of strings and a map of strings.
+	encoded, _ := json.Marshal(payload)
+	return &model.LineageOutbox{TransactionID: workID, LineageType: kind, Payload: encoded, MaxAttempts: 5}
+}
+
+var errInitialLineagePending = errors.New("initial lineage processing is pending")
+
+// initialLineageReady prevents settling a partial or empty set of shadows while
+// the original credit/debit outbox is still creating them. A missing outbox is
+// allowed for legacy transactions whose lineage was processed synchronously.
+func (l *Blnk) initialLineageReady(ctx context.Context, parentTransactionID string) error {
+	entry, err := l.datasource.GetOutboxByTransactionID(ctx, parentTransactionID)
+	if err != nil {
+		return fmt.Errorf("failed to read initial lineage outbox: %w", err)
+	}
+	if entry != nil {
+		switch entry.Status {
+		case model.OutboxStatusPending, model.OutboxStatusProcessing:
+			return fmt.Errorf("%w for %s", errInitialLineagePending, parentTransactionID)
+		case model.OutboxStatusCompleted:
+		default:
+			return fmt.Errorf("initial lineage processing for %s has status %s", parentTransactionID, entry.Status)
+		}
+	}
+	return nil
+}
+
 // queueShadowWork processes shadow commit or void work synchronously first, and queues
 // to outbox for retry only if there are failures. This provides both immediate processing
 // and guaranteed delivery for failed operations.
@@ -443,12 +536,15 @@ func (l *Blnk) queueShadowWork(ctx context.Context, parentTransactionID string, 
 		commitID = txn.TransactionID
 	}
 
-	// Try to process shadows synchronously first
-	switch lineageType {
-	case model.LineageTypeShadowCommit:
-		commitAmounts, processingErr = l.commitShadowTransactions(ctx, parentTransactionID, commitID, commitAmount)
-	case model.LineageTypeShadowVoid:
-		processingErr = l.voidShadowTransactions(ctx, parentTransactionID)
+	// Try synchronously only after every initial shadow has been recorded.
+	processingErr = l.initialLineageReady(ctx, parentTransactionID)
+	if processingErr == nil {
+		switch lineageType {
+		case model.LineageTypeShadowCommit:
+			commitAmounts, processingErr = l.commitShadowTransactions(ctx, parentTransactionID, commitID, commitAmount)
+		case model.LineageTypeShadowVoid:
+			processingErr = l.voidShadowTransactions(ctx, parentTransactionID)
+		}
 	}
 
 	// If synchronous processing succeeded, we're done
@@ -463,44 +559,23 @@ func (l *Blnk) queueShadowWork(ctx context.Context, parentTransactionID string, 
 	// Synchronous processing failed - queue to outbox for retry
 	logrus.Warnf("Shadow %s failed for %s, queueing for retry: %v", lineageType, parentTransactionID, processingErr)
 
-	// Create outbox entry for shadow work retry
-	// Use a distinct ID to avoid conflict with regular lineage entries for same transaction
-	shadowWorkID := fmt.Sprintf("%s_%s", parentTransactionID, lineageType)
-	payload := shadowWorkPayload{ParentTransactionID: parentTransactionID}
-	if lineageType == model.LineageTypeShadowCommit {
-		// Each partial commit of a parent needs its own retry entry, keyed on the
-		// commit row that finalizeCommitment assigned to txn.
-		if commitID != "" {
-			shadowWorkID = fmt.Sprintf("%s_%s_%s", parentTransactionID, commitID, lineageType)
-		}
-		payload.CommitID = commitID
-		if commitAmounts != nil {
-			payload.Amounts = make(map[string]string, len(commitAmounts))
-			for id, value := range commitAmounts {
-				payload.Amounts[id] = value.String()
-			}
-		} else if commitAmount != nil {
-			payload.Amount = commitAmount.String()
-		}
-	}
-	payloadBytes, err := json.Marshal(payload)
+	outbox := settlementShadowWork(parentTransactionID, txn, lineageType, commitAmounts)
+	// New settlements persist this work with their main balance movement.
+	// Legacy rows may still need a retry entry, but must not duplicate or
+	// overwrite an entry the worker already owns.
+	existing, err := l.datasource.GetOutboxByTransactionID(ctx, outbox.TransactionID)
 	if err != nil {
-		span.RecordError(err)
-		logrus.Errorf("failed to marshal shadow work payload: %v", err)
-		return processingErr
+		return fmt.Errorf("failed to check shadow recovery work: %w", err)
 	}
-	outbox := &model.LineageOutbox{
-		TransactionID: shadowWorkID,
-		LineageType:   lineageType,
-		Payload:       payloadBytes,
-		MaxAttempts:   5,
+	if existing != nil {
+		if existing.Status == model.OutboxStatusFailed {
+			return processingErr
+		}
+		return nil
 	}
-
 	if err := l.datasource.InsertLineageOutbox(ctx, outbox); err != nil {
 		span.RecordError(err)
-		// Log but don't fail - the original error is more important
-		logrus.Errorf("failed to queue shadow work for retry: %v", err)
-		return processingErr
+		return errors.Join(processingErr, fmt.Errorf("failed to persist shadow recovery work: %w", err))
 	}
 
 	span.AddEvent("Shadow work queued for retry via outbox", trace.WithAttributes(
@@ -509,6 +584,5 @@ func (l *Blnk) queueShadowWork(ctx context.Context, parentTransactionID string, 
 		attribute.String("original.error", processingErr.Error()),
 	))
 
-	// Return original error since processing failed
-	return processingErr
+	return nil
 }

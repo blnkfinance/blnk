@@ -23,7 +23,6 @@ import (
 
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
-	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -43,8 +42,7 @@ func (l *Blnk) processLineageDebit(ctx context.Context, txn *model.Transaction, 
 		// If so, retry later after those credits are processed
 		hasPending, err := l.datasource.HasPendingCreditOutbox(ctx, sourceBalance.BalanceID)
 		if err != nil {
-			logrus.Warnf("failed to check pending credit outbox for balance %s: %v", sourceBalance.BalanceID, err)
-			return nil
+			return fmt.Errorf("failed to check pending credit outbox for balance %s: %w", sourceBalance.BalanceID, err)
 		}
 		if hasPending {
 			return fmt.Errorf("pending credit outbox entries exist for balance %s, retry later", sourceBalance.BalanceID)
@@ -64,12 +62,11 @@ func (l *Blnk) processLineageDebit(ctx context.Context, txn *model.Transaction, 
 	if destinationBalance != nil && destinationBalance.TrackFundLineage && destinationBalance.IdentityID != "" {
 		destLineageBalances, err = l.prepareDestinationLineageBalances(ctx, mappings, destinationBalance)
 		if err != nil {
-			logrus.Warnf("failed to prepare destination lineage balances: %v", err)
-		} else {
-			for _, info := range destLineageBalances {
-				lockKeys = append(lockKeys, info.shadowBalance.BalanceID)
-				lockKeys = append(lockKeys, info.aggregateBalance.BalanceID)
-			}
+			return fmt.Errorf("failed to prepare destination lineage balances: %w", err)
+		}
+		for _, info := range destLineageBalances {
+			lockKeys = append(lockKeys, info.shadowBalance.BalanceID)
+			lockKeys = append(lockKeys, info.aggregateBalance.BalanceID)
 		}
 	}
 
@@ -80,20 +77,40 @@ func (l *Blnk) processLineageDebit(ctx context.Context, txn *model.Transaction, 
 	}
 	defer l.releaseLock(ctx, locker)
 
-	sources, err := l.getLineageSources(ctx, mappings)
-	if err != nil {
-		return fmt.Errorf("failed to get lineage sources: %w", err)
-	}
-
-	remaining, err := l.remainingDebitAmount(ctx, txn, mappings)
+	priorAllocations, remaining, err := l.priorLineageReleases(ctx, txn, mappings)
 	if err != nil {
 		return err
 	}
+
+	// A release and its destination receive are separate database commits.
+	// Repair the receive (and mapping) from the persisted release amount before
+	// deciding whether this debit has any funds left to release.
+	releasedShadows := make(map[string]bool, len(priorAllocations))
+	for _, alloc := range priorAllocations {
+		releasedShadows[alloc.BalanceID] = true
+		mapping := l.findMappingByShadowID(mappings, alloc.BalanceID)
+		if err := l.processDestinationLineage(ctx, txn, alloc, mapping, sourceBalance, destinationBalance, destLineageBalances); err != nil {
+			return fmt.Errorf("failed to repair destination lineage: %w", err)
+		}
+	}
 	if remaining.Sign() <= 0 {
-		span.AddEvent("Lineage debit already fully processed; nothing to allocate")
+		l.updateFundAllocationMetadata(ctx, txn, priorAllocations, mappings)
+		span.AddEvent("Lineage debit already fully released; destination lineage repaired")
 		return nil
 	}
 
+	// Each provider has one stable release reference. Exclude providers already
+	// released, including those with funds left after a proportional allocation.
+	pendingMappings := make([]model.LineageMapping, 0, len(mappings))
+	for _, mapping := range mappings {
+		if !releasedShadows[mapping.ShadowBalanceID] {
+			pendingMappings = append(pendingMappings, mapping)
+		}
+	}
+	sources, err := l.getLineageSources(ctx, pendingMappings)
+	if err != nil {
+		return fmt.Errorf("failed to get lineage sources: %w", err)
+	}
 	allocations := l.calculateAllocation(sources, remaining, sourceBalance.AllocationStrategy)
 
 	sourceAggBalance, err := l.getSourceAggregateBalance(ctx, sourceBalance)
@@ -104,7 +121,7 @@ func (l *Blnk) processLineageDebit(ctx context.Context, txn *model.Transaction, 
 	if err := l.processAllocations(ctx, txn, allocations, mappings, sourceBalance, destinationBalance, sourceAggBalance, destLineageBalances); err != nil {
 		return err
 	}
-	l.updateFundAllocationMetadata(ctx, txn, allocations, mappings)
+	l.updateFundAllocationMetadata(ctx, txn, append(priorAllocations, allocations...), mappings)
 
 	span.AddEvent("Lineage debit processed", trace.WithAttributes(attribute.Int("allocations", len(allocations))))
 	return nil
@@ -124,23 +141,58 @@ func receiveReference(parentRef, provider string) string {
 // remainingDebitAmount returns the original debit amount minus any releases
 // already persisted for this transaction's providers.
 func (l *Blnk) remainingDebitAmount(ctx context.Context, txn *model.Transaction, mappings []model.LineageMapping) (*big.Int, error) {
+	_, remaining, err := l.priorLineageReleases(ctx, txn, mappings)
+	return remaining, err
+}
+
+// priorLineageReleases returns durable provider allocations so retries can
+// finish their receives without reallocating or releasing the same funds again.
+func (l *Blnk) priorLineageReleases(ctx context.Context, txn *model.Transaction, mappings []model.LineageMapping) ([]Allocation, *big.Int, error) {
+	var allocations []Allocation
 	released := big.NewInt(0)
 	for _, m := range mappings {
 		ref := releaseReference(txn.Reference, m.Provider)
 		exists, err := l.datasource.TransactionExistsByRef(ctx, ref)
 		if err != nil {
-			return nil, fmt.Errorf("failed to check release idempotency: %w", err)
+			return nil, nil, fmt.Errorf("failed to check release idempotency: %w", err)
 		}
 		if !exists {
 			continue
 		}
 		prior, err := l.datasource.GetTransactionByRef(ctx, ref)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load prior release %s: %w", ref, err)
+			return nil, nil, fmt.Errorf("failed to load prior release %s: %w", ref, err)
+		}
+		if prior.PreciseAmount == nil || prior.PreciseAmount.Sign() <= 0 {
+			return nil, nil, fmt.Errorf("invalid amount in prior release %s", ref)
+		}
+		if prior.Status != StatusApplied && prior.Status != StatusInflight && prior.Status != StatusCommit {
+			return nil, nil, fmt.Errorf("prior release %s has not been applied: %s", ref, prior.Status)
+		}
+		if err := validateLineageReleaseIdentity(&prior, txn, &m); err != nil {
+			return nil, nil, err
 		}
 		released.Add(released, prior.PreciseAmount)
+		allocations = append(allocations, Allocation{BalanceID: m.ShadowBalanceID, Amount: new(big.Int).Set(prior.PreciseAmount)})
 	}
-	return new(big.Int).Sub(txn.PreciseAmount, released), nil
+	remaining := new(big.Int).Sub(txn.PreciseAmount, released)
+	if remaining.Sign() < 0 {
+		return nil, nil, fmt.Errorf("prior lineage releases exceed debit amount for %s", txn.Reference)
+	}
+	return allocations, remaining, nil
+}
+
+// A reference collision alone does not prove this debit released its funds.
+// Verify the persisted movement and lineage metadata before counting its amount
+// or using it to repair a destination receive.
+func validateLineageReleaseIdentity(prior, txn *model.Transaction, mapping *model.LineageMapping) error {
+	if prior.Source != mapping.AggregateBalanceID || prior.Destination != mapping.ShadowBalanceID ||
+		prior.Currency != txn.Currency || prior.MetaData["_shadow_for"] != txn.TransactionID ||
+		prior.MetaData["_provider"] != mapping.Provider || prior.MetaData["_lineage_type"] != "release" ||
+		prior.MetaData["_main_balance"] != mapping.BalanceID {
+		return fmt.Errorf("prior release for provider %s does not match lineage debit", mapping.Provider)
+	}
+	return nil
 }
 
 // prepareDestinationLineageBalances pre-creates destination shadow and aggregate balances for all providers.
@@ -253,10 +305,23 @@ func (l *Blnk) processAllocations(ctx context.Context, txn *model.Transaction, a
 			return fmt.Errorf("failed to check release idempotency: %w", err)
 		}
 		if exists {
-			continue
-		}
-
-		if err := l.queueReleaseTransaction(ctx, txn, alloc, mapping, sourceBalance, sourceAggBalance); err != nil {
+			prior, err := l.datasource.GetTransactionByRef(ctx, releaseReference(txn.Reference, mapping.Provider))
+			if err != nil {
+				return fmt.Errorf("failed to load prior release: %w", err)
+			}
+			if prior.PreciseAmount == nil || prior.PreciseAmount.Sign() <= 0 {
+				return fmt.Errorf("invalid amount in prior release for provider %s", mapping.Provider)
+			}
+			if prior.Status != StatusApplied && prior.Status != StatusInflight && prior.Status != StatusCommit {
+				return fmt.Errorf("prior release for provider %s has not been applied", mapping.Provider)
+			}
+			if prior.PreciseAmount.Cmp(alloc.Amount) != 0 {
+				return fmt.Errorf("prior release amount changed for provider %s; retry lineage debit", mapping.Provider)
+			}
+			if err := validateLineageReleaseIdentity(&prior, txn, mapping); err != nil {
+				return err
+			}
+		} else if err := l.queueReleaseTransaction(ctx, txn, alloc, mapping, sourceBalance, sourceAggBalance); err != nil {
 			return fmt.Errorf("failed to queue release transaction: %w", err)
 		}
 
@@ -326,12 +391,12 @@ func (l *Blnk) processDestinationLineage(ctx context.Context, txn *model.Transac
 
 	// Use pre-created destination balances (locks already held by caller)
 	if destLineageBalances == nil {
-		return nil
+		return fmt.Errorf("destination lineage balances were not prepared")
 	}
 
 	destInfo, ok := destLineageBalances[mapping.Provider]
 	if !ok || destInfo == nil {
-		return nil
+		return fmt.Errorf("destination lineage balances missing for provider %s", mapping.Provider)
 	}
 
 	destShadowBalance := destInfo.shadowBalance
@@ -427,6 +492,21 @@ func (l *Blnk) queueReceiveTransaction(ctx context.Context, txn *model.Transacti
 	}
 
 	_, err := l.QueueTransaction(ctx, receiveTxn)
+	if IsDuplicateReferenceError(err) {
+		prior, readErr := l.datasource.GetTransactionByRef(ctx, receiveTxn.Reference)
+		if readErr != nil {
+			return fmt.Errorf("failed to load prior receive: %w", readErr)
+		}
+		// Only the matching durable receive satisfies this retry. A collision
+		// with an unrelated or rejected transaction must not complete the outbox.
+		if prior.Source != receiveTxn.Source || prior.Destination != receiveTxn.Destination ||
+			prior.Currency != receiveTxn.Currency || prior.PreciseAmount == nil ||
+			prior.PreciseAmount.Cmp(alloc.Amount) != 0 || prior.MetaData["_shadow_for"] != txn.TransactionID ||
+			(prior.Status != StatusApplied && prior.Status != StatusInflight && prior.Status != StatusCommit) {
+			return fmt.Errorf("prior receive %s does not match lineage allocation", receiveTxn.Reference)
+		}
+		return nil
+	}
 	return err
 }
 

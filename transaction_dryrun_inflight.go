@@ -50,7 +50,7 @@ func (l *Blnk) PreviewInflightAction(ctx context.Context, txID, action string, a
 		// and over-limit amounts get further down. Only a genuinely missing
 		// id, or an infrastructure failure, stays a hard error.
 		switch classifyInflightError(err) {
-		case "ALREADY_VOIDED", "NOT_INFLIGHT":
+		case "ALREADY_VOIDED", "NOT_INFLIGHT", "PENDING":
 			status := StatusApplied
 			if action == InflightActionVoid {
 				status = StatusVoid
@@ -115,7 +115,12 @@ func (l *Blnk) PreviewInflightAction(ctx context.Context, txID, action string, a
 			continue
 		}
 
+		sourceBefore, destinationBefore := source.balance.Clone(), destination.balance.Clone()
 		if applyErr := l.processBalances(ctx, settlement, source.balance, destination.balance); applyErr != nil {
+			// A real settlement persists both sides atomically. A destination
+			// failure must not leave the attempted source debit in this working
+			// snapshot or affect subsequent legs.
+			source.balance, destination.balance = sourceBefore, destinationBefore
 			preview.WouldApply = false
 			legErrors = append(legErrors, applyErr)
 			continue
@@ -216,6 +221,12 @@ func (l *Blnk) inflightLegsForPreview(ctx context.Context, txID string) ([]*mode
 // refuses exactly what a real one would: an already-settled hold, or an amount
 // beyond what remains.
 func (l *Blnk) buildInflightSettlementForPreview(ctx context.Context, leg *model.Transaction, action string, amount *big.Int) (*model.Transaction, error) {
+	if leg.Status == StatusQueued {
+		return nil, fmt.Errorf("%w: %s", ErrInflightPending, leg.TransactionID)
+	}
+	if err := l.validateInflightTransaction(ctx, leg); err != nil {
+		return nil, err
+	}
 	// Work on a copy: validateAndUpdateAmount writes the settled amount onto
 	// the transaction it is given.
 	settlement := leg.Clone()

@@ -1424,8 +1424,7 @@ func TestQueueShadowWork_eligibilityAndParentID(t *testing.T) {
 	})
 
 	t.Run("destination lookup error still queries shadows by original parent ID", func(t *testing.T) {
-		mockDS := new(mocks.MockDataSource)
-		blnkInstance := &Blnk{datasource: mockDS}
+		blnkInstance, mockDS, _ := newSettlementMock(t)
 
 		txn := &model.Transaction{
 			TransactionID: "txn_child_commit_row",
@@ -1437,6 +1436,8 @@ func TestQueueShadowWork_eligibilityAndParentID(t *testing.T) {
 		}
 
 		mockDS.On("GetBalanceByIDLite", "bln_dest").Return((*model.Balance)(nil), fmt.Errorf("db timeout"))
+		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID).Return((*model.LineageOutbox)(nil), nil)
+		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID+"_txn_child_commit_row_shadow_commit").Return((*model.LineageOutbox)(nil), nil).Maybe()
 		mockDS.On("GetTransactionsByShadowFor", mock.Anything, parentInflightID).Return([]model.Transaction{}, nil)
 
 		err := blnkInstance.queueShadowWork(ctx, parentInflightID, txn, model.LineageTypeShadowCommit)
@@ -1445,8 +1446,7 @@ func TestQueueShadowWork_eligibilityAndParentID(t *testing.T) {
 	})
 
 	t.Run("fund allocation queries shadows by original parent ID not child row", func(t *testing.T) {
-		mockDS := new(mocks.MockDataSource)
-		blnkInstance := &Blnk{datasource: mockDS}
+		blnkInstance, mockDS, _ := newSettlementMock(t)
 
 		txn := &model.Transaction{
 			TransactionID: "txn_child_commit_row",
@@ -1461,6 +1461,9 @@ func TestQueueShadowWork_eligibilityAndParentID(t *testing.T) {
 
 		mockDS.On("GetTransactionsByShadowFor", mock.Anything, parentInflightID).Return([]model.Transaction{}, nil)
 
+		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID).Return((*model.LineageOutbox)(nil), nil)
+		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID+"_shadow_void").Return((*model.LineageOutbox)(nil), nil).Maybe()
+		mockDS.On("GetPendingShadowCommitOutbox", mock.Anything, parentInflightID).Return([]model.LineageOutbox{}, nil)
 		err := blnkInstance.queueShadowWork(ctx, parentInflightID, txn, model.LineageTypeShadowVoid)
 		require.NoError(t, err)
 		mockDS.AssertExpectations(t)
@@ -1511,18 +1514,13 @@ func TestProcessLineageFromOutbox(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("Handles missing source balance gracefully", func(t *testing.T) {
+	t.Run("Propagates source balance read failures for retry", func(t *testing.T) {
 		mockDS := new(mocks.MockDataSource)
 
 		txn := &model.Transaction{
 			TransactionID: "txn_123",
 			PreciseAmount: big.NewInt(10000),
 			MetaData:      map[string]interface{}{},
-		}
-
-		destBalance := &model.Balance{
-			BalanceID:        "bln_dest",
-			TrackFundLineage: false,
 		}
 
 		entry := model.LineageOutbox{
@@ -1535,13 +1533,12 @@ func TestProcessLineageFromOutbox(t *testing.T) {
 
 		mockDS.On("GetTransaction", mock.Anything, "txn_123").Return(txn, nil)
 		mockDS.On("GetBalanceByIDLite", "bln_missing").Return((*model.Balance)(nil), assert.AnError)
-		mockDS.On("GetBalanceByIDLite", "bln_dest").Return(destBalance, nil)
 
 		blnkInstance := &Blnk{datasource: mockDS}
 
-		// Should not return error - just logs warning and continues
 		err := blnkInstance.ProcessLineageFromOutbox(ctx, entry)
-		assert.NoError(t, err)
+		assert.ErrorIs(t, err, assert.AnError)
+		mockDS.AssertExpectations(t)
 	})
 
 	t.Run("Propagates processing errors so the outbox worker can retry", func(t *testing.T) {
@@ -1592,10 +1589,14 @@ func TestProcessLineageFromOutbox(t *testing.T) {
 func TestRemainingDebitAmount(t *testing.T) {
 	ctx := context.Background()
 	mappings := []model.LineageMapping{
-		{Provider: "p1", ShadowBalanceID: "shadow_p1"},
-		{Provider: "p2", ShadowBalanceID: "shadow_p2"},
+		{BalanceID: "main", Provider: "p1", ShadowBalanceID: "shadow_p1", AggregateBalanceID: "aggregate"},
+		{BalanceID: "main", Provider: "p2", ShadowBalanceID: "shadow_p2", AggregateBalanceID: "aggregate"},
 	}
-	txn := &model.Transaction{Reference: "ref1", PreciseAmount: big.NewInt(10000)}
+	txn := &model.Transaction{TransactionID: "parent", Reference: "ref1", Currency: "USD", PreciseAmount: big.NewInt(10000)}
+	priorRelease := func(provider string, amount int64) model.Transaction {
+		return model.Transaction{Source: "aggregate", Destination: "shadow_" + provider, Currency: "USD", PreciseAmount: big.NewInt(amount), Status: StatusApplied,
+			MetaData: map[string]interface{}{"_shadow_for": "parent", "_provider": provider, "_lineage_type": "release", "_main_balance": "main"}}
+	}
 
 	refP1 := releaseReference(txn.Reference, "p1")
 	refP2 := releaseReference(txn.Reference, "p2")
@@ -1616,9 +1617,9 @@ func TestRemainingDebitAmount(t *testing.T) {
 		mockDS.On("TransactionExistsByRef", mock.Anything, refP1).Return(true, nil)
 		mockDS.On("TransactionExistsByRef", mock.Anything, refP2).Return(true, nil)
 		mockDS.On("GetTransactionByRef", mock.Anything, refP1).
-			Return(model.Transaction{PreciseAmount: big.NewInt(6000)}, nil)
+			Return(priorRelease("p1", 6000), nil)
 		mockDS.On("GetTransactionByRef", mock.Anything, refP2).
-			Return(model.Transaction{PreciseAmount: big.NewInt(4000)}, nil)
+			Return(priorRelease("p2", 4000), nil)
 
 		b := &Blnk{datasource: mockDS}
 		remaining, err := b.remainingDebitAmount(ctx, txn, mappings)
@@ -1631,7 +1632,7 @@ func TestRemainingDebitAmount(t *testing.T) {
 		mockDS.On("TransactionExistsByRef", mock.Anything, refP1).Return(true, nil)
 		mockDS.On("TransactionExistsByRef", mock.Anything, refP2).Return(false, nil)
 		mockDS.On("GetTransactionByRef", mock.Anything, refP1).
-			Return(model.Transaction{PreciseAmount: big.NewInt(4000)}, nil)
+			Return(priorRelease("p1", 4000), nil)
 
 		b := &Blnk{datasource: mockDS}
 		remaining, err := b.remainingDebitAmount(ctx, txn, mappings)
@@ -2093,8 +2094,7 @@ func TestCommitShadowAmounts(t *testing.T) {
 
 func TestProcessLineageFromOutbox_shadowCommitAmounts(t *testing.T) {
 	ctx := context.Background()
-	mockDS := new(mocks.MockDataSource)
-	blnkInstance := &Blnk{datasource: mockDS}
+	blnkInstance, mockDS, _ := newSettlementMock(t)
 
 	shadows := []model.Transaction{
 		shadowWithStatus("pot15", StatusInflight, "release", "a", 15),
@@ -2102,13 +2102,18 @@ func TestProcessLineageFromOutbox_shadowCommitAmounts(t *testing.T) {
 	}
 	mockDS.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return(shadows, nil)
 
+	mockDS.On("GetOutboxByTransactionID", mock.Anything, "parent").Return((*model.LineageOutbox)(nil), nil)
+
 	// The retry commits only the shadows listed in the payload, by the stored
 	// amount, without recomputing from the shadows' current committed totals.
 	entry := model.LineageOutbox{
+		ID:            77,
 		TransactionID: "parent_commit1_shadow_commit",
 		LineageType:   model.LineageTypeShadowCommit,
 		Payload:       []byte(`{"parent_transaction_id":"parent","commit_id":"commit1","amounts":{"pot15":"0"}}`),
 	}
+	mockDS.On("GetOutboxByTransactionID", mock.Anything, entry.TransactionID).Return(&entry, nil).Once()
+	mockDS.On("MarkOutboxCompleted", mock.Anything, entry.ID).Return(nil).Once()
 
 	require.NoError(t, blnkInstance.ProcessLineageFromOutbox(ctx, entry))
 	mockDS.AssertNotCalled(t, "GetTotalCommittedTransactions", mock.Anything, mock.Anything)

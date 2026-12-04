@@ -169,8 +169,10 @@ func TestManyToOneReconciliationUsesUploadID(t *testing.T) {
 
 	mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload123", "reference", 100000, int64(0)).
 		Return(groupedExternalTxns, nil).Once()
+	// Once every internal transaction matches, cancellation may stop the
+	// producer before it prefetches the next page. Both schedules are valid.
 	mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload123", "reference", 100000, int64(100000)).
-		Return(emptyGroup, nil).Once()
+		Return(emptyGroup, nil).Maybe()
 
 	matchingRules := []model.MatchingRule{
 		{

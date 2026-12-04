@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"embed"
+	"errors"
 	"net/http"
 	"time"
 
@@ -75,6 +76,7 @@ func initializeRedisClients(config *config.Configuration) (redis.UniversalClient
 
 	connOpt, err := redis_db.NewConnOpt(config.Redis.Dns, config.Redis.SkipTLSVerify, pool)
 	if err != nil {
+		_ = redisClient.Client().Close()
 		return nil, nil, err
 	}
 	asynqClient := asynq.NewClient(connOpt)
@@ -166,10 +168,20 @@ func NewBlnk(db database.IDataSource) (*Blnk, error) {
 
 // Close properly closes all connections and resources used by the Blnk instance.
 func (b *Blnk) Close() error {
-	if b.asynqClient != nil {
-		return b.asynqClient.Close()
+	var closeErrors []error
+	if b.queue != nil && b.queue.Inspector != nil {
+		closeErrors = append(closeErrors, b.queue.Inspector.Close())
 	}
-	return nil
+	if b.asynqClient != nil {
+		closeErrors = append(closeErrors, b.asynqClient.Close())
+	}
+	if b.redis != nil {
+		closeErrors = append(closeErrors, b.redis.Close())
+	}
+	if b.httpClient != nil {
+		b.httpClient.CloseIdleConnections()
+	}
+	return errors.Join(closeErrors...)
 }
 
 // Config returns the cached configuration for the Blnk instance.

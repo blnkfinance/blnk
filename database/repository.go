@@ -69,6 +69,8 @@ type transaction interface {
 	GetTransactionsByCriteria(ctx context.Context, minAmount, maxAmount *float64, currency *string, minDate, maxDate *time.Time, limit int, offset int64) ([]*model.Transaction, error)
 	GetTransactionsByShadowFor(ctx context.Context, parentTransactionID string) ([]model.Transaction, error)              // Retrieves shadow transactions by parent transaction ID
 	GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, batchSize int) ([]*model.Transaction, error) // Retrieves stuck QUEUED transactions with no child
+	BatchHasRejectedTransaction(ctx context.Context, batchID string) (bool, error)                                        // Reads durable atomic batch failure state without cache
+	GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error)                     // Reads an unprocessed queued original without cached parent pages
 	QueuedTransactionHasChild(ctx context.Context, transactionID string) (bool, error)
 	GetQueuedTransactionsForCoalescing(ctx context.Context, source, destination, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error)
 	GetQueuedTransactionsForSourceCoalescing(ctx context.Context, source, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error)
@@ -196,6 +198,7 @@ type lineage interface {
 	// Outbox methods for atomic lineage processing
 	InsertLineageOutboxInTx(ctx context.Context, tx *sql.Tx, outbox *model.LineageOutbox) error                              // Inserts outbox entry within a transaction
 	InsertLineageOutbox(ctx context.Context, outbox *model.LineageOutbox) error                                              // Inserts outbox entry directly (for shadow work)
+	UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error                              // Persists a planned allocation without changing delivery state
 	ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) // Claims pending entries for processing
 	MarkOutboxCompleted(ctx context.Context, id int64) error                                                                 // Marks an outbox entry as completed
 	MarkOutboxFailed(ctx context.Context, id int64, errMsg string) error                                                     // Marks an outbox entry as failed
