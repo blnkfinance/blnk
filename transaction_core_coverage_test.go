@@ -65,6 +65,7 @@ func newCoreTestBlnk(t *testing.T) (*Blnk, database.IDataSource) {
 	require.NoError(t, err, "failed to create datasource")
 	b, err := NewBlnk(ds)
 	require.NoError(t, err, "failed to create blnk instance")
+	t.Cleanup(func() { _ = b.Close() })
 	return b, ds
 }
 

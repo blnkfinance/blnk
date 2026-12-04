@@ -198,7 +198,7 @@ type RefundOptions struct {
 
 // prepareRefundTransaction creates and configures a new transaction object for the refund.
 func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions) *model.Transaction {
-	newTransaction := *originalTxn // Create a copy
+	newTransaction := originalTxn.Clone()
 	newTransaction.TransactionID = model.GenerateUUIDWithSuffix("txn")
 	newTransaction.Reference = model.RefundReference(originalTxn.TransactionID)
 	newTransaction.ParentTransaction = originalTxn.TransactionID
@@ -212,22 +212,20 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	}
 
 	if len(opts.MetaData) > 0 {
-		// Build a new map rather than writing into the inherited one: the copy
-		// above shares the original transaction's metadata map, so mutating it
-		// here would also rewrite the transaction being refunded.
-		merged := make(map[string]interface{}, len(originalTxn.MetaData)+len(opts.MetaData))
-		for k, v := range originalTxn.MetaData {
-			merged[k] = v
+		if newTransaction.MetaData == nil {
+			newTransaction.MetaData = make(map[string]interface{}, len(opts.MetaData))
 		}
 		for k, v := range opts.MetaData {
-			merged[k] = v
+			newTransaction.MetaData[k] = v
 		}
-		newTransaction.MetaData = merged
 	}
 
 	// Adjust status based on original status for proper processing
 	if originalTxn.Status == StatusVoid {
-		// If original was voided, the refund should process like an inflight reversal
+		// A void released reservations without settling money. Its inverse
+		// restores those same reservations, not a hold in the other direction.
+		newTransaction.Source = originalTxn.Source
+		newTransaction.Destination = originalTxn.Destination
 		newTransaction.Inflight = true
 		newTransaction.Status = "" // Reset status to let QueueTransaction handle it
 	} else {
@@ -235,7 +233,7 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 		newTransaction.Inflight = false
 	}
 
-	return &newTransaction
+	return newTransaction
 }
 
 // RefundTransaction processes a refund for a given transaction by its ID.
@@ -309,68 +307,60 @@ func (e *errTransactionAlreadyRefunded) Error() string {
 }
 
 func isTransactionAlreadyRefundedError(err error) bool {
-	var target *errTransactionAlreadyRefunded
-	return errors.As(err, &target)
-}
-
-func unwrapRefundBatchErrors(err error) ([]error, bool) {
 	if err == nil {
-		return nil, false
+		return false
 	}
-	type unwrapMultiple interface {
-		Unwrap() []error
-	}
-	u, ok := err.(unwrapMultiple)
-	if !ok {
-		return []error{err}, false
-	}
-	errs := u.Unwrap()
-	if len(errs) == 0 {
-		return nil, true
-	}
-	return errs, true
+	fatal, removed := filterRefundBatchErrors(err)
+	return removed && fatal == nil
 }
 
 func allRefundBatchErrorsAreAlreadyRefunded(err error) bool {
-	errs, joined := unwrapRefundBatchErrors(err)
-	if !joined {
-		return isTransactionAlreadyRefundedError(err)
-	}
-	if len(errs) == 0 {
-		return false
-	}
-	for _, e := range errs {
-		if !isTransactionAlreadyRefundedError(e) {
-			return false
-		}
-	}
-	return true
+	return isTransactionAlreadyRefundedError(err)
 }
 
 // nonSkippableRefundBatchErrors drops already-refunded legs from a batch error
 // so API classifiers do not treat a mixed failure as a safe idempotent conflict
 // when a fatal leg error is also present.
 func nonSkippableRefundBatchErrors(err error) error {
-	errs, joined := unwrapRefundBatchErrors(err)
-	if !joined {
-		if isTransactionAlreadyRefundedError(err) {
-			return nil
+	fatal, _ := filterRefundBatchErrors(err)
+	return fatal
+}
+
+// Filter every leaf rather than using errors.As on a whole subtree: a nested
+// join can contain both a harmless replay and a failed ledger write. Preserve
+// wrappers on untouched fatal branches and retain every fatal error's cause.
+func filterRefundBatchErrors(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if _, ok := err.(*errTransactionAlreadyRefunded); ok {
+		return nil, true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var fatal []error
+		removed := false
+		for _, child := range joined.Unwrap() {
+			filtered, changed := filterRefundBatchErrors(child)
+			removed = removed || changed
+			if filtered != nil {
+				fatal = append(fatal, filtered)
+			}
 		}
-		return err
+		if !removed {
+			return err, false
+		}
+		if len(fatal) == 1 {
+			return fatal[0], true
+		}
+		return errors.Join(fatal...), true
 	}
-	var fatal []error
-	for _, e := range errs {
-		if !isTransactionAlreadyRefundedError(e) {
-			fatal = append(fatal, e)
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		filtered, removed := filterRefundBatchErrors(wrapped.Unwrap())
+		if removed {
+			return filtered, true
 		}
 	}
-	if len(fatal) == 0 {
-		return nil
-	}
-	if len(fatal) == 1 {
-		return fatal[0]
-	}
-	return errors.Join(fatal...)
+	return err, false
 }
 
 func reconcileRefundBatchResults(applied []*model.Transaction, err error) ([]*model.Transaction, error) {
