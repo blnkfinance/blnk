@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -33,8 +34,8 @@ type LineageOutboxProcessor struct {
 	batchSize    int
 	pollInterval time.Duration
 	lockDuration time.Duration
-	stopCh       chan struct{}
-	wg           sync.WaitGroup
+	cancel       context.CancelFunc
+	done         chan struct{}
 	running      bool
 	mu           sync.Mutex
 }
@@ -52,7 +53,6 @@ func NewLineageOutboxProcessor(blnk *Blnk) *LineageOutboxProcessor {
 		batchSize:    100,
 		pollInterval: 1 * time.Second,
 		lockDuration: 30 * time.Second,
-		stopCh:       make(chan struct{}),
 	}
 }
 
@@ -104,29 +104,41 @@ func (p *LineageOutboxProcessor) Start(ctx context.Context) {
 		return
 	}
 	p.running = true
-	p.stopCh = make(chan struct{})
+	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	p.cancel = cancel
+	p.done = done
 	p.mu.Unlock()
 
-	p.wg.Add(1)
 	go func() {
-		defer p.wg.Done()
-		p.run(ctx)
+		defer func() {
+			cancel()
+			p.mu.Lock()
+			p.running = false
+			p.cancel = nil
+			close(done)
+			p.mu.Unlock()
+		}()
+		p.run(workerCtx)
 	}()
 }
 
 // Stop gracefully stops the outbox processor.
-// It signals the processor to stop and waits for pending work to complete.
+// It cancels the active database work and waits for the worker to exit. Unfinished
+// outbox entries remain retryable after their claim lease expires.
 func (p *LineageOutboxProcessor) Stop() {
 	p.mu.Lock()
 	if !p.running {
 		p.mu.Unlock()
 		return
 	}
-	p.running = false
-	close(p.stopCh)
+	cancel, done := p.cancel, p.done
+	cancel()
 	p.mu.Unlock()
 
-	p.wg.Wait()
+	// Wait on this generation; a concurrent Start cannot overlap it because
+	// running remains true until its worker exits.
+	<-done
 	logrus.Info("Lineage outbox processor stopped")
 }
 
@@ -150,9 +162,6 @@ func (p *LineageOutboxProcessor) run(ctx context.Context) {
 		case <-ctx.Done():
 			logrus.Info("Lineage outbox processor context cancelled")
 			return
-		case <-p.stopCh:
-			logrus.Info("Lineage outbox processor stop signal received")
-			return
 		case <-ticker.C:
 			p.processBatch(ctx)
 		}
@@ -161,6 +170,9 @@ func (p *LineageOutboxProcessor) run(ctx context.Context) {
 
 // processBatch claims and processes a batch of pending outbox entries.
 func (p *LineageOutboxProcessor) processBatch(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	entries, err := p.blnk.datasource.ClaimPendingOutboxEntries(ctx, p.batchSize, p.lockDuration)
 	if err != nil {
 		logrus.Errorf("failed to claim outbox entries: %v", err)
@@ -174,7 +186,17 @@ func (p *LineageOutboxProcessor) processBatch(ctx context.Context) {
 	logrus.Infof("Processing %d lineage outbox entries", len(entries))
 
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			// Unprocessed claims become retryable when their lease expires.
+			return
+		}
 		if err := p.processEntry(ctx, entry); err != nil {
+			if errors.Is(err, errInitialLineagePending) || errors.Is(err, errPriorShadowCommitPending) {
+				// Waiting for another worker is not a failed attempt. Retain the
+				// claim lease as backoff and retry after it expires, without using
+				// up the settlement's failure budget.
+				continue
+			}
 			logrus.Errorf("failed to process outbox entry %d (txn: %s): %v", entry.ID, entry.TransactionID, err)
 			if markErr := p.blnk.datasource.MarkOutboxFailed(ctx, entry.ID, err.Error()); markErr != nil {
 				logrus.Errorf("failed to mark outbox entry %d as failed: %v", entry.ID, markErr)

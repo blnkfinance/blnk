@@ -18,15 +18,16 @@ package blnk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -93,6 +94,89 @@ func (l *Blnk) rollbackBatchTransactions(ctx context.Context, batchID string, is
 
 	l.logRollbackResult(batchID, action, rollbackErr)
 	return action, count, rollbackErr
+}
+
+// rollbackFailedBulkRequest compensates accepted work even if the caller has
+// disconnected. Queued atomic items must be stopped before taking the batch
+// lock: a worker already holding it may finish, but subsequent workers must
+// reject their items, and rollback waits until the current worker is done.
+func (l *Blnk) rollbackFailedBulkRequest(ctx context.Context, batchID string, isInflight, queuedAtomic bool) (int, error) {
+	if !queuedAtomic {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_, count, err := l.rollbackBatchTransactions(ctx, batchID, isInflight)
+		return count, err
+	}
+	var count int
+	err := l.withFailedQueuedAtomicBatch(ctx, batchID, func(ctx context.Context) error {
+		var err error
+		count, err = l.rollBackQueuedAtomicBatch(ctx, batchID, isInflight)
+		return err
+	})
+	action := "refunded"
+	if isInflight {
+		action = "voided"
+	}
+	l.logRollbackResult(batchID, action, err)
+	return count, err
+}
+
+func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, rollback func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
+		return err
+	}
+	// Compensation has no guaranteed later task to retry it. Always wait for
+	// the active worker, even when ordinary workers use fail-fast locking.
+	locker := redlock.NewLocker(l.redis, atomicBatchLockKey(batchID), model.GenerateUUIDWithSuffix("loc"))
+	if err := locker.WaitLock(ctx, l.Config().Transaction.LockDuration, 30*time.Second); err != nil {
+		return fmt.Errorf("failed to acquire rollback lock for atomic batch %s: %w", batchID, err)
+	}
+	defer l.releaseSingleLock(ctx, locker)
+	if err := l.persistQueuedAtomicBatchFailure(ctx, batchID); err != nil {
+		return err
+	}
+	return rollback(ctx)
+}
+
+// persistQueuedAtomicBatchFailure rejects an actual accepted item before
+// compensation. Its immutable child is durable evidence that prevents both
+// workers and queue recovery from resuming this batch after Redis data loss.
+// The caller holds the batch lock; RecordTransaction deliberately avoids the
+// recursive rollback performed by RejectTransaction for atomic items.
+func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID string) error {
+	rejected, err := l.datasource.BatchHasRejectedTransaction(ctx, batchID)
+	if err != nil || rejected {
+		return err
+	}
+	original, err := l.datasource.GetPendingAtomicBatchTransaction(ctx, batchID)
+	if err != nil || original == nil {
+		// If every accepted item has landed, their existing children already
+		// prevent execution retries from applying them again.
+		return err
+	}
+	rejection := createQueueCopy(original, original.Reference)
+	exists, err := l.datasource.TransactionExistsByRef(ctx, rejection.Reference)
+	if err != nil {
+		return err
+	}
+	rejection.Status = StatusRejected
+	if rejection.MetaData == nil {
+		rejection.MetaData = make(map[string]interface{})
+	}
+	rejection.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
+	rejection.MetaData["blnk_rejection_reason"] = ErrAtomicBatchFailed.Error()
+	model.ApplyPrecision(rejection)
+	if exists {
+		_, _, err := l.resolveQueuedReferenceOutcome(ctx, rejection, ErrAtomicBatchFailed.Error())
+		return err
+	}
+	_, err = l.datasource.RecordTransaction(ctx, rejection)
+	if IsDuplicateReferenceError(err) {
+		_, _, err = l.resolveQueuedReferenceOutcome(ctx, rejection, ErrAtomicBatchFailed.Error())
+	}
+	return err
 }
 
 // voidInflightBatchTransactions voids all inflight transactions in a batch
@@ -214,13 +298,25 @@ func bulkTransactionWebhook(batchID, status, errorMsg string, transactionCount i
 
 // handleAsyncBulkTransactionFailure handles failures in asynchronous processing
 // and builds a detailed error message including rollback status
-func (l *Blnk) handleAsyncBulkTransactionFailure(ctx context.Context, err error, batchID string, isAtomic bool, isInflight bool) {
+func (l *Blnk) handleAsyncBulkTransactionFailure(ctx context.Context, err error, batchID string, isAtomic bool, isInflight bool, queuedAtomic bool) {
 	logrus.WithError(err).WithField("batch_id", batchID).Error("async bulk transaction error")
+
+	if isAtomic && queuedAtomic {
+		// Enqueue failure and worker rejection share the same report marker.
+		// Remaining queued items retry incomplete rollback without reporting
+		// the failure a second time after this handler has finished it.
+		if rollbackErr := l.withFailedQueuedAtomicBatch(ctx, batchID, func(ctx context.Context) error {
+			return l.failQueuedAtomicBatch(ctx, err, batchID, isInflight)
+		}); rollbackErr != nil {
+			logrus.WithError(rollbackErr).WithField("batch_id", batchID).Error("failed to roll back async atomic batch")
+		}
+		return
+	}
 
 	var errorMessage string
 
 	if isAtomic {
-		_, count, rollbackErr := l.rollbackBatchTransactions(ctx, batchID, isInflight)
+		count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, isInflight, queuedAtomic)
 		errorMessage = batchFailureMessage(err, isInflight, count, rollbackErr)
 	} else {
 		// If not atomic, just include the original error and note about no rollback
@@ -246,8 +342,8 @@ func atomicBatchReportedKey(batchID string) string { return "atomic-batch-report
 func atomicBatchProgressKey(batchID string) string { return "atomic-batch-progress:" + batchID }
 func atomicBatchPendingKey(batchID string) string  { return "atomic-batch-pending:" + batchID }
 
-// queuedAtomicBatchID returns the batch id of txn when it is a queued item of
-// an atomic bulk request. A refund of such an item copies its metadata, but
+// queuedAtomicBatchID returns the group id of a queued atomic bulk item or
+// standalone split leg. A refund of such an item copies its metadata, but
 // the rollback applies its refunds directly, and a queued refund gets its own
 // QUEUED_PARENT_TRANSACTION, so a refund is not taken for a batch item.
 func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
@@ -255,14 +351,14 @@ func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 		return "", false
 	}
 	batchID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
-	if !strings.HasPrefix(batchID, "bulk_") {
+	if batchID == "" {
 		return "", false
 	}
 	return batchID, true
 }
 
-// WithQueuedAtomicBatch runs process for a queued item of an atomic bulk
-// request while holding the batch lock, and tells it whether the batch has
+// WithQueuedAtomicBatch runs process for a queued atomic bulk item or split
+// leg while holding the group lock, and tells it whether the group has
 // already failed. The items of one batch are thus applied one at a time: when
 // one is rejected, the rollback sees every item applied before it, and no item
 // is applied after it. When the item has landed, it reports the batch if that
@@ -290,6 +386,18 @@ func (l *Blnk) WithQueuedAtomicBatch(ctx context.Context, txn *model.Transaction
 	failed, err := l.redis.Exists(ctx, atomicBatchFailedKey(batchID)).Result()
 	if err != nil {
 		return fmt.Errorf("failed to check atomic batch %s: %w", batchID, err)
+	}
+	if failed == 0 {
+		rejected, err := l.datasource.BatchHasRejectedTransaction(ctx, batchID)
+		if err != nil {
+			return err
+		}
+		if rejected {
+			if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
+				return err
+			}
+			failed = 1
+		}
 	}
 	if err := process(failed > 0); err != nil || failed > 0 {
 		return err
@@ -390,23 +498,12 @@ func (l *Blnk) reportLandedQueuedAtomicBatch(ctx context.Context, batchID string
 		return nil
 	}
 
-	reportedKey := atomicBatchReportedKey(batchID)
-	first, err := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Result()
-	if err != nil {
-		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, err)
-	}
-	if !first {
-		return nil
-	}
 	status := "applied"
 	if txn.Inflight {
 		status = "inflight"
 	}
-	if err := l.SendWebhook(bulkTransactionWebhook(batchID, status, "", progress.Size)); err != nil {
-		if delErr := l.redis.Del(ctx, reportedKey).Err(); delErr != nil {
-			logrus.WithError(delErr).WithField("batch_id", batchID).Error("failed to clear the report mark of atomic batch")
-		}
-		return fmt.Errorf("failed to report atomic batch %s: %w", batchID, err)
+	if err := l.enqueueQueuedAtomicBatchReport(ctx, batchID, bulkTransactionWebhook(batchID, status, "", progress.Size)); err != nil {
+		return err
 	}
 	logrus.Infof("Completed async bulk transaction batch %s successfully", batchID)
 	return nil
@@ -453,21 +550,39 @@ func (l *Blnk) failQueuedAtomicBatch(ctx context.Context, err error, batchID str
 		return fmt.Errorf("failed to roll back atomic batch %s: %w", batchID, rollbackErr)
 	}
 
-	first, markErr := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Result()
-	if markErr != nil {
-		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, markErr)
-	}
-	if !first {
-		return nil
-	}
 	logrus.WithError(err).WithField("batch_id", batchID).Error("queued atomic bulk transaction rejected")
 	webhook := bulkTransactionWebhook(batchID, "failed", batchFailureMessage(err, isInflight, count, nil), 0)
-	if sendErr := l.SendWebhook(webhook); sendErr != nil {
-		// Leave the report to the retry.
-		if delErr := l.redis.Del(ctx, reportedKey).Err(); delErr != nil {
-			logrus.WithError(delErr).WithField("batch_id", batchID).Error("failed to clear the report mark of atomic batch")
+	return l.enqueueQueuedAtomicBatchReport(ctx, batchID, webhook)
+}
+
+// enqueueQueuedAtomicBatchReport marks reporting complete only after the webhook
+// task exists. Its retained task ID makes a retry safe when the subsequent Redis
+// marker write fails, even if the webhook has already been delivered.
+func (l *Blnk) enqueueQueuedAtomicBatchReport(ctx context.Context, batchID string, webhook NewWebhook) error {
+	reportedKey := atomicBatchReportedKey(batchID)
+	reported, err := l.redis.Exists(ctx, reportedKey).Result()
+	if err != nil {
+		return fmt.Errorf("failed to check atomic batch %s report: %w", batchID, err)
+	}
+	if reported > 0 {
+		return nil
+	}
+	conf := l.Config()
+	if conf.Notification.Webhook.Url != "" {
+		payload, err := json.Marshal(webhook)
+		if err != nil {
+			return fmt.Errorf("failed to encode atomic batch %s report: %w", batchID, err)
 		}
-		return fmt.Errorf("failed to report atomic batch %s: %w", batchID, sendErr)
+		task := asynq.NewTask(conf.Queue.WebhookQueue, payload,
+			asynq.Queue(conf.Queue.WebhookQueue),
+			asynq.TaskID("atomic-batch-report:"+batchID+":"+webhook.Event),
+			asynq.Retention(atomicBatchMarkTTL))
+		if _, err := l.asynqClient.EnqueueContext(ctx, task); err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
+			return fmt.Errorf("failed to report atomic batch %s: %w", batchID, err)
+		}
+	}
+	if err := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Err(); err != nil {
+		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, err)
 	}
 	return nil
 }
@@ -482,14 +597,29 @@ func (l *Blnk) rollBackQueuedAtomicBatch(ctx context.Context, batchID string, is
 		return l.refundBatchTransactions(ctx, batchID)
 	}
 
-	// Only what is already inflight. With nothing inflight the lookup falls
-	// back to the batch's QUEUED rows; those the worker will now reject.
-	inflightOnly := func(ctx context.Context, parentID string, batchSize int, offset int64) ([]*model.Transaction, error) {
-		txns, err := l.GetInflightTransactionsByParentID(ctx, parentID, batchSize, offset)
-		if err != nil || len(txns) == 0 || txns[0].Status != StatusInflight {
-			return nil, err
+	// Roll back only booked holds. Pending siblings are included in the
+	// parent lookup too; the failed batch's worker will reject those later.
+	legs, err := l.collectInflightLegs(ctx, batchID)
+	if err != nil {
+		return 0, err
+	}
+	var booked []*model.Transaction
+	for _, leg := range legs {
+		if leg.Status == StatusInflight {
+			booked = append(booked, leg)
 		}
-		return txns, nil
+	}
+	// Filter before paginating so an all-queued page cannot hide booked
+	// siblings on a later page.
+	inflightOnly := func(ctx context.Context, parentID string, batchSize int, offset int64) ([]*model.Transaction, error) {
+		if offset >= int64(len(booked)) {
+			return nil, nil
+		}
+		end := offset + int64(batchSize)
+		if end > int64(len(booked)) {
+			end = int64(len(booked))
+		}
+		return booked[offset:end], nil
 	}
 	// A voided item keeps its INFLIGHT row, so a later pass finds it again.
 	// The void reference is derived from the batch id, so voiding it again
@@ -530,6 +660,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 		// parent); clone them so the background goroutine never races the caller
 		// still holding the request's transactions.
 		asyncTxns := cloneTransactions(req.Transactions)
+		atomic, inflight, skipQueue := req.Atomic, req.Inflight, req.SkipQueue
 
 		// Start processing in background
 		go func() {
@@ -540,33 +671,33 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 			defer cancel()
 
 			logrus.Infof("Starting async bulk transaction batch %s with %d transactions (atomic: %v, inflight: %v)",
-				batchID, len(asyncTxns), req.Atomic, req.Inflight)
+				batchID, len(asyncTxns), atomic, inflight)
 
 			// The items of a queued atomic batch are still queued when this
 			// returns; the worker reports the batch once they have landed.
-			queuedAtomic := req.Atomic && !req.SkipQueue
+			queuedAtomic := atomic && !skipQueue
 			if queuedAtomic {
 				if err := l.trackQueuedAtomicBatch(bgCtx, batchID, len(asyncTxns)); err != nil {
-					l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, req.Atomic, req.Inflight)
+					l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, atomic, inflight, queuedAtomic)
 					return
 				}
 			}
 
 			// Process transactions in batch
-			err := l.processBulkTransactions(bgCtx, asyncTxns, batchID, req.Inflight, req.SkipQueue)
+			err := l.processBulkTransactions(bgCtx, asyncTxns, batchID, inflight, skipQueue)
 
 			if err != nil {
 				// Handle failure (rollback if atomic, send webhook)
-				l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, req.Atomic, req.Inflight)
+				l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, atomic, inflight, queuedAtomic)
 			} else if queuedAtomic {
 				logrus.Infof("Queued async bulk transaction batch %s", batchID)
 			} else {
 				// Send webhook notification for success
 				status := "inflight"
-				if !req.Inflight {
+				if !inflight {
 					status = "applied"
 				}
-				l.sendBulkTransactionWebhook(batchID, status, "", len(req.Transactions))
+				l.sendBulkTransactionWebhook(batchID, status, "", len(asyncTxns))
 				logrus.Infof("Completed async bulk transaction batch %s successfully", batchID)
 			}
 		}()
@@ -589,7 +720,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 
 		var responseError string
 		if req.Atomic {
-			_, count, rollbackErr := l.rollbackBatchTransactions(ctx, batchID, req.Inflight)
+			count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, req.Inflight, !req.SkipQueue)
 			responseError = batchFailureMessage(err, req.Inflight, count, rollbackErr)
 		} else {
 			responseError = fmt.Sprintf("%s. Previous transactions were not rolled back.", err.Error())

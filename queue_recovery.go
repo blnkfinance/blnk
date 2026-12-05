@@ -29,9 +29,8 @@ import (
 )
 
 const (
-	recoveryStatusRecovered        = "recovered"
-	recoveryStatusFailed           = "failed"
-	recoveryStatusAlreadyProcessed = "already_processed"
+	recoveryStatusRecovered = "recovered"
+	recoveryStatusFailed    = "failed"
 )
 
 type QueuedTransactionRecoveryProcessor struct {
@@ -41,8 +40,8 @@ type QueuedTransactionRecoveryProcessor struct {
 	pollInterval             time.Duration
 	stuckThreshold           time.Duration
 	maxRecoveryAttempts      int
-	stopCh                   chan struct{}
-	wg                       sync.WaitGroup
+	cancel                   context.CancelFunc
+	done                     chan struct{}
 	running                  bool
 	mu                       sync.Mutex
 	processQueuedTransaction func(ctx context.Context, txn *model.Transaction, hotLane bool) (transactionExecutionResult, error)
@@ -58,7 +57,6 @@ func NewQueuedTransactionRecoveryProcessor(blnk *Blnk) *QueuedTransactionRecover
 		pollInterval:             30 * time.Minute,
 		stuckThreshold:           2 * time.Hour,
 		maxRecoveryAttempts:      3,
-		stopCh:                   make(chan struct{}),
 		processQueuedTransaction: blnk.processQueuedTransaction,
 	}
 }
@@ -70,13 +68,22 @@ func (p *QueuedTransactionRecoveryProcessor) Start(ctx context.Context) {
 		p.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	p.running = true
-	p.stopCh = make(chan struct{})
+	p.cancel = cancel
+	p.done = done
 	p.mu.Unlock()
 
-	p.wg.Add(1)
 	go func() {
-		defer p.wg.Done()
+		defer func() {
+			cancel()
+			p.mu.Lock()
+			p.running = false
+			p.cancel = nil
+			close(done)
+			p.mu.Unlock()
+		}()
 		p.run(ctx)
 	}()
 
@@ -90,11 +97,13 @@ func (p *QueuedTransactionRecoveryProcessor) Stop() {
 		p.mu.Unlock()
 		return
 	}
-	p.running = false
-	close(p.stopCh)
+	cancel, done := p.cancel, p.done
+	cancel()
 	p.mu.Unlock()
 
-	p.wg.Wait()
+	// Wait for this generation only. Keeping running true until it exits
+	// prevents a concurrent Start from overlapping an in-progress recovery.
+	<-done
 	logrus.Info("Queued transaction recovery processor stopped")
 }
 
@@ -114,9 +123,6 @@ func (p *QueuedTransactionRecoveryProcessor) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			logrus.Info("Queued transaction recovery processor context cancelled")
-			return
-		case <-p.stopCh:
-			logrus.Info("Queued transaction recovery processor stop signal received")
 			return
 		case <-ticker.C:
 			p.processBatch(ctx)
@@ -147,6 +153,9 @@ func (b *Blnk) RecoverQueuedTransactions(ctx context.Context, threshold time.Dur
 
 // recoverWithThreshold loads currently stuck queued transactions and reprocesses them serially.
 func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Context, threshold time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	stuckTxns, err := p.blnk.datasource.GetStuckQueuedTransactions(ctx, threshold, p.batchSize)
 	if err != nil {
 		logrus.Errorf("failed to get stuck queued transactions: %v", err)
@@ -162,6 +171,9 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 	var recovered int
 	var failures []error
 	for _, txn := range stuckTxns {
+		if err := ctx.Err(); err != nil {
+			return recovered, errors.Join(append(failures, err)...)
+		}
 		if err := p.processStuckTransaction(ctx, txn); err != nil {
 			logrus.Errorf("failed to process stuck transaction %s: %v", txn.TransactionID, err)
 			failures = append(failures, fmt.Errorf("%s: %w", txn.TransactionID, err))
@@ -218,26 +230,22 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 
 	if stuckTxn.Atomic {
 		if parentID, ok := stuckTxn.MetaData["QUEUED_PARENT_TRANSACTION"].(string); ok && parentID != "" {
-			siblings, err := p.blnk.datasource.GetTransactionsByParent(ctx, parentID, 100, 0)
+			// Redis markers may expire or be lost. Use durable rejection
+			// evidence, including the children of queued siblings, rather than
+			// a cached first page of the immutable QUEUED originals.
+			rejected, err := p.blnk.datasource.BatchHasRejectedTransaction(ctx, parentID)
 			if err != nil {
 				return err
 			}
-			for _, sibling := range siblings {
-				if sibling.Status == StatusRejected {
-					logrus.Infof("Skipping stuck transaction %s: sibling %s is REJECTED in atomic group", stuckTxn.TransactionID, sibling.TransactionID)
-					return nil
-				}
+			if rejected {
+				logrus.Infof("Rejecting stuck transaction %s: an atomic sibling is REJECTED", stuckTxn.TransactionID)
+				return p.rejectStuckTransaction(ctx, stuckTxn, ErrAtomicBatchFailed.Error())
 			}
 		}
 	}
 
 	result, err := p.tryRecordRecoveredTransaction(ctx, queueCopy)
 	if err != nil {
-		if isReferenceAlreadyUsedError(err) {
-			logrus.Infof("Stuck transaction %s already processed (reference %s already used)", stuckTxn.TransactionID, queueCopy.Reference)
-			p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusAlreadyProcessed)
-			return nil
-		}
 		// Same handling as the queue worker: the limit will not change on a
 		// retry, so reject instead of leaving the transaction QUEUED.
 		if errors.Is(err, model.ErrOverdraftLimitExceeded) {
@@ -267,9 +275,6 @@ func (p *QueuedTransactionRecoveryProcessor) rejectStuckTransaction(ctx context.
 	rejectionCopy := createQueueCopy(stuckTxn, stuckTxn.Reference)
 	_, err := p.blnk.RejectTransaction(ctx, rejectionCopy, reason)
 	if err != nil {
-		if isReferenceAlreadyUsedError(err) {
-			return nil
-		}
 		logrus.Errorf("failed to reject stuck transaction %s: %v; leaving QUEUED so recovery can retry", stuckTxn.TransactionID, err)
 		return err
 	}
@@ -298,10 +303,6 @@ func (p *QueuedTransactionRecoveryProcessor) updateRecoveryMetadata(ctx context.
 		logrus.Errorf("failed to update recovery metadata for transaction %s: %v", txn.TransactionID, err)
 		return
 	}
-}
-
-func isReferenceAlreadyUsedError(err error) bool {
-	return IsDuplicateReferenceError(err)
 }
 
 func isZeroPreciseAmount(txn *model.Transaction) bool {

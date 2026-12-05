@@ -53,6 +53,11 @@ func (l *Blnk) getLineageSources(ctx context.Context, mappings []model.LineageMa
 
 		if balance.DebitBalance != nil && balance.CreditBalance != nil && balance.DebitBalance.Cmp(big.NewInt(0)) > 0 {
 			available := new(big.Int).Sub(balance.DebitBalance, balance.CreditBalance)
+			// Release holds reserve settled provider funds as inflight credits.
+			// Inflight debits are pending deposits and are not yet spendable.
+			if balance.InflightCreditBalance != nil {
+				available.Sub(available, balance.InflightCreditBalance)
+			}
 			if available.Cmp(big.NewInt(0)) > 0 {
 				sources = append(sources, LineageSource{
 					BalanceID: mapping.ShadowBalanceID,
@@ -181,6 +186,7 @@ func (l *Blnk) proportionalAllocation(sources []LineageSource, amount *big.Int) 
 	}
 
 	remaining := new(big.Int).Set(effectiveAmount)
+	shares := make([]*big.Int, len(sources))
 
 	for i, source := range sources {
 		var alloc *big.Int
@@ -198,18 +204,33 @@ func (l *Blnk) proportionalAllocation(sources []LineageSource, amount *big.Int) 
 		if alloc.Cmp(source.Balance) > 0 {
 			alloc.Set(source.Balance)
 		}
+		shares[i] = alloc
+		remaining.Sub(remaining, alloc)
+	}
 
+	// A small last source may not have room for all rounding remainders.
+	// Redistribute that excess to earlier sources with spare capacity before
+	// emitting one allocation per provider. Preserve the last-source preference
+	// and never exceed a provider's available funds.
+	for i := len(sources) - 1; i >= 0 && remaining.Sign() > 0; i-- {
+		room := new(big.Int).Sub(sources[i].Balance, shares[i])
+		if room.Cmp(remaining) > 0 {
+			room.Set(remaining)
+		}
+		shares[i].Add(shares[i], room)
+		remaining.Sub(remaining, room)
+	}
+
+	for i, alloc := range shares {
 		// Skip zero allocations
 		if alloc.Cmp(big.NewInt(0)) <= 0 {
 			continue
 		}
 
 		allocations = append(allocations, Allocation{
-			BalanceID: source.BalanceID,
+			BalanceID: sources[i].BalanceID,
 			Amount:    alloc,
 		})
-
-		remaining.Sub(remaining, alloc)
 	}
 
 	return allocations
