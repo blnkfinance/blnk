@@ -192,7 +192,8 @@ type RefundOptions struct {
 	// replacing keeps keys the caller did not mention. inflight, atomic, and
 	// allow_overdraft on the queued row are rewritten from the reversal's
 	// struct fields when it is queued, so a value in this map does not change
-	// those controls.
+	// those controls. A VOID refund also drops inherited queue grouping so its
+	// reopened hold cannot join a previous parent action on retry.
 	MetaData map[string]interface{}
 }
 
@@ -224,6 +225,9 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	if originalTxn.Status == StatusVoid {
 		// A void released reservations without settling money. Its inverse
 		// restores those same reservations, not a hold in the other direction.
+		// This is a new hold: inherited or overridden queue grouping would let
+		// a retry of the old parent's action settle it as another original leg.
+		delete(newTransaction.MetaData, "QUEUED_PARENT_TRANSACTION")
 		newTransaction.Source = originalTxn.Source
 		newTransaction.Destination = originalTxn.Destination
 		newTransaction.Inflight = true

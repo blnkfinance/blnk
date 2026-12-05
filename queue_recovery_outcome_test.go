@@ -52,6 +52,8 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	// balance write, even though it is given the original queued row again.
 	ds.On("TransactionExistsByRef", mock.Anything, "ref_1_q").Return(true, nil).Once()
 	ds.On("GetTransactionByRef", mock.Anything, "ref_1_q").Return(*rejected, nil).Once()
+	ds.On("GetTransaction", mock.Anything, rejected.TransactionID).Return(rejected, nil).Once()
+	ds.On("GetTransaction", mock.Anything, parent.TransactionID).Return(parent, nil).Once()
 	require.NoError(t, p.processStuckTransaction(ctx, parent))
 	ds.AssertNumberOfCalls(t, "RecordTransaction", 1)
 	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
@@ -60,22 +62,24 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	ds.AssertExpectations(t)
 }
 
-func TestQueueRecoveryDuplicateReferenceDoesNotReapplyPayment(t *testing.T) {
+func TestQueueRecoveryUnresolvedDuplicateReferenceRemainsRetryable(t *testing.T) {
 	ds := new(dbmocks.MockDataSource)
 	p := NewQueuedTransactionRecoveryProcessor(&Blnk{datasource: ds})
 	parent := positiveStuckTxn()
 	parent.MetaData["customer_note"] = "preserve"
 	var calls int
+	conflict := errors.New("reference has already been used")
 	p.processQueuedTransaction = func(ctx context.Context, txn *model.Transaction, hot bool) (transactionExecutionResult, error) {
 		calls++
 		require.Equal(t, parent.TransactionID, txn.ParentTransaction)
 		require.Equal(t, parent.Reference+"_q", txn.Reference)
-		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", errors.New("reference has already been used"))
+		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", conflict)
 	}
 	ds.On("UpdateTransactionMetadata", mock.Anything, parent.TransactionID, mock.MatchedBy(func(meta map[string]interface{}) bool {
-		return meta["recovery_status"] == recoveryStatusAlreadyProcessed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
+		return meta["recovery_status"] == recoveryStatusFailed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
 	})).Return(nil).Once()
-	require.NoError(t, p.processStuckTransaction(context.Background(), parent))
+	require.ErrorIs(t, p.processStuckTransaction(context.Background(), parent), conflict,
+		"an occupied reference alone does not prove this queued payment has a terminal child")
 	require.Equal(t, 1, calls, "a duplicate result must not cause a second execution attempt")
 	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
@@ -104,18 +108,19 @@ func TestQueueRecoveryRetryLimitUsesPersistedJSONAttempts(t *testing.T) {
 }
 
 func TestQueueRecoveryAtomicSiblingLookupFailureRemainsRetryable(t *testing.T) {
-	ds := new(dbmocks.MockDataSource)
+	b, ds, server, _ := newPostingFailureBlnk(t)
 	parent := positiveStuckTxn()
 	parent.Atomic = true
 	parent.MetaData["QUEUED_PARENT_TRANSACTION"] = "txn_atomic_parent"
 	failure := errors.New("sibling read unavailable")
 	ds.On("BatchHasRejectedTransaction", mock.Anything, "txn_atomic_parent").Return(false, failure).Once()
-	p := NewQueuedTransactionRecoveryProcessor(&Blnk{datasource: ds})
+	p := NewQueuedTransactionRecoveryProcessor(b)
 	p.processQueuedTransaction = func(context.Context, *model.Transaction, bool) (transactionExecutionResult, error) {
 		t.Fatal("uncertain atomic state must not execute a debit")
 		return transactionExecutionResult{}, nil
 	}
 	require.ErrorIs(t, p.processStuckTransaction(context.Background(), parent), failure)
+	require.Empty(t, server.Keys(), "failed sibling lookup releases the split group lock for retry")
 	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
 	ds.AssertNotCalled(t, "UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)

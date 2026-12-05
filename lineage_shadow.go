@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 
 	"github.com/blnkfinance/blnk/model"
@@ -38,8 +39,7 @@ import (
 //
 // commitID identifies this commit of the parent (the commit row's ID). When it
 // is set, each shadow commit uses a reference built from commitID and the shadow
-// ID, so a retry of the same commit fails on the unique reference instead of
-// committing twice.
+// ID, so a retry reuses the exact recorded movement instead of committing twice.
 //
 // It returns the amount committed to each shadow by this commit (nil for a full
 // commit). A retry passes these amounts to commitShadowAmounts.
@@ -60,51 +60,69 @@ func shadowCommitReference(commitID, shadowID string) string {
 	return fmt.Sprintf("%s_%s", commitID, shadowID)
 }
 
-// commitShadowAmounts commits amounts[id] of each shadow. Shadows without an
-// amount are left alone. A nil amounts map commits every shadow in full. A shadow
-// whose commit reference was already used was committed by an earlier attempt of
-// the same commit and is skipped.
+// commitShadowAmounts executes every positive amount in the durable plan. The
+// plan's transaction IDs remain authoritative when mutable metadata discovery
+// no longer lists a hold. Only an exact persisted receipt proves completion.
 func (l *Blnk) commitShadowAmounts(ctx context.Context, parentTransactionID, commitID string, shadowTxns []model.Transaction, amounts map[string]*big.Int) error {
 	ctx, span := tracer.Start(ctx, "CommitShadowAmounts")
 	defer span.End()
 
-	var failedShadows []string
-	for _, shadow := range shadowTxns {
-		shadowAmount := shadow.PreciseAmount
-		if amounts != nil {
-			var ok bool
-			shadowAmount, ok = amounts[shadow.TransactionID]
-			if !ok || shadowAmount.Sign() <= 0 {
-				continue
+	if amounts == nil {
+		amounts = make(map[string]*big.Int)
+		for _, shadow := range shadowTxns {
+			if shadow.Status == StatusInflight && shadow.PreciseAmount != nil {
+				amounts[shadow.TransactionID] = shadow.PreciseAmount
 			}
 		}
-		reference := shadowCommitReference(commitID, shadow.TransactionID)
-		_, err := l.CommitInflightTransactionWithRef(ctx, shadow.TransactionID, shadowAmount, reference)
+	}
+	ids := make([]string, 0, len(amounts))
+	for id, amount := range amounts {
+		if amount == nil || amount.Sign() < 0 {
+			return fmt.Errorf("invalid planned shadow amount for %s", id)
+		}
+		if amount.Sign() > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	// Validate all planned holds before moving any of them. A missing planned
+	// hold cannot silently turn a partial replay into successful completion.
+	holds := make(map[string]*model.Transaction, len(ids))
+	var failures []error
+	for _, id := range ids {
+		hold, err := l.loadShadowCommitHold(ctx, id, amounts[id])
 		if err != nil {
-			if strings.Contains(err.Error(), "already committed") ||
-				strings.Contains(err.Error(), "not in inflight status") ||
-				strings.Contains(err.Error(), "has already been used") ||
-				IsDuplicateReferenceError(err) {
-				span.AddEvent("Shadow transaction already processed, skipping", trace.WithAttributes(
-					attribute.String("shadow.id", shadow.TransactionID),
-				))
-				continue
+			failures = append(failures, err)
+			continue
+		}
+		holds[id] = hold
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
+
+	for _, id := range ids {
+		hold, amount := holds[id], amounts[id]
+		var err error
+		if commitID == "" {
+			err = l.commitLegacyShadowAmount(ctx, parentTransactionID, hold, amount)
+		} else {
+			var child *model.Transaction
+			child, err = l.CommitInflightTransactionWithRef(ctx, id, amount, shadowCommitReference(commitID, id))
+			if err == nil {
+				err = validateShadowCommitReceipt(hold, child, commitID, amount)
 			}
-			logrus.Errorf("failed to commit shadow transaction %s: %v", shadow.TransactionID, err)
-			failedShadows = append(failedShadows, shadow.TransactionID)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("failed to commit shadow transaction %s: %w", id, err))
 			continue
 		}
 		span.AddEvent("Shadow transaction committed", trace.WithAttributes(
-			attribute.String("shadow.id", shadow.TransactionID),
+			attribute.String("shadow.id", id),
 			attribute.String("parent.id", parentTransactionID),
 		))
 	}
-
-	if len(failedShadows) > 0 {
-		return fmt.Errorf("failed to commit %d shadow transactions: %v", len(failedShadows), failedShadows)
-	}
-
-	return nil
+	return errors.Join(failures...)
 }
 
 // shadowCommitAmounts works out, for a parent transaction committed for amount,
@@ -137,11 +155,10 @@ func (l *Blnk) shadowCommitAmounts(ctx context.Context, parentTransactionID, com
 		if shadow.Status != "" && shadow.Status != StatusInflight {
 			continue
 		}
-		done, err := l.datasource.GetTotalCommittedTransactions(ctx, shadow.TransactionID)
+		left, err := l.remainingShadowCommitAmount(ctx, &shadow, commitID)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get committed amount for shadow transaction %s: %w", shadow.TransactionID, err)
+			return nil, err
 		}
-		left := new(big.Int).Sub(shadow.PreciseAmount, done)
 		if claim, ok := owed[shadow.TransactionID]; ok {
 			left.Sub(left, claim)
 		}
@@ -162,7 +179,7 @@ func (l *Blnk) shadowCommitAmounts(ctx context.Context, parentTransactionID, com
 // owedShadowCommits sums, per shadow, what the queued shadow commits of a
 // parent transaction still owe. A commit whose shadow write failed keeps its
 // claim in the outbox until a retry lands, and a commit made in the meantime must
-// not take that part of the shadow. Claims whose commit reference already exists
+// not take that part of the shadow. Claims with an exact recorded commit receipt
 // have landed and show up in the committed total instead. The entry of commitID
 // itself is skipped, because its retry is the one spending that claim.
 func (l *Blnk) owedShadowCommits(ctx context.Context, parentTransactionID, commitID string) (map[string]*big.Int, error) {
@@ -191,19 +208,29 @@ func (l *Blnk) owedShadowCommits(ctx context.Context, parentTransactionID, commi
 		if len(payload.Amounts) == 0 {
 			continue
 		}
-		if payload.CommitID == "" || payload.CommitID == commitID {
+		if payload.CommitID == commitID {
 			continue
+		}
+		if payload.CommitID == "" {
+			return nil, fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentTransactionID)
 		}
 		for shadowID, value := range payload.Amounts {
 			claim, ok := new(big.Int).SetString(value, 10)
-			if !ok || claim.Sign() <= 0 {
+			if !ok || claim.Sign() < 0 {
+				return nil, fmt.Errorf("invalid pending shadow commitment amount %q for %s", value, shadowID)
+			}
+			if claim.Sign() == 0 {
 				continue
 			}
-			landed, err := l.datasource.TransactionExistsByRef(ctx, shadowCommitReference(payload.CommitID, shadowID))
+			hold, err := l.loadShadowCommitHold(ctx, shadowID, claim)
+			if err != nil {
+				return nil, err
+			}
+			landed, err := l.findShadowCommitReceipt(ctx, hold, payload.CommitID, claim)
 			if err != nil {
 				return nil, fmt.Errorf("failed to check shadow commit %s for %s: %w", payload.CommitID, shadowID, err)
 			}
-			if landed {
+			if landed != nil {
 				continue
 			}
 			if total, ok := owed[shadowID]; ok {

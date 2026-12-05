@@ -199,7 +199,7 @@ func TestBulkRefundCollectsAllPagesBeforeAnyReversal(t *testing.T) {
 }
 
 func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
-	for _, stage := range []string{"state read", "pending read", "reference read", "duplicate reference", "rejection write"} {
+	for _, stage := range []string{"state read", "pending read", "reference read", "occupied reference lookup", "rejection write"} {
 		t.Run(stage, func(t *testing.T) {
 			b, ds := newDryRunFailureBlnk(t)
 			const batchID = "bulk_abort_failure"
@@ -217,8 +217,9 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 					switch stage {
 					case "reference read":
 						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, failure).Once()
-					case "duplicate reference":
+					case "occupied reference lookup":
 						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(true, nil).Once()
+						ds.On("GetTransactionByRef", mock.Anything, "queued-ref_q").Return(model.Transaction{}, failure).Once()
 					case "rejection write":
 						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, nil).Once()
 						ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
@@ -230,11 +231,7 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 			}
 			count, err := b.rollbackFailedBulkRequest(context.Background(), batchID, false, true)
 			require.Zero(t, count)
-			if stage == "duplicate reference" {
-				require.ErrorContains(t, err, "already has an execution reference")
-			} else {
-				require.ErrorIs(t, err, failure)
-			}
+			require.ErrorIs(t, err, failure)
 			ds.AssertNotCalled(t, "GetRefundableTransactionsByParentID", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			require.Equal(t, StatusQueued, original.Status, "failed evidence persistence must leave the accepted original immutable")
 			marked, err := b.redis.Exists(context.Background(), atomicBatchFailedKey(batchID)).Result()

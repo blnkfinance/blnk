@@ -669,9 +669,9 @@ func TestProcessQueuedTransaction_AppliesAndIsIdempotent(t *testing.T) {
 	// Replaying the same queue copy (same reference) must not double-apply.
 	replay := *queueCopy
 	replay.TransactionID = model.GenerateUUIDWithSuffix("txn")
-	_, err = b.ProcessQueuedTransaction(context.Background(), &replay, false)
-	require.Error(t, err, "replaying the same reference must be rejected")
-	assert.True(t, IsDuplicateReferenceError(err), "replay rejection must be a duplicate-reference error, got: %v", err)
+	prior, err := b.ProcessQueuedTransaction(context.Background(), &replay, false)
+	require.NoError(t, err, "a verified retry returns the durable original outcome")
+	require.Equal(t, applied.TransactionID, prior.TransactionID)
 
 	dstFinal, err := ds.GetBalanceByIDLite(dst.BalanceID)
 	require.NoError(t, err)

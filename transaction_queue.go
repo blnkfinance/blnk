@@ -18,10 +18,12 @@ package blnk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
@@ -79,6 +81,12 @@ func (l *Blnk) QueueTransaction(ctx context.Context, transaction *model.Transact
 	}
 	setTransactionStatus(transaction)
 	originalTxnID := transaction.TransactionID
+	// Split legs use the split transaction as their direct parent. Preserve
+	// the owning bulk before splitting so rollback can also find synchronous
+	// legs, including any posted before a later leg fails.
+	if strings.HasPrefix(transaction.ParentTransaction, "bulk_") {
+		transaction.MetaData["QUEUED_PARENT_TRANSACTION"] = transaction.ParentTransaction
+	}
 
 	// Handle split transactions if needed.
 	//
@@ -337,23 +345,43 @@ func (l *Blnk) processSingleTransaction(ctx context.Context, transaction *model.
 // - []*model.Transaction: A slice of processed transactions ready for queueing.
 // - error: An error if any transaction processing fails.
 func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*model.Transaction, originalTxnID, originalRef string) ([]*model.Transaction, error) {
-	queueTransactions := make([]*model.Transaction, len(transactions))
 	updateSplitTransactions(transactions, originalTxnID, originalRef)
 
+	// Resolve every leg before writing any originals. A failed preparation
+	// must not leave an earlier QUEUED leg for recovery to execute later.
+	prepared := make([]*model.Transaction, len(transactions))
 	for i, splitTxn := range transactions {
-		preparedSplitTxn, err := l.prepareTransactionForQueue(ctx, splitTxn)
+		// Split legs initially share metadata. Give each leg its own map so
+		// resolving its queue lane cannot overwrite an earlier prepared leg.
+		preparedSplitTxn, err := l.prepareTransactionForQueue(ctx, splitTxn.Clone())
 		if err != nil {
 			return nil, fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
 		}
+		prepared[i] = preparedSplitTxn
+	}
 
-		// Persist the original transaction
-		persistedTxn, err := l.datasource.RecordTransaction(ctx, preparedSplitTxn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to persist original transaction: %w", err)
+	// Accept the originals together, without changing balances. Persistence
+	// failures (including a duplicate later reference) roll back the whole
+	// split so the caller can retry without leaving a partial payment behind.
+	persisted, err := l.datasource.RecordTransactionsWithBalanceSetAndOutboxes(ctx, prepared, nil, nil)
+	if err != nil {
+		// COPY failures carry the driver error in APIError.Details. Preserve
+		// the duplicate-reference contract of the individual insert path.
+		cause := err
+		var persistenceErr apierror.APIError
+		if errors.As(err, &persistenceErr) {
+			if detail, ok := persistenceErr.Details.(error); ok {
+				cause = detail
+			}
 		}
-
-		queueTxn := createQueueCopy(persistedTxn, splitTxn.Reference)
-		queueTransactions[i] = queueTxn
+		if IsDuplicateReferenceError(cause) {
+			return nil, apierror.NewAPIError(apierror.ErrTxnDuplicateReference, "a split transaction reference has already been used", err)
+		}
+		return nil, fmt.Errorf("failed to persist split transactions: %w", err)
+	}
+	queueTransactions := make([]*model.Transaction, len(persisted))
+	for i, persistedTxn := range persisted {
+		queueTransactions[i] = createQueueCopy(persistedTxn, persistedTxn.Reference)
 	}
 
 	return queueTransactions, nil

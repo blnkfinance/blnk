@@ -340,12 +340,20 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 
 	// A queued placeholder is replaced by its own booked child, never hidden
 	// by a different sibling's hold. Settled holds retain their INFLIGHT row.
+	// Older void refunds can retain the original group's metadata. They are
+	// new holds, reachable by their own ID or void parent, not that old group.
 	rows, err := d.Conn.QueryContext(ctx, `
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
 				   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
-			FROM blnk.transactions
-			WHERE (transaction_id = $1 OR parent_transaction = $1 OR meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
+			FROM blnk.transactions held
+			WHERE (transaction_id = $1 OR parent_transaction = $1 OR
+				(meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT EXISTS (
+					SELECT 1 FROM blnk.transactions voided
+					WHERE voided.transaction_id = held.parent_transaction
+					AND voided.status = 'VOID'
+					AND held.reference = voided.transaction_id || $4
+				)))
 			AND status = 'INFLIGHT'
 		), 
 		queued_inflight_transactions AS (
@@ -354,11 +362,11 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
+			-- Rejections may use another reference when the execution reference is occupied.
 			AND NOT EXISTS (
 				SELECT 1 
 				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
+				WHERE rejected.parent_transaction = t.transaction_id AND rejected.status = 'REJECTED'
 			)
 			-- Also don't include if there are child transactions with INFLIGHT status
 			AND NOT EXISTS (
@@ -379,7 +387,7 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
 			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
-	`, parentTransactionID, batchSize, offset)
+	`, parentTransactionID, batchSize, offset, model.RefundReferenceSuffix)
 	if err != nil {
 		span.RecordError(err)
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve inflight transactions", err)

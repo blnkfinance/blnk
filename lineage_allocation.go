@@ -53,6 +53,11 @@ func (l *Blnk) getLineageSources(ctx context.Context, mappings []model.LineageMa
 
 		if balance.DebitBalance != nil && balance.CreditBalance != nil && balance.DebitBalance.Cmp(big.NewInt(0)) > 0 {
 			available := new(big.Int).Sub(balance.DebitBalance, balance.CreditBalance)
+			// Release holds reserve settled provider funds as inflight credits.
+			// Inflight debits are pending deposits and are not yet spendable.
+			if balance.InflightCreditBalance != nil {
+				available.Sub(available, balance.InflightCreditBalance)
+			}
 			if available.Cmp(big.NewInt(0)) > 0 {
 				sources = append(sources, LineageSource{
 					BalanceID: mapping.ShadowBalanceID,

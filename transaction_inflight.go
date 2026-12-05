@@ -939,6 +939,12 @@ func (l *Blnk) RunInflightActionByParent(ctx context.Context, parentTransactionI
 // Sync commit already expands via GetInflightTransactionsByParentID; this
 // pre-check does the same so queued commit does not 404 on a valid parent.
 func (l *Blnk) preValidateInflightAction(ctx context.Context, transactionID, action string, amount *big.Int) (*model.Transaction, error) {
+	// Parent expansion does not run the single-hold amount checks. Reject a
+	// negative request before choosing either path so it cannot be queued.
+	if action == InflightActionCommit && amount != nil && amount.Sign() < 0 {
+		return nil, errors.New("commit amount cannot be negative")
+	}
+
 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
 	if err == nil || errors.Is(err, ErrInflightPending) {
 		// Queue acceptance may precede booking. The worker still requires the
@@ -1137,7 +1143,8 @@ func classifyInflightError(err error) string {
 		return "ALREADY_COMMITTED"
 	case strings.Contains(msg, "not in inflight status"):
 		return "NOT_INFLIGHT"
-	case strings.Contains(msg, "cannot commit more than"):
+	case strings.Contains(msg, "cannot commit more than"),
+		strings.Contains(msg, "commit amount cannot be negative"):
 		return "INVALID_AMOUNT"
 	case strings.Contains(msg, "failed to acquire lock"):
 		return "LOCKED"

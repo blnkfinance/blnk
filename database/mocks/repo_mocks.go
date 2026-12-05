@@ -38,6 +38,14 @@ func (m *MockDataSource) RecordTransaction(ctx context.Context, txn *model.Trans
 	return args.Get(0).(*model.Transaction), args.Error(1)
 }
 
+func (m *MockDataSource) RecordQueuedReferenceConflictRejection(ctx context.Context, rejection *model.Transaction) (*model.Transaction, bool, error) {
+	args := m.Called(ctx, rejection)
+	if args.Get(0) == nil {
+		return nil, args.Bool(1), args.Error(2)
+	}
+	return args.Get(0).(*model.Transaction), args.Bool(1), args.Error(2)
+}
+
 func (m *MockDataSource) RecordTransactionWithBalances(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance) (*model.Transaction, error) {
 	args := m.Called(ctx, txn, sourceBalance, destinationBalance)
 	return args.Get(0).(*model.Transaction), args.Error(1)

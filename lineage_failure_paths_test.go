@@ -104,10 +104,6 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 					if stage == "void write" {
 						ds.On("GetPendingShadowCommitOutbox", mock.Anything, "parent").Return([]model.LineageOutbox{}, nil).Once()
 					}
-					if stage == "commit write" && !perShadow {
-						ds.On("GetTotalCommittedTransactions", mock.Anything, "shadow").Return(big.NewInt(0), nil).Once()
-						ds.On("UpdateLineageOutboxPayload", mock.Anything, entry.TransactionID, mock.Anything).Return(nil).Once()
-					}
 					if stage == "shadow read" {
 						ds.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return([]model.Transaction(nil), cause)
 					} else {
@@ -120,7 +116,8 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 				if stage == "initial pending" {
 					require.ErrorContains(t, err, "pending")
 				} else if stage == "commit write" {
-					require.ErrorContains(t, err, "failed to commit 1 shadow transactions: [shadow]")
+					require.ErrorContains(t, err, "shadow")
+					require.ErrorIs(t, err, cause)
 				} else if stage == "void write" {
 					require.ErrorContains(t, err, "failed to void 1 shadow transactions: [shadow]")
 				} else {

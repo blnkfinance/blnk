@@ -56,12 +56,6 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 	if err != nil {
 		return nil, fmt.Errorf("failed to get shadow transactions: %w", err)
 	}
-	if len(shadows) == 0 {
-		if entry != nil {
-			return nil, l.datasource.MarkOutboxCompleted(ctx, entry.ID)
-		}
-		return nil, nil
-	}
 	amounts := supplied
 	hasDurablePlan := false
 	if entry != nil {
@@ -80,6 +74,12 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 			}
 		}
 	}
+	if len(shadows) == 0 && amounts == nil {
+		if entry != nil {
+			return nil, l.datasource.MarkOutboxCompleted(ctx, entry.ID)
+		}
+		return nil, nil
+	}
 	if amounts == nil {
 		amounts, err = l.shadowCommitAmounts(ctx, parentID, commitID, shadows, amount)
 		if err != nil {
@@ -92,11 +92,10 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 				if shadow.Status != StatusInflight || shadow.PreciseAmount == nil {
 					continue
 				}
-				done, err := l.datasource.GetTotalCommittedTransactions(ctx, shadow.TransactionID)
+				left, err := l.remainingShadowCommitAmount(ctx, &shadow, commitID)
 				if err != nil {
 					return nil, err
 				}
-				left := new(big.Int).Sub(shadow.PreciseAmount, done)
 				if left.Sign() > 0 {
 					amounts[shadow.TransactionID] = left
 				}
@@ -146,7 +145,11 @@ func (l *Blnk) requireShadowCommitsLanded(ctx context.Context, parentID string) 
 			if amount.Sign() == 0 {
 				continue
 			}
-			prior, err := l.findInflightActionByRef(ctx, shadowID, InflightActionCommit, amount, shadowCommitReference(payload.CommitID, shadowID))
+			hold, err := l.loadShadowCommitHold(ctx, shadowID, amount)
+			if err != nil {
+				return err
+			}
+			prior, err := l.findShadowCommitReceipt(ctx, hold, payload.CommitID, amount)
 			if err != nil {
 				return err
 			}

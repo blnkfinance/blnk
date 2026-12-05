@@ -294,6 +294,10 @@ func IsDuplicateReferenceError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var unresolved *queuedReferenceResolutionError
+	if errors.As(err, &unresolved) {
+		return false
+	}
 
 	var pqErr *pq.Error
 	if errors.As(err, &pqErr) {
@@ -453,7 +457,18 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
 	}
-	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	result, err := l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	if err == nil || !IsDuplicateReferenceError(err) {
+		return result, err
+	}
+	outcome, created, err := l.resolveQueuedReferenceOutcome(ctx, transaction, "queued execution reference belongs to another transaction")
+	if err != nil {
+		return transactionExecutionResult{}, err
+	}
+	if err := l.completeQueuedReferenceOutcome(ctx, outcome, created); err != nil {
+		return transactionExecutionResult{}, err
+	}
+	return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: outcome}, nil
 }
 
 // RefundWorker processes refund transactions from the jobs channel and sends the results to the results channel.
@@ -546,6 +561,11 @@ func (l *Blnk) recordTransactionSingle(ctx context.Context, transaction *model.T
 
 		if isZeroPreciseAmount(transaction) {
 			return l.handleZeroAmountTransaction(ctx, span, transaction, viaQueue, "Zero-amount transaction rejected")
+		}
+
+		if err := l.validateSettlementBeforePosting(ctx, transaction); err != nil {
+			span.RecordError(err)
+			return nil, err
 		}
 
 		// Process the balances by applying the transaction
@@ -814,12 +834,9 @@ func (l *Blnk) prepareTransactionOutbox(ctx context.Context, transaction *model.
 		return nil
 	}
 
-	// Skip lineage for commits of inflight transactions - lineage was already created for the original.
-	isInflightCommit := transaction.ParentTransaction != "" && transaction.MetaData != nil && transaction.MetaData["inflight"] == true
-	if isInflightCommit {
-		return nil
-	}
-
+	// Actual commits and voids use the settlement outbox path before reaching
+	// this helper. A parented inflight transaction is still a new hold (for
+	// example, a queued child or a void refund) and needs its own allocation.
 	return l.PrepareLineageOutbox(ctx, transaction, sourceBalance, destinationBalance)
 }
 

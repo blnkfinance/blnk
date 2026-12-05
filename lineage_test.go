@@ -1988,10 +1988,15 @@ func TestShadowCommitAmounts_queuedCommits(t *testing.T) {
 
 	// Jack's stripe pot holds 15 and his paypal pot 20.
 	newShadows := func() []model.Transaction {
-		return []model.Transaction{
+		shadows := []model.Transaction{
 			shadowWithStatus("stripe", StatusInflight, "release", "stripe", 15),
 			shadowWithStatus("paypal", StatusInflight, "release", "paypal", 20),
 		}
+		for i := range shadows {
+			shadows[i].Source, shadows[i].Destination = "aggregate", shadows[i].TransactionID+"_balance"
+			shadows[i].Currency, shadows[i].Precision = "USD", 100
+		}
+		return shadows
 	}
 
 	t.Run("a later commit leaves the part a failed commit still owes", func(t *testing.T) {
@@ -2002,6 +2007,16 @@ func TestShadowCommitAmounts_queuedCommits(t *testing.T) {
 		// paypal's 10 landed, so only the stripe claim is still queued.
 		mockDS.On("GetPendingShadowCommitOutbox", mock.Anything, "parent").Return(
 			[]model.LineageOutbox{queuedShadowCommit("commit1", map[string]string{"stripe": "15", "paypal": "10"})}, nil)
+		shadows := newShadows()
+		for i := range shadows {
+			mockDS.On("GetTransaction", mock.Anything, shadows[i].TransactionID).Return(&shadows[i], nil).Once()
+		}
+		receipt := shadows[1].Clone()
+		receipt.TransactionID, receipt.ParentTransaction = "paypal_receipt", "paypal"
+		receipt.Reference, receipt.Status = "commit1_paypal", StatusApplied
+		receipt.PreciseAmount = big.NewInt(10)
+		mockDS.On("GetTransactionByRef", mock.Anything, receipt.Reference).Return(*receipt, nil).Once()
+		mockDS.On("GetTransaction", mock.Anything, receipt.TransactionID).Return(receipt, nil).Once()
 		mockDS.On("TransactionExistsByRef", mock.Anything, "commit1_stripe").Return(false, nil)
 		mockDS.On("TransactionExistsByRef", mock.Anything, "commit1_paypal").Return(true, nil)
 		mockDS.On("GetTotalCommittedTransactions", mock.Anything, "stripe").Return(big.NewInt(0), nil)
@@ -2010,6 +2025,7 @@ func TestShadowCommitAmounts_queuedCommits(t *testing.T) {
 		got, err := blnkInstance.shadowCommitAmounts(ctx, "parent", "commit2", newShadows(), big.NewInt(10))
 		require.NoError(t, err)
 		assertAmounts(t, map[string]int64{"stripe": 0, "paypal": 10}, got)
+		mockDS.AssertExpectations(t)
 	})
 
 	t.Run("the commit's own queued entry is not counted against it", func(t *testing.T) {
@@ -2063,22 +2079,24 @@ func TestCommitShadowAmounts(t *testing.T) {
 		shadowWithStatus("pot20", StatusInflight, "release", "b", 20),
 	}
 
-	t.Run("a shadow whose commit reference was already used counts as committed", func(t *testing.T) {
+	t.Run("a duplicate error does not prove a shadow was committed", func(t *testing.T) {
 		mockDS := new(mocks.MockDataSource)
 		blnkInstance := newBlnk(t, mockDS)
 
-		// pot15 was committed by the first attempt, so committing it again under
-		// the same reference hits the unique index; pot20 still fails.
+		// Neither a duplicate-reference error nor a failed lookup proves that
+		// the precise planned movement landed.
 		duplicate := &pq.Error{Code: "23505", Constraint: "transactions_reference_key"}
-		mockDS.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
 		mockDS.On("GetTransaction", mock.Anything, "pot15").Return((*model.Transaction)(nil), duplicate)
 		mockDS.On("GetTransaction", mock.Anything, "pot20").Return((*model.Transaction)(nil), fmt.Errorf("db down"))
 
 		err := blnkInstance.commitShadowAmounts(ctx, "parent", "commit1", shadows,
 			map[string]*big.Int{"pot15": big.NewInt(15), "pot20": big.NewInt(10)})
 		require.Error(t, err)
+		require.ErrorIs(t, err, duplicate)
 		assert.Contains(t, err.Error(), "pot20")
-		assert.NotContains(t, err.Error(), "pot15")
+		assert.Contains(t, err.Error(), "pot15")
+		mockDS.AssertNotCalled(t, "TransactionExistsByRef", mock.Anything, mock.Anything)
+		mockDS.AssertExpectations(t)
 	})
 
 	t.Run("shadows without an amount are left alone", func(t *testing.T) {

@@ -494,8 +494,14 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
 				   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
-			FROM blnk.transactions
-			WHERE (transaction_id = $1 OR parent_transaction = $1 OR meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
+			FROM blnk.transactions held
+			WHERE (transaction_id = $1 OR parent_transaction = $1 OR
+				(meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT EXISTS (
+					SELECT 1 FROM blnk.transactions voided
+					WHERE voided.transaction_id = held.parent_transaction
+					AND voided.status = 'VOID'
+					AND held.reference = voided.transaction_id || $4
+				)))
 			AND status = 'INFLIGHT'
 		), 
 		queued_inflight_transactions AS (
@@ -504,11 +510,11 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
+			-- Rejections may use another reference when the execution reference is occupied.
 			AND NOT EXISTS (
 				SELECT 1 
 				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
+				WHERE rejected.parent_transaction = t.transaction_id AND rejected.status = 'REJECTED'
 			)
 			-- Also don't include if there are child transactions with INFLIGHT status
 			AND NOT EXISTS (
@@ -532,7 +538,7 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnRows(mockRows)
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)
@@ -562,8 +568,14 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
 				   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
-			FROM blnk.transactions
-			WHERE (transaction_id = $1 OR parent_transaction = $1 OR meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
+			FROM blnk.transactions held
+			WHERE (transaction_id = $1 OR parent_transaction = $1 OR
+				(meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT EXISTS (
+					SELECT 1 FROM blnk.transactions voided
+					WHERE voided.transaction_id = held.parent_transaction
+					AND voided.status = 'VOID'
+					AND held.reference = voided.transaction_id || $4
+				)))
 			AND status = 'INFLIGHT'
 		), 
 		queued_inflight_transactions AS (
@@ -572,11 +584,11 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
+			-- Rejections may use another reference when the execution reference is occupied.
 			AND NOT EXISTS (
 				SELECT 1 
 				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
+				WHERE rejected.parent_transaction = t.transaction_id AND rejected.status = 'REJECTED'
 			)
 			-- Also don't include if there are child transactions with INFLIGHT status
 			AND NOT EXISTS (
@@ -600,7 +612,7 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnRows(sqlmock.NewRows([]string{}))
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)
@@ -625,8 +637,14 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
 				   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
-			FROM blnk.transactions
-			WHERE (transaction_id = $1 OR parent_transaction = $1 OR meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
+			FROM blnk.transactions held
+			WHERE (transaction_id = $1 OR parent_transaction = $1 OR
+				(meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT EXISTS (
+					SELECT 1 FROM blnk.transactions voided
+					WHERE voided.transaction_id = held.parent_transaction
+					AND voided.status = 'VOID'
+					AND held.reference = voided.transaction_id || $4
+				)))
 			AND status = 'INFLIGHT'
 		), 
 		queued_inflight_transactions AS (
@@ -635,11 +653,11 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
+			-- Rejections may use another reference when the execution reference is occupied.
 			AND NOT EXISTS (
 				SELECT 1 
 				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
+				WHERE rejected.parent_transaction = t.transaction_id AND rejected.status = 'REJECTED'
 			)
 			-- Also don't include if there are child transactions with INFLIGHT status
 			AND NOT EXISTS (
@@ -663,7 +681,7 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnError(errors.New("database error"))
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)

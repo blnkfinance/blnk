@@ -50,8 +50,10 @@ func (l *Blnk) PrepareLineageOutbox(ctx context.Context, txn *model.Transaction,
 	// Determine what type of lineage processing is needed
 	needsCredit := provider != "" && destinationBalance != nil && destinationBalance.TrackFundLineage
 	needsDebit := sourceBalance != nil && sourceBalance.TrackFundLineage
+	refundCandidate := txn.Status == StatusApplied && !txn.Inflight && sourceBalance != nil && !needsDebit &&
+		destinationBalance != nil && destinationBalance.TrackFundLineage && lineageRefundCandidate(txn)
 
-	if !needsCredit && !needsDebit {
+	if !needsCredit && !needsDebit && !refundCandidate {
 		span.AddEvent("No lineage processing needed")
 		return nil
 	}
@@ -61,6 +63,9 @@ func (l *Blnk) PrepareLineageOutbox(ctx context.Context, txn *model.Transaction,
 		lineageType = "credit"
 	} else if needsDebit && !needsCredit {
 		lineageType = "debit"
+	}
+	if refundCandidate {
+		lineageType = model.LineageTypeRefundCredit
 	}
 
 	// Build the payload with transaction data needed for processing
@@ -211,6 +216,12 @@ func (l *Blnk) ProcessLineageFromOutbox(ctx context.Context, entry model.Lineage
 		}
 	}
 
+	if entry.LineageType == model.LineageTypeRefundCredit {
+		handled, err := l.processRefundLineage(ctx, txn, sourceBalance, destinationBalance)
+		if err != nil || handled {
+			return err
+		}
+	}
 	if err := l.processLineage(ctx, txn, sourceBalance, destinationBalance); err != nil {
 		return err
 	}

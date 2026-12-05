@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
@@ -160,9 +159,6 @@ func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID stri
 	if err != nil {
 		return err
 	}
-	if exists {
-		return fmt.Errorf("pending atomic batch transaction %s already has an execution reference", original.TransactionID)
-	}
 	rejection.Status = StatusRejected
 	if rejection.MetaData == nil {
 		rejection.MetaData = make(map[string]interface{})
@@ -170,7 +166,14 @@ func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID stri
 	rejection.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
 	rejection.MetaData["blnk_rejection_reason"] = ErrAtomicBatchFailed.Error()
 	model.ApplyPrecision(rejection)
+	if exists {
+		_, _, err := l.resolveQueuedReferenceOutcome(ctx, rejection, ErrAtomicBatchFailed.Error())
+		return err
+	}
 	_, err = l.datasource.RecordTransaction(ctx, rejection)
+	if IsDuplicateReferenceError(err) {
+		_, _, err = l.resolveQueuedReferenceOutcome(ctx, rejection, ErrAtomicBatchFailed.Error())
+	}
 	return err
 }
 
@@ -337,8 +340,8 @@ func atomicBatchReportedKey(batchID string) string { return "atomic-batch-report
 func atomicBatchProgressKey(batchID string) string { return "atomic-batch-progress:" + batchID }
 func atomicBatchPendingKey(batchID string) string  { return "atomic-batch-pending:" + batchID }
 
-// queuedAtomicBatchID returns the batch id of txn when it is a queued item of
-// an atomic bulk request. A refund of such an item copies its metadata, but
+// queuedAtomicBatchID returns the group id of a queued atomic bulk item or
+// standalone split leg. A refund of such an item copies its metadata, but
 // the rollback applies its refunds directly, and a queued refund gets its own
 // QUEUED_PARENT_TRANSACTION, so a refund is not taken for a batch item.
 func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
@@ -346,14 +349,14 @@ func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 		return "", false
 	}
 	batchID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
-	if !strings.HasPrefix(batchID, "bulk_") {
+	if batchID == "" {
 		return "", false
 	}
 	return batchID, true
 }
 
-// WithQueuedAtomicBatch runs process for a queued item of an atomic bulk
-// request while holding the batch lock, and tells it whether the batch has
+// WithQueuedAtomicBatch runs process for a queued atomic bulk item or split
+// leg while holding the group lock, and tells it whether the group has
 // already failed. The items of one batch are thus applied one at a time: when
 // one is rejected, the rollback sees every item applied before it, and no item
 // is applied after it. When the item has landed, it reports the batch if that
