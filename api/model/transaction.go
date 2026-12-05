@@ -106,6 +106,12 @@ type InflightUpdate struct {
 	// conflict.
 	Reference string `json:"reference"`
 
+	// MetaData is merged onto the metadata the committed or voided child
+	// inherits from the hold, with these keys winning on conflict.
+	// Server-owned execution flags (inflight, atomic, allow_overdraft,
+	// overdraft_limit) keep the hold's values.
+	MetaData map[string]interface{} `json:"meta_data,omitempty"`
+
 	// DryRun projects the commit or void and returns the resulting balances
 	// without settling anything: no settlement transaction is recorded and the
 	// hold stays in place.
