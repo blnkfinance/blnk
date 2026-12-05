@@ -36,6 +36,7 @@ func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 				pending = nil
 			}
 			ds.On("GetOutboxByTransactionID", mock.Anything, work.TransactionID).Return(entry, nil).Once()
+			ds.On("GetOutboxByTransactionID", mock.Anything, "hold").Return((*model.LineageOutbox)(nil), nil).Once()
 			ds.On("GetTransactionsByShadowFor", mock.Anything, "hold").Return([]model.Transaction{shadowWithStatus("shadow", StatusInflight, "credit", "provider", 100)}, nil).Once()
 			ds.On("GetPendingShadowCommitOutbox", mock.Anything, "hold").Return(pending, nil).Once()
 			ds.On("GetTotalCommittedTransactions", mock.Anything, "shadow").Return(big.NewInt(0), nil).Once()

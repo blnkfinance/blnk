@@ -39,6 +39,10 @@ func legacyShadowCommitFixture(t *testing.T, shares map[string]int64) (*lineageR
 	require.Len(t, shadows, 2)
 	byProvider := make(map[string]model.Transaction, len(shadows))
 	amounts := make(map[string]string, len(shares))
+	if shares == nil {
+		// Simulate the historical payload before any exact plan was saved.
+		amounts = nil
+	}
 	for _, shadow := range shadows {
 		provider := shadow.MetaData["_provider"].(string)
 		byProvider[provider] = shadow

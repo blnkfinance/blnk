@@ -193,6 +193,30 @@ func (l *Blnk) ProcessLineageFromOutbox(ctx context.Context, entry model.Lineage
 	}
 
 	// Handle regular lineage processing (credit, debit, both)
+	if entry.Inflight && initialShadowKind(entry.LineageType) {
+		// Allocation and publication of its immutable manifest share the
+		// settlement lock. A completion retry must never allocate new funds
+		// that arrived after the original manifest was durably recorded.
+		locker, err := l.lockShadowSettlement(ctx, entry.TransactionID)
+		if err != nil {
+			return err
+		}
+		defer l.releaseSingleLock(ctx, locker)
+		current, err := l.datasource.GetOutboxByTransactionID(ctx, entry.TransactionID)
+		if err != nil {
+			return err
+		}
+		if current != nil {
+			var payload LineageOutboxPayload
+			if err := json.Unmarshal(current.Payload, &payload); err != nil {
+				return err
+			}
+			if payload.ShadowHolds != nil {
+				_, err := l.loadInitialShadowHolds(ctx, entry.TransactionID, *payload.ShadowHolds)
+				return err
+			}
+		}
+	}
 	// Fetch the transaction
 	txn, err := l.GetTransaction(ctx, entry.TransactionID)
 	if err != nil {
@@ -224,6 +248,9 @@ func (l *Blnk) ProcessLineageFromOutbox(ctx context.Context, entry model.Lineage
 	}
 	if err := l.processLineage(ctx, txn, sourceBalance, destinationBalance); err != nil {
 		return err
+	}
+	if err := l.saveInitialShadowHolds(ctx, entry, txn, sourceBalance, destinationBalance); err != nil {
+		return fmt.Errorf("failed to persist initial shadow holds: %w", err)
 	}
 
 	span.AddEvent("Lineage processing completed from outbox")

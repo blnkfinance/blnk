@@ -111,7 +111,7 @@ func TestLineageRefundRestoresOriginalProviders(t *testing.T) {
 }
 
 func TestLineageRefundCandidatePreservesUnsupportedPaths(t *testing.T) {
-	for _, kind := range []string{"unrelated queued suffix", "settlement refund", "inflight original"} {
+	for _, kind := range []string{"unrelated queued suffix", "legacy original without lineage", "inflight original"} {
 		t.Run(kind, func(t *testing.T) {
 			ds := new(mocks.MockDataSource)
 			b := &Blnk{datasource: ds}
@@ -125,6 +125,7 @@ func TestLineageRefundCandidatePreservesUnsupportedPaths(t *testing.T) {
 			} else {
 				original := refund.Clone()
 				original.TransactionID, original.Source, original.Destination = "original", refund.Destination, refund.Source
+				original.ParentTransaction = ""
 				ds.On("GetTransaction", mock.Anything, "original").Return(original, nil).Once()
 				var initial *model.LineageOutbox
 				if kind == "inflight original" {

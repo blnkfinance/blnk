@@ -92,6 +92,10 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 				if stage == "void write" {
 					entry.LineageType = model.LineageTypeShadowVoid
 					entry.TransactionID = "parent_shadow_void"
+					entry.Payload = []byte(`{"parent_transaction_id":"parent"}`)
+					if perShadow {
+						entry.Payload = []byte(`{"parent_transaction_id":"parent","amounts":{"shadow":"42"}}`)
+					}
 				}
 				switch stage {
 				case "initial read":
@@ -107,7 +111,9 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 					if stage == "shadow read" {
 						ds.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return([]model.Transaction(nil), cause)
 					} else {
-						ds.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return([]model.Transaction{{TransactionID: "shadow", PreciseAmount: big.NewInt(42), Status: StatusInflight}}, nil)
+						if stage != "void write" || !perShadow {
+							ds.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return([]model.Transaction{{TransactionID: "shadow", PreciseAmount: big.NewInt(42), Status: StatusInflight}}, nil)
+						}
 						ds.On("GetTransaction", mock.Anything, "shadow").Return((*model.Transaction)(nil), cause)
 					}
 				}
@@ -119,7 +125,8 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 					require.ErrorContains(t, err, "shadow")
 					require.ErrorIs(t, err, cause)
 				} else if stage == "void write" {
-					require.ErrorContains(t, err, "failed to void 1 shadow transactions: [shadow]")
+					require.ErrorContains(t, err, "shadow")
+					require.ErrorIs(t, err, cause)
 				} else {
 					require.ErrorIs(t, err, cause)
 				}
@@ -183,7 +190,7 @@ func TestLineageWorkerDependencyWaitDoesNotExhaustRetries(t *testing.T) {
 			ds.On("GetOutboxByTransactionID", mock.Anything, "parent").
 				Return(&model.LineageOutbox{Status: status}, nil).Times(6)
 			ds.On("GetOutboxByTransactionID", mock.Anything, "parent").
-				Return(&model.LineageOutbox{Status: model.OutboxStatusCompleted}, nil).Once()
+				Return(&model.LineageOutbox{Status: model.OutboxStatusCompleted}, nil).Twice()
 			ds.On("GetTransactionsByShadowFor", mock.Anything, "parent").Return([]model.Transaction(nil), nil).Once()
 			ds.On("GetOutboxByTransactionID", mock.Anything, "parent_shadow_commit").Return((*model.LineageOutbox)(nil), nil).Once()
 			ds.On("MarkOutboxCompleted", mock.Anything, entry.ID).Return(nil).Once()

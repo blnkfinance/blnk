@@ -61,9 +61,8 @@ func (l *Blnk) resolveLineageRefund(ctx context.Context, refund *model.Transacti
 	return original, nil
 }
 
-// processRefundLineage restores ordinary debits from tracked to untracked
-// balances. Settlement refunds and legacy originals without a debit outbox keep
-// their existing lineage path; they do not share this allocation model.
+// processRefundLineage restores tracked-to-untracked debits from their durable
+// release movements. Settlements use their exact saved shadow commitment plan.
 func (l *Blnk) processRefundLineage(ctx context.Context, refund *model.Transaction, source, destination *model.Balance) (bool, error) {
 	if source == nil || source.TrackFundLineage || destination == nil || !destination.TrackFundLineage {
 		return false, nil
@@ -79,7 +78,14 @@ func (l *Blnk) processRefundLineage(ctx context.Context, refund *model.Transacti
 	if err != nil {
 		return false, fmt.Errorf("failed to read original debit lineage: %w", err)
 	}
-	if initial == nil || initial.LineageType != model.LineageTypeDebit || initial.Inflight {
+	if initial == nil {
+		releases, handled, err := l.settlementRefundReleases(ctx, original)
+		if err != nil || !handled {
+			return handled, err
+		}
+		return true, l.restoreRefundLineageReleases(ctx, refund, releases)
+	}
+	if initial.LineageType != model.LineageTypeDebit || initial.Inflight {
 		return false, nil
 	}
 	if initial.SourceBalanceID != original.Source || initial.DestinationBalanceID != original.Destination {
@@ -134,8 +140,12 @@ func (l *Blnk) processRefundLineage(ctx context.Context, refund *model.Transacti
 	if total.Cmp(original.PreciseAmount) > 0 {
 		return true, fmt.Errorf("refunded lineage releases exceed original debit amount")
 	}
+	return true, l.restoreRefundLineageReleases(ctx, refund, releases)
+}
+
+func (l *Blnk) restoreRefundLineageReleases(ctx context.Context, refund *model.Transaction, releases []model.Transaction) error {
 	if len(releases) == 0 {
-		return true, nil
+		return nil
 	}
 	// Credit and debit allocation share these operation locks. Hold the whole
 	// provider set so a debit cannot observe only part of a multi-provider refund.
@@ -145,17 +155,17 @@ func (l *Blnk) processRefundLineage(ctx context.Context, refund *model.Transacti
 	}
 	locker, err := l.acquireLineageLocks(ctx, lockIDs)
 	if err != nil {
-		return true, err
+		return err
 	}
 	defer l.releaseLock(ctx, locker)
 	// Part of the original debit may have had no known provider. Restore only
 	// the attributed portion instead of inventing attribution for that remainder.
 	for _, release := range releases {
 		if err := l.restoreRefundLineageRelease(ctx, refund, &release); err != nil {
-			return true, err
+			return err
 		}
 	}
-	return true, nil
+	return nil
 }
 
 func refundLineageReference(refundID, releaseID string) string {

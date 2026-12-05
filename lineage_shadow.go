@@ -332,71 +332,12 @@ func splitShadowCommit(shadows []model.Transaction, remaining []*big.Int, amount
 	return commits
 }
 
-// voidShadowTransactions voids all inflight shadow transactions for a parent transaction.
-// It attempts to void all shadows and returns an error if any fail (for outbox retry).
-// Already-voided/committed shadows return "already committed" error which is treated as success.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - parentTransactionID string: The parent transaction ID.
-//
-// Returns:
-// - error: An error if any shadow transaction failed to void (excluding already-processed).
+// voidShadowTransactions releases only the verified, durably planned remainder
+// of each shadow hold. A prior receipt must prove the exact movement.
 func (l *Blnk) voidShadowTransactions(ctx context.Context, parentTransactionID string) error {
 	ctx, span := tracer.Start(ctx, "VoidShadowTransactions")
 	defer span.End()
-	locker, err := l.lockShadowSettlement(ctx, parentTransactionID)
-	if err != nil {
-		return err
-	}
-	defer l.releaseSingleLock(ctx, locker)
-	workID := parentTransactionID + "_" + model.LineageTypeShadowVoid
-	entry, err := l.datasource.GetOutboxByTransactionID(ctx, workID)
-	if err != nil {
-		return err
-	}
-	if entry != nil && entry.Status == model.OutboxStatusCompleted {
-		return nil
-	}
-	if err := l.requireShadowCommitsLanded(ctx, parentTransactionID); err != nil {
-		return err
-	}
-
-	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, parentTransactionID)
-	if err != nil {
-		return fmt.Errorf("failed to get shadow transactions: %w", err)
-	}
-
-	var failedShadows []string
-	for _, shadow := range shadowTxns {
-		_, err := l.VoidInflightTransaction(ctx, shadow.TransactionID)
-		if err != nil {
-			if strings.Contains(err.Error(), "already committed") ||
-				strings.Contains(err.Error(), "already been voided") ||
-				strings.Contains(err.Error(), "not in inflight status") {
-				span.AddEvent("Shadow transaction already processed, skipping", trace.WithAttributes(
-					attribute.String("shadow.id", shadow.TransactionID),
-				))
-				continue
-			}
-			logrus.Errorf("failed to void shadow transaction %s: %v", shadow.TransactionID, err)
-			failedShadows = append(failedShadows, shadow.TransactionID)
-			continue
-		}
-		span.AddEvent("Shadow transaction voided", trace.WithAttributes(
-			attribute.String("shadow.id", shadow.TransactionID),
-			attribute.String("parent.id", parentTransactionID),
-		))
-	}
-
-	if len(failedShadows) > 0 {
-		return fmt.Errorf("failed to void %d shadow transactions: %v", len(failedShadows), failedShadows)
-	}
-	if entry != nil {
-		return l.datasource.MarkOutboxCompleted(ctx, entry.ID)
-	}
-
-	return nil
+	return l.runShadowVoid(ctx, parentTransactionID)
 }
 
 // inflightTransactionNeedsShadowWork reports whether an inflight commit or void should
@@ -456,7 +397,7 @@ type shadowWorkPayload struct {
 	ParentTransactionID string            `json:"parent_transaction_id"`
 	CommitID            string            `json:"commit_id,omitempty"`
 	Amount              string            `json:"amount,omitempty"`
-	Amounts             map[string]string `json:"amounts,omitempty"`
+	Amounts             map[string]string `json:"amounts"`
 }
 
 // prepareSettlementShadowOutbox keeps shadow settlement recoverable even if

@@ -1464,6 +1464,10 @@ func TestQueueShadowWork_eligibilityAndParentID(t *testing.T) {
 		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID).Return((*model.LineageOutbox)(nil), nil)
 		mockDS.On("GetOutboxByTransactionID", mock.Anything, parentInflightID+"_shadow_void").Return((*model.LineageOutbox)(nil), nil).Maybe()
 		mockDS.On("GetPendingShadowCommitOutbox", mock.Anything, parentInflightID).Return([]model.LineageOutbox{}, nil)
+		mockDS.On("InsertLineageOutbox", mock.Anything, mock.MatchedBy(func(entry *model.LineageOutbox) bool {
+			return entry.TransactionID == parentInflightID+"_shadow_void"
+		})).Return(nil).Once()
+		mockDS.On("MarkOutboxCompleted", mock.Anything, int64(0)).Return(nil).Once()
 		err := blnkInstance.queueShadowWork(ctx, parentInflightID, txn, model.LineageTypeShadowVoid)
 		require.NoError(t, err)
 		mockDS.AssertExpectations(t)

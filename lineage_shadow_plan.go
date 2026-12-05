@@ -52,7 +52,7 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 	if entry != nil && entry.Status == model.OutboxStatusCompleted {
 		return nil, nil
 	}
-	shadows, err := l.datasource.GetTransactionsByShadowFor(ctx, parentID)
+	shadows, err := l.settlementShadows(ctx, parentID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get shadow transactions: %w", err)
 	}
@@ -75,10 +75,11 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 		}
 	}
 	if len(shadows) == 0 && amounts == nil {
-		if entry != nil {
-			return nil, l.datasource.MarkOutboxCompleted(ctx, entry.ID)
+		if entry == nil {
+			return nil, nil
 		}
-		return nil, nil
+		// Explicitly record an empty allocation; nil means no plan was saved.
+		amounts = make(map[string]*big.Int)
 	}
 	if amounts == nil {
 		amounts, err = l.shadowCommitAmounts(ctx, parentID, commitID, shadows, amount)
