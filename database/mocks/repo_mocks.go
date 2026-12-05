@@ -38,6 +38,14 @@ func (m *MockDataSource) RecordTransaction(ctx context.Context, txn *model.Trans
 	return args.Get(0).(*model.Transaction), args.Error(1)
 }
 
+func (m *MockDataSource) RecordQueuedReferenceConflictRejection(ctx context.Context, rejection *model.Transaction) (*model.Transaction, bool, error) {
+	args := m.Called(ctx, rejection)
+	if args.Get(0) == nil {
+		return nil, args.Bool(1), args.Error(2)
+	}
+	return args.Get(0).(*model.Transaction), args.Bool(1), args.Error(2)
+}
+
 func (m *MockDataSource) RecordTransactionWithBalances(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance) (*model.Transaction, error) {
 	args := m.Called(ctx, txn, sourceBalance, destinationBalance)
 	return args.Get(0).(*model.Transaction), args.Error(1)
@@ -69,6 +77,14 @@ func (m *MockDataSource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context
 
 func (m *MockDataSource) GetTransaction(ctx context.Context, id string) (*model.Transaction, error) {
 	args := m.Called(ctx, id)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*model.Transaction), args.Error(1)
+}
+
+func (m *MockDataSource) GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error) {
+	args := m.Called(ctx, batchID)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -164,6 +180,11 @@ func (m *MockDataSource) GetStuckQueuedTransactions(ctx context.Context, thresho
 		return nil, args.Error(1)
 	}
 	return args.Get(0).([]*model.Transaction), args.Error(1)
+}
+
+func (m *MockDataSource) BatchHasRejectedTransaction(ctx context.Context, batchID string) (bool, error) {
+	args := m.Called(ctx, batchID)
+	return args.Bool(0), args.Error(1)
 }
 
 func (m *MockDataSource) GetQueuedTransactionsForCoalescing(ctx context.Context, source, destination, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error) {
@@ -680,6 +701,11 @@ func (m *MockDataSource) InsertLineageOutboxInTx(ctx context.Context, tx *sql.Tx
 
 func (m *MockDataSource) InsertLineageOutbox(ctx context.Context, outbox *model.LineageOutbox) error {
 	args := m.Called(ctx, outbox)
+	return args.Error(0)
+}
+
+func (m *MockDataSource) UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error {
+	args := m.Called(ctx, transactionID, payload)
 	return args.Error(0)
 }
 

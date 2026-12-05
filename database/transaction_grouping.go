@@ -325,8 +325,8 @@ func groupedTransactionsQuery(groupCriteria string) (string, bool) {
 }
 
 // GetInflightTransactionsByParentID retrieves all inflight transactions associated with a given parent transaction ID.
-// It supports pagination via batchSize and offset. Transactions with status 'INFLIGHT' are fetched.
-// If no INFLIGHT transactions exist, then transactions with status 'QUEUED' and meta_data.inflight=true are considered.
+// It includes booked holds and queued inflight siblings that have not yet been
+// processed, so a parent action can retry until every leg has booked its hold.
 // Parameters:
 // - ctx: Context for managing request and tracing.
 // - parentTransactionID: The ID of the parent transaction to filter by.
@@ -338,15 +338,22 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetInflightTransactionsByParentID")
 	defer span.End()
 
-	// This query first checks if there are any INFLIGHT transactions for this parentTransactionID
-	// If there are, it returns only those. If not, it falls back to QUEUED with inflight=true
-	// It excludes any REJECTED transactions
+	// A queued placeholder is replaced by its own booked child, never hidden
+	// by a different sibling's hold. Settled holds retain their INFLIGHT row.
+	// Older void refunds can retain the original group's metadata. They are
+	// new holds, reachable by their own ID or void parent, not that old group.
 	rows, err := d.Conn.QueryContext(ctx, `
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
 				   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
-			FROM blnk.transactions
-			WHERE (transaction_id = $1 OR parent_transaction = $1 OR meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
+			FROM blnk.transactions held
+			WHERE (transaction_id = $1 OR parent_transaction = $1 OR
+				(meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT EXISTS (
+					SELECT 1 FROM blnk.transactions voided
+					WHERE voided.transaction_id = held.parent_transaction
+					AND voided.status = 'VOID'
+					AND held.reference = voided.transaction_id || $4
+				)))
 			AND status = 'INFLIGHT'
 		), 
 		queued_inflight_transactions AS (
@@ -355,11 +362,11 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
+			-- Rejections may use another reference when the execution reference is occupied.
 			AND NOT EXISTS (
 				SELECT 1 
 				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
+				WHERE rejected.parent_transaction = t.transaction_id AND rejected.status = 'REJECTED'
 			)
 			-- Also don't include if there are child transactions with INFLIGHT status
 			AND NOT EXISTS (
@@ -367,17 +374,20 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 				FROM blnk.transactions child
 				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
 			)
+		),
+		all_inflight_transactions AS (
+			SELECT * FROM inflight_transactions
+			UNION ALL
+			SELECT * FROM queued_inflight_transactions
 		)
-		
-		SELECT * FROM inflight_transactions
-		UNION ALL
-		-- Only include queued_inflight if there are no inflight transactions
-		SELECT * FROM queued_inflight_transactions 
-		WHERE NOT EXISTS (SELECT 1 FROM inflight_transactions)
-		
-		ORDER BY created_at DESC
+		SELECT hold.* FROM all_inflight_transactions hold
+		LEFT JOIN blnk.transactions original
+			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		-- Keep a logical leg in the same position when its worker books the hold.
+		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
+			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
-	`, parentTransactionID, batchSize, offset)
+	`, parentTransactionID, batchSize, offset, model.RefundReferenceSuffix)
 	if err != nil {
 		span.RecordError(err)
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve inflight transactions", err)

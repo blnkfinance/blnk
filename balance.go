@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -50,6 +51,13 @@ func isAlreadyExists(err error) bool {
 		return apiErrPtr.Code == apierror.ErrConflict
 	}
 	return false
+}
+
+// GetBalanceByIndicator currently reports absence as a plain message. Accept
+// that contract and sql.ErrNoRows without treating connection errors as a
+// reason to create a new balance.
+func isBalanceIndicatorNotFound(err error, indicator string) bool {
+	return errors.Is(err, sql.ErrNoRows) || (err != nil && err.Error() == fmt.Sprintf("balance with indicator '%s' not found", indicator))
 }
 
 // balanceTracer is an OpenTelemetry tracer for tracking balance-related transactions.
@@ -190,16 +198,23 @@ func (l *Blnk) getOrCreateBalanceByIndicator(ctx context.Context, indicator, cur
 	ctx, span := balanceTracer.Start(ctx, "GetOrCreateBalanceByIndicator")
 	defer span.End()
 
-	// Get configuration to check if queued checks are enabled
-	cfg, err := config.Fetch()
-	if err != nil {
-		span.RecordError(err)
-		logrus.Errorf("failed to fetch config: %v", err)
-		return nil, err
+	// Use the same configuration as the rest of this posting operation.
+	cfg := l.config
+	if cfg == nil {
+		var err error
+		cfg, err = config.Fetch()
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
 	}
 
 	balance, err := l.datasource.GetBalanceByIndicator(indicator, currency)
 	if err != nil {
+		if !isBalanceIndicatorNotFound(err, indicator) {
+			span.RecordError(err)
+			return nil, err
+		}
 		span.AddEvent("Creating new balance")
 		balance = &model.Balance{
 			Indicator: indicator,

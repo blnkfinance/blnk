@@ -307,6 +307,9 @@ func (l *Blnk) prepareQueuedBatchTransaction(ctx context.Context, span trace.Spa
 	}
 
 	finalizedTxn := l.updateTransactionDetails(ctx, txn, sourceBalance, destinationBalance)
+	if err := l.consumeQueuedReservation(ctx, finalizedTxn, sourceBalance, destinationBalance); err != nil {
+		return queuedBatchPostCommitWork{}, err
+	}
 	if err := l.processBalances(ctx, finalizedTxn, sourceBalance, destinationBalance); err != nil {
 		return queuedBatchPostCommitWork{}, err
 	}

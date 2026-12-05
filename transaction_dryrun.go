@@ -264,7 +264,9 @@ func (l *Blnk) previewSingleTransaction(ctx context.Context, transaction *model.
 	defer l.releaseLock(ctx, locker)
 
 	preview := newPreviewFor(transaction)
-	l.notePreviewCaveats(ctx, preview, transaction, source, destination)
+	if err := l.notePreviewCaveats(ctx, preview, transaction, source, destination); err != nil {
+		return nil, err
+	}
 
 	// Snapshot before applying: processBalances mutates what it is given.
 	sourceBefore, destinationBefore := source.balance.Clone(), destination.balance.Clone()
@@ -364,6 +366,11 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 			span.RecordError(err)
 			return nil, err
 		}
+		// Synchronous posting resolves balances, then discards zero-rounded
+		// split legs before application. A missing balance still fails.
+		if cumulative && transaction.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
+			continue
+		}
 
 		failed := false
 		if err := sameBalanceErr(source, destination); err != nil {
@@ -452,6 +459,9 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 	if strings.HasPrefix(identifier, "@") {
 		balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
 		if err != nil {
+			if !isBalanceIndicatorNotFound(err, identifier) {
+				return nil, err
+			}
 			// The indicator has no balance yet. A real post would create one
 			// and start it at zero, so project against that rather than
 			// creating it here.
@@ -598,8 +608,8 @@ func sameBalanceErr(source, destination *previewBalance) error {
 	return fmt.Errorf("Optimistic locking failure: balance with ID '%s' may have been updated or deleted by another transaction", source.balance.BalanceID)
 }
 
-// notePreviewCaveats records conditions worth surfacing that are not rejections.
-func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.TransactionPreview, transaction *model.Transaction, source, destination *previewBalance) {
+// notePreviewCaveats checks reference eligibility and records advisory notes.
+func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.TransactionPreview, transaction *model.Transaction, source, destination *previewBalance) error {
 	if err := sameBalanceErr(source, destination); err != nil {
 		preview.WouldApply = false
 		preview.Rejection = previewRejection(err)
@@ -625,7 +635,11 @@ func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.Transactio
 	}
 
 	if transaction.Reference != "" {
-		if exists, err := l.datasource.TransactionExistsByRef(ctx, transaction.Reference); err == nil && exists {
+		exists, err := l.datasource.TransactionExistsByRef(ctx, transaction.Reference)
+		if err != nil {
+			return err
+		}
+		if exists {
 			// A duplicate reference is fatal on a real post (transaction
 			// validation rejects it before balances are ever touched), so this
 			// is a rejection like any other — not a caveat balance projection
@@ -634,6 +648,7 @@ func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.Transactio
 			preview.Rejection = previewRejection(fmt.Errorf("transaction validation failed: reference %s has already been used", transaction.Reference))
 		}
 	}
+	return nil
 }
 
 // previewRejection converts an apply-path error into the projected rejection,

@@ -50,8 +50,10 @@ func (l *Blnk) PrepareLineageOutbox(ctx context.Context, txn *model.Transaction,
 	// Determine what type of lineage processing is needed
 	needsCredit := provider != "" && destinationBalance != nil && destinationBalance.TrackFundLineage
 	needsDebit := sourceBalance != nil && sourceBalance.TrackFundLineage
+	refundCandidate := txn.Status == StatusApplied && !txn.Inflight && sourceBalance != nil && !needsDebit &&
+		destinationBalance != nil && destinationBalance.TrackFundLineage && lineageRefundCandidate(txn)
 
-	if !needsCredit && !needsDebit {
+	if !needsCredit && !needsDebit && !refundCandidate {
 		span.AddEvent("No lineage processing needed")
 		return nil
 	}
@@ -61,6 +63,9 @@ func (l *Blnk) PrepareLineageOutbox(ctx context.Context, txn *model.Transaction,
 		lineageType = "credit"
 	} else if needsDebit && !needsCredit {
 		lineageType = "debit"
+	}
+	if refundCandidate {
+		lineageType = model.LineageTypeRefundCredit
 	}
 
 	// Build the payload with transaction data needed for processing
@@ -159,17 +164,16 @@ func (l *Blnk) ProcessLineageFromOutbox(ctx context.Context, entry model.Lineage
 		if parentTxnID == "" {
 			return fmt.Errorf("parent_transaction_id missing in shadow work payload")
 		}
+		if err := l.initialLineageReady(ctx, parentTxnID); err != nil {
+			return err
+		}
 
 		if entry.LineageType == model.LineageTypeShadowCommit {
 			span.AddEvent("Processing shadow commit from outbox", trace.WithAttributes(
 				attribute.String("parent.transaction_id", parentTxnID),
 			))
 			if commitAmounts != nil {
-				shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, parentTxnID)
-				if err != nil {
-					return fmt.Errorf("failed to get shadow transactions: %w", err)
-				}
-				if err := l.commitShadowAmounts(ctx, parentTxnID, payload.CommitID, shadowTxns, commitAmounts); err != nil {
+				if _, err := l.runShadowCommit(ctx, parentTxnID, payload.CommitID, commitAmount, commitAmounts); err != nil {
 					return fmt.Errorf("failed to commit shadow transactions: %w", err)
 				}
 			} else if _, err := l.commitShadowTransactions(ctx, parentTxnID, payload.CommitID, commitAmount); err != nil {
@@ -202,16 +206,22 @@ func (l *Blnk) ProcessLineageFromOutbox(ctx context.Context, entry model.Lineage
 	if entry.SourceBalanceID != "" {
 		sourceBalance, err = l.datasource.GetBalanceByIDLite(entry.SourceBalanceID)
 		if err != nil {
-			logrus.Warnf("failed to get source balance %s for lineage processing: %v", entry.SourceBalanceID, err)
+			return fmt.Errorf("failed to get source balance %s for lineage processing: %w", entry.SourceBalanceID, err)
 		}
 	}
 	if entry.DestinationBalanceID != "" {
 		destinationBalance, err = l.datasource.GetBalanceByIDLite(entry.DestinationBalanceID)
 		if err != nil {
-			logrus.Warnf("failed to get destination balance %s for lineage processing: %v", entry.DestinationBalanceID, err)
+			return fmt.Errorf("failed to get destination balance %s for lineage processing: %w", entry.DestinationBalanceID, err)
 		}
 	}
 
+	if entry.LineageType == model.LineageTypeRefundCredit {
+		handled, err := l.processRefundLineage(ctx, txn, sourceBalance, destinationBalance)
+		if err != nil || handled {
+			return err
+		}
+	}
 	if err := l.processLineage(ctx, txn, sourceBalance, destinationBalance); err != nil {
 		return err
 	}
