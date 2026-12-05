@@ -326,7 +326,7 @@ func (b *blnkInstance) processInflightCommit(ctx context.Context, t *asynq.Task)
 		}
 	}
 
-	retryable, err := b.blnk.RunInflightActionByParent(ctx, p.TransactionID, action, amount, p.ActionID)
+	retryable, err := b.blnk.RunInflightActionByParentWithOptions(ctx, p.TransactionID, action, amount, p.ActionID, blnk.InflightActionOptions{MetaData: p.MetaData})
 	if err != nil && retryable {
 		return err // transient failure; asynq will retry
 	}
