@@ -726,16 +726,15 @@ func (s *Blnk) oneToManyReconciliation(ctx context.Context, externalTxns []*mode
 	unmatchedChan := make(chan string, len(externalTxns))
 	var wg sync.WaitGroup
 
-	// Initiate the one-to-many reconciliation process.
-	err = s.oneToMany(ctx, externalTxns, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan)
-	if err != nil {
-		logrus.Errorf("Error in one-to-many reconciliation: %v", err)
-	}
-
+	// Run pagination concurrently with channel draining so a 1-to-many group with
+	// more matches than len(externalTxns) can never block on matchChan.
 	go func() {
+		defer close(matchChan)
+		defer close(unmatchedChan)
+		if err := s.oneToMany(ctx, externalTxns, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan); err != nil {
+			logrus.Errorf("Error in one-to-many reconciliation: %v", err)
+		}
 		wg.Wait()
-		close(matchChan)
-		close(unmatchedChan)
 	}()
 
 	for match := range matchChan {
@@ -767,17 +766,15 @@ func (s *Blnk) manyToOneReconciliation(ctx context.Context, internalTxns []*mode
 	unmatchedChan := make(chan string, len(internalTxns))
 	var wg sync.WaitGroup
 
-	// Initiate the many-to-one reconciliation process.
-	err = s.manyToOne(ctx, internalTxns, uploadID, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan)
-	if err != nil {
-		logrus.Errorf("Error in many-to-one reconciliation: %v", err)
-	}
-
-	// Close channels after processing.
+	// Run pagination concurrently with channel draining so a many-to-one group with
+	// more matches than len(internalTxns) can never block on matchChan.
 	go func() {
+		defer close(matchChan)
+		defer close(unmatchedChan)
+		if err := s.manyToOne(ctx, internalTxns, uploadID, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan); err != nil {
+			logrus.Errorf("Error in many-to-one reconciliation: %v", err)
+		}
 		wg.Wait()
-		close(matchChan)
-		close(unmatchedChan)
 	}()
 
 	for match := range matchChan {
@@ -809,20 +806,10 @@ func (s *Blnk) manyToOne(ctx context.Context, internalTxns []*model.Transaction,
 	ctx, span := otel.Tracer("blnk.reconciliation").Start(ctx, "ProcessManyToOne")
 	defer span.End()
 
-	processedAny := false
-	// Every input transaction must end up matched or unmatched; if the loop
-	// exits before any group batch was processed, report them all unmatched
-	// instead of silently dropping them from the reconciliation results.
-	defer func() {
-		if !processedAny {
-			for _, txn := range internalTxns {
-				unMatchChan <- txn.TransactionID
-			}
-		}
-	}()
+	pending := append([]*model.Transaction(nil), internalTxns...)
 
-	// Loop to process transactions in batches.
-	for {
+	// Loop to process transactions in batches, carrying only unmatched inputs forward.
+	for len(pending) > 0 {
 		groupedExternalTxns, err := s.groupExternalTransactions(ctx, uploadID, groupingCriteria, batchSize, offset)
 		if err != nil {
 			logrus.Errorf("Error grouping external transactions: %v", err)
@@ -832,20 +819,39 @@ func (s *Blnk) manyToOne(ctx context.Context, internalTxns []*model.Transaction,
 			span.AddEvent("No more grouped transactions to process")
 			break
 		}
-		processedAny = true
 		groupMap := s.buildGroupMap(groupedExternalTxns)
 		var groupMapMu sync.Mutex
-		err = s.processGroupedTransactions(internalTxns, groupedExternalTxns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, wg, matchChan, unMatchChan)
+		var pageWG sync.WaitGroup
+		pageUnmatched := make(chan string, len(pending))
+
+		err = s.processGroupedTransactions(pending, groupedExternalTxns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, matchChan, pageUnmatched)
 		if err != nil {
 			logrus.Errorf("Error processing grouped transactions: %v", err)
 		}
-		groupMapMu.Lock()
-		groupMapEmpty := len(groupMap) == 0
-		groupMapMu.Unlock()
-		if groupMapEmpty {
+		pageWG.Wait()
+		close(pageUnmatched)
+
+		unmatchedIDs := make(map[string]struct{}, len(pending))
+		for id := range pageUnmatched {
+			unmatchedIDs[id] = struct{}{}
+		}
+		nextPending := make([]*model.Transaction, 0, len(unmatchedIDs))
+		for _, txn := range pending {
+			if _, stillUnmatched := unmatchedIDs[txn.TransactionID]; stillUnmatched {
+				nextPending = append(nextPending, txn)
+			}
+		}
+		pending = nextPending
+
+		if len(pending) == 0 {
 			break
 		}
 		offset += int64(batchSize)
+	}
+
+	// Report every transaction that remained unmatched after all pages were scanned, once.
+	for _, txn := range pending {
+		unMatchChan <- txn.TransactionID
 	}
 	return nil
 }
@@ -969,18 +975,9 @@ func (s *Blnk) oneToMany(ctx context.Context, singleTxn []*model.Transaction, ma
 	ctx, span := otel.Tracer("blnk.reconciliation").Start(ctx, "ProcessOneToMany")
 	defer span.End()
 
-	processedAny := false
-	// Mirror manyToOne: inputs must never silently vanish when no group
-	// batch was processed.
-	defer func() {
-		if !processedAny {
-			for _, txn := range singleTxn {
-				unMatchChan <- txn.TransactionID
-			}
-		}
-	}()
+	pending := append([]*model.Transaction(nil), singleTxn...)
 
-	for {
+	for len(pending) > 0 {
 		txns, err := s.groupInternalTransactions(ctx, groupingCriteria, batchSize, offset)
 		if err != nil {
 			logrus.Errorf("Error grouping internal transactions: %v", err)
@@ -990,20 +987,39 @@ func (s *Blnk) oneToMany(ctx context.Context, singleTxn []*model.Transaction, ma
 			span.AddEvent("No more grouped transactions to process")
 			break
 		}
-		processedAny = true
 		groupMap := s.buildGroupMap(txns)
 		var groupMapMu sync.Mutex
-		err = s.processGroupedTransactions(singleTxn, txns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, wg, matchChan, unMatchChan)
+		var pageWG sync.WaitGroup
+		pageUnmatched := make(chan string, len(pending))
+
+		err = s.processGroupedTransactions(pending, txns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, matchChan, pageUnmatched)
 		if err != nil {
 			logrus.Errorf("Error in one-to-many reconciliation: %v", err)
 		}
-		groupMapMu.Lock()
-		groupMapEmpty := len(groupMap) == 0
-		groupMapMu.Unlock()
-		if groupMapEmpty {
+		pageWG.Wait()
+		close(pageUnmatched)
+
+		unmatchedIDs := make(map[string]struct{}, len(pending))
+		for id := range pageUnmatched {
+			unmatchedIDs[id] = struct{}{}
+		}
+		nextPending := make([]*model.Transaction, 0, len(unmatchedIDs))
+		for _, txn := range pending {
+			if _, stillUnmatched := unmatchedIDs[txn.TransactionID]; stillUnmatched {
+				nextPending = append(nextPending, txn)
+			}
+		}
+		pending = nextPending
+
+		if len(pending) == 0 {
 			break
 		}
 		offset += int64(batchSize)
+	}
+
+	// Report every transaction that remained unmatched after all pages were scanned, once.
+	for _, txn := range pending {
+		unMatchChan <- txn.TransactionID
 	}
 	return nil
 }
