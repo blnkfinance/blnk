@@ -436,6 +436,22 @@ func TestRecon_CalculateMatchingBounds(t *testing.T) {
 		assert.Nil(t, minD)
 		assert.Nil(t, maxD)
 	})
+
+	t.Run("or rule without amount or date equals leaves that bound open", func(t *testing.T) {
+		minA, maxA, minD, maxD, _ := b.calculateMatchingBounds(external, []model.MatchingRule{
+			rule(
+				model.MatchingCriteria{Field: "amount", Operator: "equals", AllowableDrift: 0.01},
+				model.MatchingCriteria{Field: "date", Operator: "equals", AllowableDrift: 60},
+			),
+			rule(
+				model.MatchingCriteria{Field: "reference", Operator: "equals"},
+			),
+		})
+		assert.Nil(t, minA, "unconstrained OR rule must keep minAmount open")
+		assert.Nil(t, maxA, "unconstrained OR rule must keep maxAmount open")
+		assert.Nil(t, minD, "unconstrained OR rule must keep minDate open")
+		assert.Nil(t, maxD, "unconstrained OR rule must keep maxDate open")
+	})
 }
 
 // --- one-to-one strategy ---
