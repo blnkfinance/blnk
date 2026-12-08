@@ -24,6 +24,51 @@ import (
 	"github.com/blnkfinance/blnk/model"
 )
 
+// peekBalanceForCurrencyCheck returns the balance an identifier names without
+// creating anything, for the currency check that runs before @indicators are
+// resolved. getOrCreateBalanceByIndicator inserts a missing indicator
+// balance, so checking only after it runs would leave a new indicator balance
+// behind a rejected request.
+//
+// An @indicator is looked up by (indicator, transaction currency). When none
+// exists yet, the post would create one in the transaction currency, so a
+// stand-in with that currency is returned. A nil result means the balance
+// could not be read; the normal path then reports it as it always has.
+func (l *Blnk) peekBalanceForCurrencyCheck(identifier, currency string) *model.Balance {
+	if identifier == "" {
+		return nil
+	}
+	if strings.HasPrefix(identifier, "@") {
+		balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
+		if err != nil {
+			return &model.Balance{BalanceID: identifier, Indicator: identifier, Currency: currency}
+		}
+		return balance
+	}
+	balance, err := l.datasource.GetBalanceByIDLite(identifier)
+	if err != nil {
+		return nil
+	}
+	return balance
+}
+
+// checkTransactionCurrencyBeforeResolving rejects a currency mismatch before
+// the source or destination @indicator is resolved, so a rejected request
+// creates no balance.
+func (l *Blnk) checkTransactionCurrencyBeforeResolving(transaction *model.Transaction) error {
+	if transaction.Status == StatusVoid {
+		return nil
+	}
+	if !strings.HasPrefix(transaction.Source, "@") && !strings.HasPrefix(transaction.Destination, "@") {
+		// No indicator can be created, so the check after loading is enough.
+		return nil
+	}
+	return checkTransactionCurrency(transaction,
+		l.peekBalanceForCurrencyCheck(transaction.Source, transaction.Currency),
+		l.peekBalanceForCurrencyCheck(transaction.Destination, transaction.Currency),
+	)
+}
+
 // checkTransactionCurrency rejects a transaction whose currency differs from
 // the currency of its source or destination balance, so money never moves
 // between balances held in different currencies.

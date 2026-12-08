@@ -46,6 +46,13 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 
 	cfg := l.config
 
+	// Check currencies before resolving @indicators, which would create a
+	// missing indicator balance.
+	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
+		span.RecordError(err)
+		return nil, nil, err
+	}
+
 	// Check if Source starts with "@"
 	if strings.HasPrefix(transaction.Source, "@") {
 		sourceBalance, err = l.getOrCreateBalanceByIndicator(ctx, transaction.Source, transaction.Currency)
@@ -122,6 +129,13 @@ func (l *Blnk) resolveBalanceIDs(ctx context.Context, transaction *model.Transac
 
 	sourceID := transaction.Source
 	destID := transaction.Destination
+
+	// Check currencies before resolving @indicators, which would create a
+	// missing indicator balance.
+	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
+		span.RecordError(err)
+		return "", "", err
+	}
 
 	// Resolve source if it's an indicator (starts with "@")
 	if strings.HasPrefix(transaction.Source, "@") {

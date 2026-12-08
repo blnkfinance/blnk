@@ -234,3 +234,55 @@ func TestQueueTransactionRejectsCurrencyMismatchBeforeSaving(t *testing.T) {
 		assert.False(t, exists, "skip_queue=%v: nothing may be saved for a rejected request", skipQueue)
 	}
 }
+
+func (f *currencyIntegration) indicatorExists(t *testing.T, indicator, currency string) bool {
+	t.Helper()
+	_, err := f.ds.GetBalanceByIndicator(indicator, currency)
+	return err == nil
+}
+
+// Bugbot on #489: resolving an @indicator creates its balance. A request that
+// is then rejected for a currency mismatch must not leave that balance behind.
+func TestCurrencyMismatchCreatesNoIndicatorBalance(t *testing.T) {
+	f := newCurrencyIntegration(t, false)
+	ctx := context.Background()
+
+	for _, skipQueue := range []bool{false, true} {
+		for _, side := range []string{"source", "destination"} {
+			name := "queued"
+			if skipQueue {
+				name = "skip_queue"
+			}
+			t.Run(name+"/"+side+" indicator", func(t *testing.T) {
+				indicator := "@cur_" + model.GenerateUUIDWithSuffix("ind")
+				txn := f.queuedCopy(indicator, f.ngn.BalanceID, "USD")
+				if side == "destination" {
+					txn = f.queuedCopy(f.ngn.BalanceID, indicator, "USD")
+				}
+				txn.Status = ""
+				txn.SkipQueue = skipQueue
+				txn.AllowOverdraft = true
+
+				_, err := f.blnk.QueueTransaction(ctx, txn)
+				require.ErrorIs(t, err, model.ErrCurrencyMismatch)
+
+				assert.False(t, f.indicatorExists(t, indicator, "USD"), "a rejected request must not create the indicator balance")
+				exists, err := f.ds.TransactionExistsByRef(ctx, txn.Reference)
+				require.NoError(t, err)
+				assert.False(t, exists, "nothing may be saved for a rejected request")
+			})
+		}
+	}
+
+	t.Run("a matching indicator is still created and used", func(t *testing.T) {
+		indicator := "@cur_" + model.GenerateUUIDWithSuffix("ind")
+		txn := f.queuedCopy(indicator, f.usdA.BalanceID, "USD")
+		txn.Status = ""
+		txn.SkipQueue = true
+		txn.AllowOverdraft = true
+
+		_, err := f.blnk.QueueTransaction(ctx, txn)
+		require.NoError(t, err)
+		assert.True(t, f.indicatorExists(t, indicator, "USD"))
+	})
+}
