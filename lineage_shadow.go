@@ -186,7 +186,7 @@ func (l *Blnk) owedShadowCommits(ctx context.Context, parentTransactionID, commi
 			return nil, fmt.Errorf("failed to read pending shadow commitment: %w", err)
 		}
 		if payload.Amounts == nil && i < current {
-			return nil, fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentTransactionID)
+			return nil, priorShadowCommitBlocked(entry, parentTransactionID)
 		}
 		if len(payload.Amounts) == 0 {
 			continue

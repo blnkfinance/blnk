@@ -19,9 +19,11 @@ package blnk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/sirupsen/logrus"
 )
@@ -200,6 +202,11 @@ func (p *LineageOutboxProcessor) processBatch(ctx context.Context) {
 			logrus.Errorf("failed to process outbox entry %d (txn: %s): %v", entry.ID, entry.TransactionID, err)
 			if markErr := p.blnk.datasource.MarkOutboxFailed(ctx, entry.ID, err.Error()); markErr != nil {
 				logrus.Errorf("failed to mark outbox entry %d as failed: %v", entry.ID, markErr)
+			} else if entry.Attempts+1 >= entry.MaxAttempts {
+				// MarkOutboxFailed has moved the entry to the failed state, which
+				// nothing retries. Surface it instead of leaving it in the table.
+				notification.NotifyError(fmt.Errorf("lineage outbox entry %d (%s, txn %s) failed after %d attempts: %w",
+					entry.ID, entry.LineageType, entry.TransactionID, entry.Attempts+1, err))
 			}
 		} else {
 			if markErr := p.blnk.datasource.MarkOutboxCompleted(ctx, entry.ID); markErr != nil {

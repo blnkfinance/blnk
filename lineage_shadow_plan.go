@@ -13,6 +13,21 @@ import (
 
 var errPriorShadowCommitPending = errors.New("prior shadow commitment is pending")
 
+// errPriorShadowCommitFailed means an earlier shadow commitment exhausted its
+// attempts without landing. Waiting cannot help, so the dependent entry fails
+// like any other error: it uses up its own attempts, ends in the failed state
+// and is reported, while the reservation it would release stays held.
+var errPriorShadowCommitFailed = errors.New("prior shadow commitment failed permanently")
+
+// priorShadowCommitBlocked is the error for a dependent entry that cannot
+// proceed until entry lands.
+func priorShadowCommitBlocked(entry model.LineageOutbox, parentID string) error {
+	if entry.Status == model.OutboxStatusFailed {
+		return fmt.Errorf("%w: outbox entry %d (%s) for %s needs manual repair", errPriorShadowCommitFailed, entry.ID, entry.TransactionID, parentID)
+	}
+	return fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentID)
+}
+
 func (l *Blnk) lockShadowSettlement(ctx context.Context, parentID string) (*redlock.Locker, error) {
 	locker := redlock.NewLocker(l.redis, "shadow-settlement:"+parentID, model.GenerateUUIDWithSuffix("loc"))
 	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {
@@ -136,7 +151,7 @@ func (l *Blnk) requireShadowCommitsLanded(ctx context.Context, parentID string) 
 			return err
 		}
 		if payload.Amounts == nil || payload.CommitID == "" {
-			return fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentID)
+			return priorShadowCommitBlocked(entry, parentID)
 		}
 		amounts, err := decodeShadowPlan(payload)
 		if err != nil {
@@ -151,7 +166,7 @@ func (l *Blnk) requireShadowCommitsLanded(ctx context.Context, parentID string) 
 				return err
 			}
 			if prior == nil {
-				return fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentID)
+				return priorShadowCommitBlocked(entry, parentID)
 			}
 		}
 	}
