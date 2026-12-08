@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -27,6 +28,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -534,23 +536,12 @@ func (l *Blnk) reportLandedQueuedAtomicBatch(ctx context.Context, batchID string
 		return nil
 	}
 
-	reportedKey := atomicBatchReportedKey(batchID)
-	first, err := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Result()
-	if err != nil {
-		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, err)
-	}
-	if !first {
-		return nil
-	}
 	status := "applied"
 	if txn.Inflight {
 		status = "inflight"
 	}
-	if err := l.SendWebhook(bulkTransactionWebhook(batchID, status, "", progress.Size)); err != nil {
-		if delErr := l.redis.Del(ctx, reportedKey).Err(); delErr != nil {
-			logrus.WithError(delErr).WithField("batch_id", batchID).Error("failed to clear the report mark of atomic batch")
-		}
-		return fmt.Errorf("failed to report atomic batch %s: %w", batchID, err)
+	if err := l.enqueueQueuedAtomicBatchReport(ctx, batchID, bulkTransactionWebhook(batchID, status, "", progress.Size)); err != nil {
+		return err
 	}
 	logrus.Infof("Completed async bulk transaction batch %s successfully", batchID)
 	return nil
@@ -597,21 +588,39 @@ func (l *Blnk) failQueuedAtomicBatch(ctx context.Context, err error, batchID str
 		return fmt.Errorf("failed to roll back atomic batch %s: %w", batchID, rollbackErr)
 	}
 
-	first, markErr := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Result()
-	if markErr != nil {
-		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, markErr)
-	}
-	if !first {
-		return nil
-	}
 	logrus.WithError(err).WithField("batch_id", batchID).Error("queued atomic bulk transaction rejected")
 	webhook := bulkTransactionWebhook(batchID, "failed", batchFailureMessage(err, isInflight, count, nil), 0)
-	if sendErr := l.SendWebhook(webhook); sendErr != nil {
-		// Leave the report to the retry.
-		if delErr := l.redis.Del(ctx, reportedKey).Err(); delErr != nil {
-			logrus.WithError(delErr).WithField("batch_id", batchID).Error("failed to clear the report mark of atomic batch")
+	return l.enqueueQueuedAtomicBatchReport(ctx, batchID, webhook)
+}
+
+// enqueueQueuedAtomicBatchReport marks reporting complete only after the webhook
+// task exists. Its retained task ID makes a retry safe when the subsequent Redis
+// marker write fails, even if the webhook has already been delivered.
+func (l *Blnk) enqueueQueuedAtomicBatchReport(ctx context.Context, batchID string, webhook NewWebhook) error {
+	reportedKey := atomicBatchReportedKey(batchID)
+	reported, err := l.redis.Exists(ctx, reportedKey).Result()
+	if err != nil {
+		return fmt.Errorf("failed to check atomic batch %s report: %w", batchID, err)
+	}
+	if reported > 0 {
+		return nil
+	}
+	conf := l.Config()
+	if conf.Notification.Webhook.Url != "" {
+		payload, err := json.Marshal(webhook)
+		if err != nil {
+			return fmt.Errorf("failed to encode atomic batch %s report: %w", batchID, err)
 		}
-		return fmt.Errorf("failed to report atomic batch %s: %w", batchID, sendErr)
+		task := asynq.NewTask(conf.Queue.WebhookQueue, payload,
+			asynq.Queue(conf.Queue.WebhookQueue),
+			asynq.TaskID("atomic-batch-report:"+batchID+":"+webhook.Event),
+			asynq.Retention(atomicBatchMarkTTL))
+		if _, err := l.asynqClient.EnqueueContext(ctx, task); err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
+			return fmt.Errorf("failed to report atomic batch %s: %w", batchID, err)
+		}
+	}
+	if err := l.redis.SetNX(ctx, reportedKey, time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Err(); err != nil {
+		return fmt.Errorf("failed to mark atomic batch %s as reported: %w", batchID, err)
 	}
 	return nil
 }
