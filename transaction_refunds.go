@@ -19,6 +19,7 @@ package blnk
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -145,20 +146,15 @@ func (l *Blnk) validateTransactionForRefund(ctx context.Context, originalTxn *mo
 	ctx, span := tracer.Start(ctx, "validateTransactionForRefund")
 	defer span.End()
 
-	// Only settled (APPLIED) originals are refundable. Refunding a
+	// Only settled (APPLIED) or voided originals are refundable. Refunding a
 	// QUEUED/INFLIGHT/SCHEDULED original would reverse funds that were never
-	// settled. A VOID moved no money either: reversing it would reopen the
-	// released hold without a funds check and without its expiry, so the
-	// caller has to create a new hold instead.
+	// settled. A VOID moved no money, so its reversal reopens the released hold
+	// instead of settling anything (see prepareRefundTransaction).
 	switch originalTxn.Status {
-	case StatusApplied:
+	case StatusApplied, StatusVoid:
 		// refundable
-	case StatusVoid:
-		err := fmt.Errorf("transaction %s is VOID and moved no funds, so it cannot be refunded; create a new inflight transaction to hold the funds again", originalTxn.TransactionID)
-		span.RecordError(err)
-		return err
 	default:
-		err := fmt.Errorf("transaction %s cannot be refunded in status %s (only APPLIED)", originalTxn.TransactionID, originalTxn.Status)
+		err := fmt.Errorf("transaction %s cannot be refunded in status %s (only APPLIED or VOID)", originalTxn.TransactionID, originalTxn.Status)
 		span.RecordError(err)
 		return err
 	}
@@ -203,15 +199,31 @@ type RefundOptions struct {
 }
 
 // prepareRefundTransaction creates and configures a new transaction object for the refund.
+//
+// The original is never modified: the reversal starts from a deep copy.
+//
+// An APPLIED original is reversed by swapping its endpoints, which moves the
+// settled money back. A VOID original moved no money; it only released a
+// reservation. Its inverse is to take that reservation again, so the reversal
+// is an INFLIGHT hold on the original source and destination, in the original
+// direction. Only the voided amount is reopened: the void row carries the
+// remainder left after any partial commit.
 func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions) *model.Transaction {
 	newTransaction := originalTxn.Clone()
 	newTransaction.TransactionID = model.GenerateUUIDWithSuffix("txn")
 	newTransaction.Reference = model.RefundReference(originalTxn.TransactionID)
 	newTransaction.ParentTransaction = originalTxn.TransactionID
-	newTransaction.Source = originalTxn.Destination // Swap source and destination
-	newTransaction.Destination = originalTxn.Source
-	newTransaction.AllowOverdraft = true
 	newTransaction.SkipQueue = opts.SkipQueue
+
+	if originalTxn.Status == StatusVoid {
+		prepareVoidReversal(newTransaction, originalTxn)
+	} else {
+		newTransaction.Source = originalTxn.Destination // Swap source and destination
+		newTransaction.Destination = originalTxn.Source
+		newTransaction.AllowOverdraft = true
+		newTransaction.Inflight = false
+	}
+	newTransaction.Status = "" // Reset status to let QueueTransaction handle it
 
 	if opts.Description != "" {
 		newTransaction.Description = opts.Description
@@ -226,12 +238,61 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 		}
 	}
 
-	// Only APPLIED originals reach here (validateTransactionForRefund), so
-	// the reversal always settles.
-	newTransaction.Status = ""
-	newTransaction.Inflight = false
-
 	return newTransaction
+}
+
+// prepareVoidReversal turns the copy of a VOID transaction into the hold that
+// reopens it.
+//
+// The reopened hold is checked against the balances like any new inflight
+// transaction. It reuses the overdraft policy the original hold was created
+// with (kept in its meta_data), so a hold that was allowed to overdraw can be
+// reopened and one that was not cannot reserve money the source no longer has.
+// inflight_expiry_date is not stored in Postgres, so the reopened hold has no
+// expiry.
+//
+// Lineage keys that were derived from the original hold's processing are
+// dropped so the reopened hold is allocated again from the source's current
+// shadow balances, as a new inflight would be.
+func prepareVoidReversal(reversal, voided *model.Transaction) {
+	reversal.Source = voided.Source
+	reversal.Destination = voided.Destination
+	reversal.Inflight = true
+
+	reversal.AllowOverdraft = false
+	reversal.OverdraftLimit = 0
+	if allowed, _ := voided.MetaData["allow_overdraft"].(bool); allowed {
+		reversal.AllowOverdraft = true
+		reversal.OverdraftLimit = metadataNumber(voided.MetaData["overdraft_limit"])
+	}
+
+	delete(reversal.MetaData, LineageFundAllocation)
+}
+
+// isRefundOfParent reports whether transaction is the reversal of its parent,
+// which carries the parent's deterministic refund reference.
+func isRefundOfParent(transaction *model.Transaction) bool {
+	return transaction.ParentTransaction != "" && transaction.Reference == model.RefundReference(transaction.ParentTransaction)
+}
+
+// metadataNumber reads a numeric meta_data value, which is a float64 after a
+// JSON round trip and may be any numeric type on a transaction that has not
+// been stored yet.
+func metadataNumber(v interface{}) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case json.Number:
+		f, _ := n.Float64()
+		return f
+	}
+	return 0
 }
 
 // RefundTransaction processes a refund for a given transaction by its ID.

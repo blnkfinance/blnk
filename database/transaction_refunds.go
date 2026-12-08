@@ -38,21 +38,21 @@ func refundableTransactionsByParentIDSQL() string {
 		FROM 
 			blnk.transactions t
 		WHERE 
-			-- Case 1: The transaction is the parent itself and is APPLIED
-			(t.transaction_id = $1 AND t.status = 'APPLIED')
+			-- Case 1: The transaction is the parent itself and is APPLIED or VOID
+			(t.transaction_id = $1 AND t.status IN ('APPLIED', 'VOID'))
 			
-			-- Case 2: APPLIED children, excluding auto-refunds (model.RefundReferenceSuffix).
+			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.RefundReferenceSuffix).
 			-- Split legs stay refundable; refund rows are excluded by reference, not parentage.
-			-- VOID children moved no funds and are not refundable.
+			-- A VOID child is refunded by reopening the hold it released.
 			OR (t.parent_transaction = $1
-				AND t.status = 'APPLIED'
+				AND t.status IN ('APPLIED', 'VOID')
 				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')
 
-			-- Case 3: APPLIED rows linked via QUEUED_PARENT_TRANSACTION, same refund exclusion.
+			-- Case 3: APPLIED/VOID rows linked via QUEUED_PARENT_TRANSACTION, same refund exclusion.
 			-- A refund copies the metadata of what it refunds, so the refund of a
 			-- queued bulk item is linked to the batch as well; it is excluded by its
 			-- own parent, as in Case 2.
-			OR (t.status = 'APPLIED'
+			OR (t.status IN ('APPLIED', 'VOID')
 				AND t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1
 				AND t.reference IS DISTINCT FROM t.meta_data->>'QUEUED_PARENT_TRANSACTION' || '%[1]s'
 				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -28,4 +29,14 @@ func TestRefundDetectionMatchesTheReversalDirection(t *testing.T) {
 			require.NoError(t, expectation.ExpectationsWereMet())
 		})
 	}
+}
+
+// A voided transaction is refundable on its own id, as a child of its hold, and
+// as a leg linked to a batch: each of the three cases of the fan-out query
+// must accept VOID next to APPLIED, or one of those entry points would answer
+// "nothing to refund" for a void.
+func TestRefundableTransactionsQueryIncludesVoidInEveryCase(t *testing.T) {
+	query := refundableTransactionsByParentIDSQL()
+	require.Equal(t, 3, strings.Count(query, "status IN ('APPLIED', 'VOID')"))
+	require.NotContains(t, query, "status = 'APPLIED'")
 }
