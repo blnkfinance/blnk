@@ -73,6 +73,9 @@ const (
 	ErrTxnBulkEmpty            ErrorCode = "TXN_BULK_EMPTY"
 	ErrTxnBulkLimitExceeded    ErrorCode = "TXN_BULK_LIMIT_EXCEEDED"
 	ErrTxnValidation           ErrorCode = "TXN_VALIDATION_ERROR"
+	// ErrTxnInflightPending means the hold is still queued and has not been
+	// booked yet. The request was valid; retry it after a short delay.
+	ErrTxnInflightPending ErrorCode = "TXN_INFLIGHT_PENDING"
 
 	// BAL — balances & monitors
 	ErrBalNotFound         ErrorCode = "BAL_NOT_FOUND"
@@ -180,6 +183,7 @@ var statusByCode = map[ErrorCode]int{
 	ErrTxnBulkEmpty:            http.StatusBadRequest,
 	ErrTxnBulkLimitExceeded:    http.StatusBadRequest,
 	ErrTxnValidation:           http.StatusBadRequest,
+	ErrTxnInflightPending:      http.StatusConflict,
 
 	ErrBalNotFound:         http.StatusNotFound,
 	ErrBalHistoryNotFound:  http.StatusNotFound,

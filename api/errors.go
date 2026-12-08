@@ -202,6 +202,8 @@ func classifySentinel(err error) (apierror.ErrorCode, bool) {
 		return apierror.ErrMetaEntityNotFound, true
 	case errors.Is(err, blnk.ErrQueueBackpressure):
 		return apierror.ErrQueueBackpressure, true
+	case errors.Is(err, blnk.ErrInflightPending):
+		return apierror.ErrTxnInflightPending, true
 	case errors.Is(err, sql.ErrNoRows):
 		return apierror.ErrGenNotFound, true
 	}

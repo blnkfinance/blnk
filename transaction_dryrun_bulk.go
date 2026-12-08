@@ -99,6 +99,11 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 			preview.WouldApply = false
 		}
 		preview.Results = append(preview.Results, *itemPreview)
+		if request.SkipQueue && !itemPreview.WouldApply {
+			// processBulkTransactions stops dispatching synchronous items at
+			// the first failure. Later items have no balance effect to project.
+			break
+		}
 	}
 
 	if request.SkipQueue {
@@ -198,6 +203,9 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 		source, destination, err := working.resolvePair(ctx, leg)
 		if err != nil {
 			return nil, err
+		}
+		if isSplit && item.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
+			continue
 		}
 
 		failed := false

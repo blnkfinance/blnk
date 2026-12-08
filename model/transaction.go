@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,7 @@ type distributionState struct {
 	fixedTotalDec   decimal.Decimal
 	fixedAmounts    map[string]decimal.Decimal
 	percentAmounts  map[string]decimal.Decimal
+	amounts         map[string]decimal.Decimal
 	result          map[string]*big.Int
 }
 
@@ -154,15 +156,11 @@ func processFixedDistributions(distributions []Distribution, state *distribution
 		if fixedAmountDec.IsNegative() {
 			return errors.New("distribution cannot be negative")
 		}
-		if fixedAmountDec.IsZero() {
-			continue
-		}
-
 		if fixedAmountDec.Cmp(state.amountLeftDec) > 0 {
 			return errors.New("fixed amount exceeds remaining transaction amount")
 		}
 
-		state.fixedAmounts[dist.Identifier] = fixedAmountDec
+		state.fixedAmounts[dist.Identifier] = state.fixedAmounts[dist.Identifier].Add(fixedAmountDec)
 		state.fixedTotalDec = state.fixedTotalDec.Add(fixedAmountDec)
 		state.amountLeftDec = state.amountLeftDec.Sub(fixedAmountDec)
 	}
@@ -180,11 +178,17 @@ func parseFixedAmount(dist Distribution, precisionDec decimal.Decimal) (decimal.
 	}
 
 	if dist.Distribution != "" {
-		fixedAmount, err := strconv.ParseFloat(dist.Distribution, 64)
+		fixedAmount, err := decimal.NewFromString(dist.Distribution)
 		if err != nil {
 			return decimal.Zero, errors.New("invalid fixed amount format")
 		}
-		return decimal.NewFromFloat(fixedAmount).Mul(precisionDec), nil
+		minorUnits := fixedAmount.Mul(precisionDec)
+		// A share that is not a whole number of minor units cannot be paid
+		// exactly. Truncating it would move the difference to "left".
+		if !minorUnits.Equal(minorUnits.Truncate(0)) {
+			return decimal.Zero, errors.New("fixed distribution must be a whole number of minor units at this precision")
+		}
+		return minorUnits, nil
 	}
 
 	return decimal.Zero, nil
@@ -192,21 +196,17 @@ func parseFixedAmount(dist Distribution, precisionDec decimal.Decimal) (decimal.
 
 // processPercentageDistributions handles the second pass: percentage distributions
 func processPercentageDistributions(distributions []Distribution, state *distributionState) error {
-	hundredDec := decimal.NewFromInt(100)
-	minValueDec := decimal.NewFromInt(1)
-
 	for _, dist := range distributions {
 		if dist.isLeftDistribution() || !dist.isPercentageDistribution() {
 			continue
 		}
 
 		percentageStr := dist.Distribution[:len(dist.Distribution)-1]
-		percentage, err := strconv.ParseFloat(percentageStr, 64)
+		percentageDec, err := decimal.NewFromString(percentageStr)
 		if err != nil {
 			return errors.New("invalid percentage format")
 		}
 
-		percentageDec := decimal.NewFromFloat(percentage)
 		// Otherwise ["150%", "-50%"] sums to 100% and passes
 		// validateDistributions.
 		if percentageDec.IsNegative() {
@@ -214,13 +214,11 @@ func processPercentageDistributions(distributions []Distribution, state *distrib
 		}
 		state.totalPercentage = state.totalPercentage.Add(percentageDec)
 
-		rawAmountDec := state.totalAmountDec.Mul(percentageDec).Div(hundredDec)
-
-		if rawAmountDec.Sign() > 0 && rawAmountDec.Cmp(minValueDec) < 0 {
-			state.percentAmounts[dist.Identifier] = decimal.Zero
-		} else {
-			state.percentAmounts[dist.Identifier] = rawAmountDec
-		}
+		// Dividing by 100 is an exact decimal shift, including percentages
+		// smaller than decimal.DivisionPrecision permits. Keep fractional
+		// minor units until all entries for a recipient have been combined.
+		rawAmountDec := state.totalAmountDec.Mul(percentageDec).Shift(-2)
+		state.percentAmounts[dist.Identifier] = state.percentAmounts[dist.Identifier].Add(rawAmountDec)
 	}
 	return nil
 }
@@ -228,38 +226,11 @@ func processPercentageDistributions(distributions []Distribution, state *distrib
 // validateDistributions checks that total distributions don't exceed limits
 func validateDistributions(state *distributionState) error {
 	hundredDec := decimal.NewFromInt(100)
-	percentTotalDec := state.totalAmountDec.Mul(state.totalPercentage).Div(hundredDec)
-	if state.totalPercentage.Cmp(hundredDec) > 0 ||
-		state.fixedTotalDec.Cmp(state.totalAmountDec) > 0 ||
-		state.fixedTotalDec.Add(percentTotalDec).Cmp(state.totalAmountDec) > 0 {
+	allocated := state.fixedTotalDec.Add(state.totalAmountDec.Mul(state.totalPercentage).Shift(-2))
+	if state.totalPercentage.Cmp(hundredDec) > 0 || allocated.Cmp(state.totalAmountDec) > 0 {
 		return errors.New("total distributions exceed 100% or total amount")
 	}
 	return nil
-}
-
-// adjustPercentageAmounts adjusts percentage amounts to maintain the correct total
-func adjustPercentageAmounts(state *distributionState) {
-	if len(state.percentAmounts) == 0 {
-		return
-	}
-
-	hundredDec := decimal.NewFromInt(100)
-	targetTotal := state.totalAmountDec.Mul(state.totalPercentage).Div(hundredDec)
-
-	currentTotal := decimal.Zero
-	for _, amount := range state.percentAmounts {
-		currentTotal = currentTotal.Add(amount)
-	}
-
-	diff := targetTotal.Sub(currentTotal)
-	if diff.Abs().Cmp(decimal.NewFromInt(0)) <= 0 {
-		return
-	}
-
-	largestKey, largestAmount := findLargestDecimal(state.percentAmounts)
-	if largestKey != "" && largestAmount.Sign() > 0 {
-		state.percentAmounts[largestKey] = state.percentAmounts[largestKey].Add(diff)
-	}
 }
 
 // findLargestDecimal finds the key with the largest decimal value
@@ -267,7 +238,7 @@ func findLargestDecimal(amounts map[string]decimal.Decimal) (string, decimal.Dec
 	var largestKey string
 	var largestAmount decimal.Decimal
 	for id, amount := range amounts {
-		if amount.Cmp(largestAmount) > 0 {
+		if amount.Cmp(largestAmount) > 0 || (amount.IsPositive() && amount.Equal(largestAmount) && id < largestKey) {
 			largestAmount = amount
 			largestKey = id
 		}
@@ -278,56 +249,94 @@ func findLargestDecimal(amounts map[string]decimal.Decimal) (string, decimal.Dec
 // combineDistributions merges fixed and percentage amounts into the result
 func combineDistributions(state *distributionState) {
 	for id, amountDec := range state.fixedAmounts {
-		state.result[id] = amountDec.BigInt()
+		state.amounts[id] = amountDec
 	}
 
 	for id, amountDec := range state.percentAmounts {
-		state.result[id] = amountDec.BigInt()
+		state.amounts[id] = state.amounts[id].Add(amountDec)
 		state.amountLeftDec = state.amountLeftDec.Sub(amountDec)
 	}
 }
 
 // processLeftDistribution handles the "left" distribution type
 func processLeftDistribution(distributions []Distribution, state *distributionState) error {
+	foundLeft := false
 	for _, dist := range distributions {
 		if !dist.isLeftDistribution() {
 			continue
 		}
 
-		if _, exists := state.result[dist.Identifier]; exists {
+		if _, exists := state.amounts[dist.Identifier]; foundLeft || exists {
 			return errors.New("multiple identifiers with 'left' distribution")
 		}
 
-		state.result[dist.Identifier] = state.amountLeftDec.BigInt()
-		break
+		state.amounts[dist.Identifier] = state.amountLeftDec
+		foundLeft = true
 	}
 	return nil
 }
 
-// balanceDistributions ensures the sum of all distributions equals the total amount
-func balanceDistributions(state *distributionState) {
+// balanceDistributions truncates recipient shares to minor units, then hands
+// the residual out by largest remainder: one unit per share, largest
+// fractional part first, ties in caller order. Any residual left after that
+// (an under-allocated split with no "left") goes to the largest share.
+func balanceDistributions(distributions []Distribution, state *distributionState) error {
 	sumDec := decimal.Zero
-	for _, amount := range state.result {
+	for id, amountDec := range state.amounts {
+		amount := amountDec.BigInt()
+		state.result[id] = amount
 		sumDec = sumDec.Add(decimal.NewFromBigInt(amount, 0))
 	}
 
-	if sumDec.Cmp(state.totalAmountDec) == 0 {
-		return
+	residual := state.totalAmountDec.Sub(sumDec)
+	if residual.Sign() == 0 {
+		return nil
 	}
 
-	var largestKey string
-	largestAmount := big.NewInt(0)
-	for id, amount := range state.result {
-		if amount.Cmp(largestAmount) > 0 {
-			largestAmount = amount
-			largestKey = id
+	_, largestAmount := findLargestDecimal(state.amounts)
+	if !largestAmount.IsPositive() {
+		return errors.New("positive transaction amount requires a positive distribution or 'left'")
+	}
+
+	type remainder struct {
+		id   string
+		frac decimal.Decimal
+	}
+	seen := make(map[string]bool, len(distributions))
+	remainders := make([]remainder, 0, len(distributions))
+	for _, dist := range distributions {
+		if seen[dist.Identifier] {
+			continue
+		}
+		seen[dist.Identifier] = true
+		amountDec := state.amounts[dist.Identifier]
+		if frac := amountDec.Sub(amountDec.Truncate(0)); frac.IsPositive() {
+			remainders = append(remainders, remainder{id: dist.Identifier, frac: frac})
 		}
 	}
+	sort.SliceStable(remainders, func(i, j int) bool {
+		return remainders[i].frac.Cmp(remainders[j].frac) > 0
+	})
 
-	if largestKey != "" {
-		diff := state.totalAmountDec.Sub(sumDec)
-		state.result[largestKey] = new(big.Int).Add(state.result[largestKey], diff.BigInt())
+	one := decimal.NewFromInt(1)
+	for _, r := range remainders {
+		if residual.Cmp(one) < 0 {
+			break
+		}
+		state.result[r.id] = new(big.Int).Add(state.result[r.id], big.NewInt(1))
+		residual = residual.Sub(one)
 	}
+
+	if residual.Sign() == 0 {
+		return nil
+	}
+	for _, dist := range distributions {
+		if state.amounts[dist.Identifier].Equal(largestAmount) {
+			state.result[dist.Identifier] = new(big.Int).Add(state.result[dist.Identifier], residual.BigInt())
+			break
+		}
+	}
+	return nil
 }
 
 // CalculateDistributionsPrecise calculates distributions using big.Int for precision
@@ -335,20 +344,19 @@ func CalculateDistributionsPrecise(ctx context.Context, totalPreciseAmount *big.
 	_, span := tracer.Start(ctx, "CalculateDistributionsPrecise")
 	defer span.End()
 
+	if totalPreciseAmount == nil || totalPreciseAmount.Sign() < 0 {
+		return nil, errors.New("total precise amount must be non-negative")
+	}
+	if precision <= 0 {
+		return nil, errors.New("precision must be positive")
+	}
+
 	span.AddEvent("Starting precise distribution calculation", trace.WithAttributes(
 		attribute.String("total_precise_amount", totalPreciseAmount.String()),
 		attribute.Int("distribution.count", len(distributions)),
 	))
 
-	if totalPreciseAmount.Cmp(big.NewInt(0)) == 0 {
-		return handleZeroAmount(distributions), nil
-	}
-
 	totalAmountDec := decimal.NewFromBigInt(totalPreciseAmount, 0)
-
-	if result := handleSmallAmount(totalAmountDec, totalPreciseAmount, distributions); result != nil {
-		return result, nil
-	}
 
 	state := &distributionState{
 		totalAmountDec: totalAmountDec,
@@ -356,7 +364,8 @@ func CalculateDistributionsPrecise(ctx context.Context, totalPreciseAmount *big.
 		precisionDec:   decimal.NewFromInt(precision),
 		fixedAmounts:   make(map[string]decimal.Decimal),
 		percentAmounts: make(map[string]decimal.Decimal),
-		result:         make(map[string]*big.Int),
+		amounts:        make(map[string]decimal.Decimal),
+		result:         handleZeroAmount(distributions),
 	}
 
 	if err := processFixedDistributions(distributions, state); err != nil {
@@ -374,7 +383,6 @@ func CalculateDistributionsPrecise(ctx context.Context, totalPreciseAmount *big.
 		return nil, err
 	}
 
-	adjustPercentageAmounts(state)
 	combineDistributions(state)
 
 	if err := processLeftDistribution(distributions, state); err != nil {
@@ -382,7 +390,10 @@ func CalculateDistributionsPrecise(ctx context.Context, totalPreciseAmount *big.
 		return nil, err
 	}
 
-	balanceDistributions(state)
+	if err := balanceDistributions(distributions, state); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 
 	span.AddEvent("Precise distribution calculation completed")
 	return state.result, nil
@@ -393,21 +404,6 @@ func handleZeroAmount(distributions []Distribution) map[string]*big.Int {
 	result := make(map[string]*big.Int)
 	for _, dist := range distributions {
 		result[dist.Identifier] = big.NewInt(0)
-	}
-	return result
-}
-
-// handleSmallAmount assigns entire amount to first distribution for very small amounts
-func handleSmallAmount(totalAmountDec decimal.Decimal, totalPreciseAmount *big.Int, distributions []Distribution) map[string]*big.Int {
-	minAmountDec := decimal.NewFromInt(1)
-	if totalAmountDec.Cmp(minAmountDec) > 0 || totalAmountDec.Sign() <= 0 || len(distributions) == 0 {
-		return nil
-	}
-
-	result := make(map[string]*big.Int)
-	result[distributions[0].Identifier] = totalPreciseAmount
-	for i := 1; i < len(distributions); i++ {
-		result[distributions[i].Identifier] = big.NewInt(0)
 	}
 	return result
 }

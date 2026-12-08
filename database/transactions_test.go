@@ -502,7 +502,7 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
@@ -516,15 +516,18 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 				FROM blnk.transactions child
 				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
 			)
+		),
+		all_inflight_transactions AS (
+			SELECT * FROM inflight_transactions
+			UNION ALL
+			SELECT * FROM queued_inflight_transactions
 		)
-		
-		SELECT * FROM inflight_transactions
-		UNION ALL
-		-- Only include queued_inflight if there are no inflight transactions
-		SELECT * FROM queued_inflight_transactions 
-		WHERE NOT EXISTS (SELECT 1 FROM inflight_transactions)
-		
-		ORDER BY created_at DESC
+		SELECT hold.* FROM all_inflight_transactions hold
+		LEFT JOIN blnk.transactions original
+			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		-- Keep a logical leg in the same position when its worker books the hold.
+		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
+			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
@@ -567,7 +570,7 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
@@ -581,15 +584,18 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 				FROM blnk.transactions child
 				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
 			)
+		),
+		all_inflight_transactions AS (
+			SELECT * FROM inflight_transactions
+			UNION ALL
+			SELECT * FROM queued_inflight_transactions
 		)
-		
-		SELECT * FROM inflight_transactions
-		UNION ALL
-		-- Only include queued_inflight if there are no inflight transactions
-		SELECT * FROM queued_inflight_transactions 
-		WHERE NOT EXISTS (SELECT 1 FROM inflight_transactions)
-		
-		ORDER BY created_at DESC
+		SELECT hold.* FROM all_inflight_transactions hold
+		LEFT JOIN blnk.transactions original
+			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		-- Keep a logical leg in the same position when its worker books the hold.
+		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
+			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
@@ -627,7 +633,7 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
@@ -641,15 +647,18 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 				FROM blnk.transactions child
 				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
 			)
+		),
+		all_inflight_transactions AS (
+			SELECT * FROM inflight_transactions
+			UNION ALL
+			SELECT * FROM queued_inflight_transactions
 		)
-		
-		SELECT * FROM inflight_transactions
-		UNION ALL
-		-- Only include queued_inflight if there are no inflight transactions
-		SELECT * FROM queued_inflight_transactions 
-		WHERE NOT EXISTS (SELECT 1 FROM inflight_transactions)
-		
-		ORDER BY created_at DESC
+		SELECT hold.* FROM all_inflight_transactions hold
+		LEFT JOIN blnk.transactions original
+			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		-- Keep a logical leg in the same position when its worker books the hold.
+		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
+			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock

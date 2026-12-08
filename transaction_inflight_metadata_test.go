@@ -49,6 +49,42 @@ func TestMergeInflightActionMetadata(t *testing.T) {
 		assert.NotContains(t, got, "overdraft_limit")
 	})
 
+	t.Run("engine-owned keys keep the hold's values", func(t *testing.T) {
+		held := map[string]interface{}{"inflight": true, "QUEUED_PARENT_TRANSACTION": "bulk_1"}
+		got := mergeInflightActionMetadata(held, map[string]interface{}{
+			"QUEUED_PARENT_TRANSACTION": "bulk_other",
+			"BLNK_RUN_RECONCILIATION":   "SOURCE",
+			"_shadow_for":               "txn_other",
+			"queue_lane":                "hot",
+			"note":                      "kept",
+		})
+		assert.Equal(t, "bulk_1", got["QUEUED_PARENT_TRANSACTION"])
+		assert.NotContains(t, got, "BLNK_RUN_RECONCILIATION")
+		assert.NotContains(t, got, "_shadow_for")
+		assert.NotContains(t, got, "queue_lane")
+		assert.Equal(t, "kept", got["note"])
+	})
+
+	t.Run("lineage keys keep the hold's values", func(t *testing.T) {
+		alloc := []interface{}{map[string]interface{}{"balance_id": "bln_1"}}
+		held := map[string]interface{}{"inflight": true, LineageProviderKey: "stripe", LineageFundAllocation: alloc}
+		got := mergeInflightActionMetadata(held, map[string]interface{}{
+			LineageProviderKey:    "other",
+			LineageFundAllocation: "tampered",
+			"note":                "kept",
+		})
+		assert.Equal(t, "stripe", got[LineageProviderKey])
+		assert.Equal(t, alloc, got[LineageFundAllocation])
+		assert.Equal(t, "kept", got["note"])
+
+		cleared := mergeInflightActionMetadata(held, map[string]interface{}{LineageProviderKey: nil, LineageFundAllocation: nil})
+		assert.Equal(t, "stripe", cleared[LineageProviderKey], "a patch must not clear the provider")
+		assert.Equal(t, alloc, cleared[LineageFundAllocation])
+
+		unset := mergeInflightActionMetadata(map[string]interface{}{"inflight": true}, map[string]interface{}{LineageProviderKey: "stripe"})
+		assert.NotContains(t, unset, LineageProviderKey, "a patch must not add a provider the hold never had")
+	})
+
 	t.Run("hold without metadata", func(t *testing.T) {
 		got := mergeInflightActionMetadata(nil, map[string]interface{}{"settled_at": "2026-12-01"})
 		assert.Equal(t, map[string]interface{}{"settled_at": "2026-12-01"}, got)

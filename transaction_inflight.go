@@ -21,11 +21,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/internal/metrics"
 	"github.com/blnkfinance/blnk/model"
@@ -39,6 +42,15 @@ const (
 	StatusVoid     = "VOID"
 	StatusCommit   = "COMMIT"
 )
+
+// ErrInflightPending means the queued transaction has not booked its hold yet.
+// Workers must retry it; another transaction's balance-level hold is not proof
+// that this transaction can be settled.
+var ErrInflightPending = errors.New("inflight transaction is waiting for its queued hold to be recorded")
+
+// inflightSnapshotLimit lets parent actions read their complete candidate set
+// in one PostgreSQL snapshot through the existing paginated datasource method.
+const inflightSnapshotLimit = math.MaxInt32
 
 // GetInflightTransactionsByParentID retrieves inflight transactions by their parent transaction ID.
 // It starts a tracing span, fetches the transactions from the datasource, and records relevant events and errors.
@@ -77,10 +89,10 @@ func (l *Blnk) GetInflightTransactionsByParentID(ctx context.Context, parentTran
 // Returns:
 // - bool: true if the transaction is considered inflight, false otherwise
 func IsInflightTransaction(transaction *model.Transaction) bool {
-	return transaction.Status == StatusInflight ||
+	return transaction != nil && (transaction.Status == StatusInflight ||
 		(transaction.Status == StatusQueued &&
 			transaction.MetaData != nil &&
-			transaction.MetaData["inflight"] == true)
+			transaction.MetaData["inflight"] == true))
 }
 
 func clearTerminalInflightMetadata(transaction *model.Transaction) {
@@ -133,7 +145,7 @@ type InflightActionOptions struct {
 // a new map so the hold's map is left untouched. Server-owned execution flags
 // keep the hold's values, the same rule UpdateTransactionMetadata applies: the
 // inherited inflight flag, for one, tells prepareTransactionOutbox to skip the
-// lineage the hold already recorded.
+// lineage the hold already recorded. Engine-owned keys follow the same rule.
 func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[string]interface{} {
 	if len(patch) == 0 {
 		return inherited
@@ -142,7 +154,7 @@ func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[st
 	for k, v := range patch {
 		merged[k] = v
 	}
-	for _, key := range serverOwnedTransactionFlagKeys {
+	for _, key := range slices.Concat(serverOwnedTransactionFlagKeys, engineOwnedTransactionMetadataKeys) {
 		if v, ok := inherited[key]; ok {
 			merged[key] = v
 		} else {
@@ -235,10 +247,15 @@ func (l *Blnk) commitInflightTransaction(ctx context.Context, transactionID stri
 	ctx, span := tracer.Start(ctx, "CommitInflightTransaction")
 	defer span.End()
 
+	transaction, err := l.resolveInflightTransaction(ctx, transactionID)
+	if err != nil {
+		return nil, err
+	}
+	transactionID = transaction.TransactionID
 	lockKey := fmt.Sprintf("inflight-commit:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
 
-	err := locker.Lock(ctx, l.Config().Transaction.LockDuration)
+	err = locker.Lock(ctx, l.Config().Transaction.LockDuration)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to acquire lock for inflight commit: %w", err)
@@ -246,11 +263,15 @@ func (l *Blnk) commitInflightTransaction(ctx context.Context, transactionID stri
 	defer l.releaseSingleLock(ctx, locker)
 
 	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionCommit, amount, reference); err != nil || existing != nil {
+		if err == nil {
+			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowCommit); shadowErr != nil {
+				return existing, shadowErr
+			}
+		}
 		return existing, err
 	}
 
-	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
-	if err != nil {
+	if err := l.validateInflightTransaction(ctx, transaction); err != nil {
 		span.RecordError(err)
 		return nil, err
 	}
@@ -279,18 +300,22 @@ func (l *Blnk) CommitInflightTransactionWithQueue(ctx context.Context, transacti
 	ctx, span := tracer.Start(ctx, "CommitInflightTransactionWithQueue")
 	defer span.End()
 
+	transaction, err := l.resolveInflightTransaction(ctx, transactionID)
+	if err != nil {
+		return nil, err
+	}
+	transactionID = transaction.TransactionID
 	lockKey := fmt.Sprintf("inflight-commit:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
 
-	err := locker.Lock(ctx, l.Config().Transaction.LockDuration)
+	err = locker.Lock(ctx, l.Config().Transaction.LockDuration)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to acquire lock for inflight commit: %w", err)
 	}
 	defer l.releaseSingleLock(ctx, locker)
 
-	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
-	if err != nil {
+	if err := l.validateInflightTransaction(ctx, transaction); err != nil {
 		span.RecordError(err)
 		return nil, err
 	}
@@ -307,11 +332,54 @@ func (l *Blnk) CommitInflightTransactionWithQueue(ctx context.Context, transacti
 		return nil, err
 	}
 
-	if err := l.queueShadowWork(ctx, transactionID, transaction, model.LineageTypeShadowCommit); err != nil {
-		logrus.WithError(err).WithField("transaction_id", transactionID).Error("failed to queue shadow commit")
-	}
-
 	return committedTxn, nil
+}
+
+// recordQueuedInflightCommit revalidates legacy queued COMMIT payloads when
+// they actually execute. Enqueuing a commitment does not reserve any part of
+// the hold: another commitment or void may have settled it in the meantime.
+// Keep the hold lock through recording so aggregate balance holds cannot let
+// a stale payload spend a different transaction's reserved funds.
+func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *model.Transaction) (*model.Transaction, error) {
+	hold, err := l.resolveInflightTransaction(ctx, transaction.ParentTransaction)
+	if err != nil {
+		return nil, err
+	}
+	locker := redlock.NewLocker(l.redis, "inflight-commit:"+hold.TransactionID, model.GenerateUUIDWithSuffix("loc"))
+	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {
+		return nil, fmt.Errorf("failed to acquire lock for inflight commit: %w", err)
+	}
+	defer l.releaseSingleLock(ctx, locker)
+
+	committed, err := l.findInflightActionByRef(ctx, hold.TransactionID, InflightActionCommit, transaction.PreciseAmount, transaction.Reference)
+	if err != nil {
+		return nil, err
+	}
+	if committed == nil {
+		if err := l.validateInflightTransaction(ctx, hold); err != nil {
+			return nil, err
+		}
+		if transaction.PreciseAmount == nil || transaction.PreciseAmount.Sign() <= 0 {
+			return nil, fmt.Errorf("queued commit amount must be positive")
+		}
+		if transaction.Source != hold.Source || transaction.Destination != hold.Destination || transaction.Currency != hold.Currency || transaction.ParentTransaction != hold.TransactionID || transaction.Inflight {
+			return nil, fmt.Errorf("queued commitment does not match its inflight transaction")
+		}
+		if err := l.validateAndUpdateAmount(ctx, hold, transaction.PreciseAmount); err != nil {
+			return nil, err
+		}
+		committed, err = l.RecordTransaction(ctx, transaction)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// The main posting may have succeeded while shadow processing or its
+	// outbox write failed. Replay the idempotent shadow work using the durable
+	// child's ID and amount, without applying the main movement again.
+	if err := l.queueShadowWork(ctx, hold.TransactionID, committed, model.LineageTypeShadowCommit); err != nil {
+		return committed, err
+	}
+	return committed, nil
 }
 
 // validateAndUpdateAmount validates the amount to be committed for a transaction and updates the transaction's amount.
@@ -375,6 +443,11 @@ func (l *Blnk) checkTransactionCommitStatus(amountLeft *big.Int) error {
 // Returns:
 // - error: An error if the requested amount exceeds allowed limits.
 func (l *Blnk) validateRequestedAmount(transaction *model.Transaction, amount *big.Int, amountLeft *big.Int) error {
+	// A missing amount has the same full-remaining meaning as zero, including
+	// when an asynchronous caller reaches the synchronous settlement path.
+	if amount == nil {
+		return nil
+	}
 	if amount.Sign() < 0 {
 		return fmt.Errorf("commit amount cannot be negative")
 	}
@@ -407,7 +480,7 @@ func (l *Blnk) validateRequestedAmount(transaction *model.Transaction, amount *b
 // - amount float64: The amount to commit (0 means commit the full remaining amount).
 // - amountLeft *big.Int: The remaining amount that can be committed.
 func (l *Blnk) updateTransactionAmount(transaction *model.Transaction, amount *big.Int, amountLeft *big.Int) {
-	if amount.Cmp(big.NewInt(0)) != 0 {
+	if amount != nil && amount.Sign() != 0 {
 		transaction.PreciseAmount = amount
 	} else {
 		transaction.Amount = l.convertPreciseToFloat(amountLeft, transaction.Precision)
@@ -507,10 +580,15 @@ func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string
 	ctx, span := tracer.Start(ctx, "VoidInflightTransaction")
 	defer span.End()
 
+	transaction, err := l.resolveInflightTransaction(ctx, transactionID)
+	if err != nil {
+		return nil, err
+	}
+	transactionID = transaction.TransactionID
 	lockKey := fmt.Sprintf("inflight-commit:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
 
-	err := locker.Lock(ctx, l.Config().Transaction.LockDuration)
+	err = locker.Lock(ctx, l.Config().Transaction.LockDuration)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to acquire lock for inflight void: %w", err)
@@ -518,11 +596,15 @@ func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string
 	defer l.releaseSingleLock(ctx, locker)
 
 	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionVoid, nil, reference); err != nil || existing != nil {
+		if err == nil {
+			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowVoid); shadowErr != nil {
+				return existing, shadowErr
+			}
+		}
 		return existing, err
 	}
 
-	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
-	if err != nil {
+	if err := l.validateInflightTransaction(ctx, transaction); err != nil {
 		span.RecordError(err)
 		return nil, err
 	}
@@ -564,16 +646,28 @@ func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string
 // - *model.Transaction: A pointer to the validated Transaction model.
 // - error: An error if the transaction could not be fetched or validated.
 func (l *Blnk) fetchAndValidateInflightTransaction(ctx context.Context, transactionID string) (*model.Transaction, error) {
+	transaction, err := l.resolveInflightTransaction(ctx, transactionID)
+	if err != nil {
+		return transaction, err
+	}
+	return transaction, l.validateInflightTransaction(ctx, transaction)
+}
+
+// resolveInflightTransaction resolves a queued placeholder to the persisted
+// hold created by its worker. The placeholder has never moved money and must
+// never be used as the parent of a commit or void. Resolve before locking so
+// calls through the placeholder and the hold share the same settlement lock.
+func (l *Blnk) resolveInflightTransaction(ctx context.Context, transactionID string) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "FetchAndValidateInflightTransaction")
 	defer span.End()
 
 	var transaction *model.Transaction
 
 	dbTransaction, err := l.datasource.GetTransaction(ctx, transactionID)
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		transaction = dbTransaction
-	case sql.ErrNoRows:
+	case isTransactionLookupNotFound(err, transactionID):
 		queuedTxn, err := l.queue.GetTransactionFromQueue(transactionID)
 		if err != nil {
 			span.RecordError(err)
@@ -584,7 +678,6 @@ func (l *Blnk) fetchAndValidateInflightTransaction(ctx context.Context, transact
 			span.RecordError(err)
 			return nil, err
 		}
-		logrus.Info("found inflight transaction in queue using it for commit/void", transactionID, queuedTxn.TransactionID)
 		transaction = queuedTxn
 	default:
 		span.RecordError(err)
@@ -597,20 +690,63 @@ func (l *Blnk) fetchAndValidateInflightTransaction(ctx context.Context, transact
 		return nil, err
 	}
 
-	parentVoided, err := l.datasource.IsParentTransactionVoid(ctx, transactionID)
+	if transaction.Status == StatusQueued {
+		child, err := l.datasource.GetTransactionByRef(ctx, transaction.Reference+"_q")
+		if err != nil {
+			if classifyInflightError(err) == "NOT_FOUND" {
+				return transaction, fmt.Errorf("%w: %s", ErrInflightPending, transactionID)
+			}
+			return nil, err
+		}
+		// References alone do not prove lineage: a caller may have used the
+		// same suffix for an unrelated transaction.
+		if child.ParentTransaction != transactionID || child.Status != StatusInflight {
+			return nil, fmt.Errorf("transaction is not in inflight status")
+		}
+		// GetTransactionByRef omits precision; the full hold is required for
+		// amount validation and for rendering the resulting settlement.
+		return l.datasource.GetTransaction(ctx, child.TransactionID)
+	}
+	return transaction, nil
+}
+
+func isTransactionLookupNotFound(err error, transactionID string) bool {
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	var value apierror.APIError
+	if errors.As(err, &value) {
+		return value.Code == apierror.ErrNotFound
+	}
+	var pointer *apierror.APIError
+	if errors.As(err, &pointer) && pointer != nil {
+		return pointer.Code == apierror.ErrNotFound
+	}
+	return err != nil && err.Error() == fmt.Sprintf("Transaction with ID '%s' not found", transactionID)
+}
+
+// validateInflightTransaction runs under the resolved hold's lock when settling.
+// Holds are immutable rows; their commit and void children carry their state.
+func (l *Blnk) validateInflightTransaction(ctx context.Context, transaction *model.Transaction) error {
+	ctx, span := tracer.Start(ctx, "ValidateInflightTransaction")
+	defer span.End()
+	if transaction == nil || transaction.Status != StatusInflight {
+		return fmt.Errorf("transaction is not in inflight status")
+	}
+	parentVoided, err := l.datasource.IsParentTransactionVoid(ctx, transaction.TransactionID)
 	if err != nil {
 		span.RecordError(err)
-		return nil, l.logAndRecordError(span, "error checking parent transaction status", err)
+		return l.logAndRecordError(span, "error checking parent transaction status", err)
 	}
 
 	if parentVoided {
 		err := fmt.Errorf("transaction has already been voided")
 		span.RecordError(err)
-		return nil, err
+		return err
 	}
 
 	span.AddEvent("Inflight transaction validated", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
-	return transaction, nil
+	return nil
 }
 
 // calculateRemainingAmount calculates the remaining amount for an inflight transaction by subtracting the committed amount from the precise amount.
@@ -708,27 +844,13 @@ func (l *Blnk) isTerminalInflightError(err error) bool {
 	}
 }
 
-// collectInflightLegs snapshots every inflight leg under a parent transaction
-// (transaction_id == parent OR parent_transaction == parent). Committing a leg
-// creates a child row but leaves the leg's own row INFLIGHT, so snapshotting up
-// front avoids re-processing the same legs across pages.
+// collectInflightLegs snapshots every candidate under a parent in one database
+// query. Multiple OFFSET queries can miss a sibling if a worker rejects an
+// earlier queued leg between pages. PostgreSQL gives this single query one
+// consistent snapshot; the complete set was already materialized in memory by
+// the callers, so it does not increase their memory requirement.
 func (l *Blnk) collectInflightLegs(ctx context.Context, parentTransactionID string) ([]*model.Transaction, error) {
-	batchSize := l.Config().Transaction.BatchSize
-	if batchSize <= 0 {
-		batchSize = 100
-	}
-
-	var legs []*model.Transaction
-	for offset := int64(0); ; offset += int64(batchSize) {
-		batch, err := l.GetInflightTransactionsByParentID(ctx, parentTransactionID, batchSize, offset)
-		if err != nil {
-			return nil, err
-		}
-		legs = append(legs, batch...)
-		if len(batch) < batchSize {
-			return legs, nil
-		}
-	}
+	return l.GetInflightTransactionsByParentID(ctx, parentTransactionID, inflightSnapshotLimit, 0)
 }
 
 // findInflightActionByRef returns the child that an earlier commit or void of
@@ -764,6 +886,15 @@ func (l *Blnk) findInflightActionByRef(ctx context.Context, transactionID, actio
 // deterministic reference derived from actionID, so repeating the same action
 // replays the leg's original child instead of applying it again.
 func (l *Blnk) applyInflightActionToLeg(ctx context.Context, leg *model.Transaction, action string, amount *big.Int, actionID string, metaData map[string]interface{}) (*model.Transaction, error) {
+	if leg.Status == StatusQueued {
+		// A child may become visible after the parent query. Resolve it before
+		// choosing the reference so the next retry uses the same action key.
+		var err error
+		leg, err = l.resolveInflightTransaction(ctx, leg.TransactionID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ref := inflightActionReference(leg.TransactionID, action, actionID)
 	if action == InflightActionVoid {
 		return l.voidInflightTransaction(ctx, leg.TransactionID, ref, metaData)
@@ -864,7 +995,9 @@ func (l *Blnk) RunInflightActionByParentWithOptions(ctx context.Context, parentT
 // pre-check does the same so queued commit does not 404 on a valid parent.
 func (l *Blnk) preValidateInflightAction(ctx context.Context, transactionID, action string, amount *big.Int) (*model.Transaction, error) {
 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
-	if err == nil {
+	if err == nil || errors.Is(err, ErrInflightPending) {
+		// Queue acceptance may precede booking. The worker still requires the
+		// actual hold and will retry ErrInflightPending until it is persisted.
 		return l.validateInflightActionAmount(ctx, transaction, action, amount)
 	}
 
@@ -1054,6 +1187,8 @@ func classifyInflightError(err error) string {
 	}
 	msg := err.Error()
 	switch {
+	case errors.Is(err, ErrInflightPending):
+		return "PENDING"
 	case strings.Contains(msg, "transaction not found"),
 		strings.Contains(msg, "no rows in result set"),
 		strings.Contains(msg, "not found"):

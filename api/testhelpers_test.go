@@ -18,6 +18,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http/httptest"
@@ -164,9 +165,14 @@ func backdateTransaction(t *testing.T, cnf *config.Configuration, transactionID 
 
 	ds, err := database.GetDBConnection(cnf)
 	require.NoError(t, err, "failed to get db connection")
+	backdateTransactionInDB(t, ds.Conn, transactionID, age)
+}
+
+func backdateTransactionInDB(t *testing.T, db *sql.DB, transactionID string, age time.Duration) {
+	t.Helper()
 
 	ctx := context.Background()
-	conn, err := ds.Conn.Conn(ctx)
+	conn, err := db.Conn(ctx)
 	require.NoError(t, err, "failed to acquire db connection")
 	defer func() { _ = conn.Close() }()
 

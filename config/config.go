@@ -187,16 +187,19 @@ type Notification struct {
 }
 
 type TransactionConfig struct {
-	BatchSize                  int             `json:"batch_size"                    envconfig:"BLNK_TRANSACTION_BATCH_SIZE"`
-	MaxQueueSize               int             `json:"max_queue_size"                envconfig:"BLNK_TRANSACTION_MAX_QUEUE_SIZE"`
-	MaxWorkers                 int             `json:"max_workers"                   envconfig:"BLNK_TRANSACTION_MAX_WORKERS"`
-	LockDuration               time.Duration   `json:"lock_duration"                 envconfig:"BLNK_TRANSACTION_LOCK_DURATION"`
-	LockWaitTimeout            time.Duration   `json:"lock_wait_timeout"             envconfig:"BLNK_TRANSACTION_LOCK_WAIT_TIMEOUT"`
-	IndexQueuePrefix           string          `json:"index_queue_prefix"            envconfig:"BLNK_TRANSACTION_INDEX_QUEUE_PREFIX"`
-	EnableCoalescing           bool            `json:"enable_coalescing"             envconfig:"BLNK_TRANSACTION_ENABLE_COALESCING"`
-	EnableQueuedChecks         bool            `json:"enable_queued_checks"          envconfig:"BLNK_TRANSACTION_ENABLE_QUEUED_CHECKS"`
-	DisableBatchReferenceCheck bool            `json:"disable_batch_reference_check" envconfig:"BLNK_TRANSACTION_DISABLE_BATCH_REFERENCE_CHECK"`
-	HashChain                  HashChainConfig `json:"hash_chain"`
+	BatchSize                  int           `json:"batch_size"                    envconfig:"BLNK_TRANSACTION_BATCH_SIZE"`
+	MaxQueueSize               int           `json:"max_queue_size"                envconfig:"BLNK_TRANSACTION_MAX_QUEUE_SIZE"`
+	MaxWorkers                 int           `json:"max_workers"                   envconfig:"BLNK_TRANSACTION_MAX_WORKERS"`
+	LockDuration               time.Duration `json:"lock_duration"                 envconfig:"BLNK_TRANSACTION_LOCK_DURATION"`
+	LockWaitTimeout            time.Duration `json:"lock_wait_timeout"             envconfig:"BLNK_TRANSACTION_LOCK_WAIT_TIMEOUT"`
+	IndexQueuePrefix           string        `json:"index_queue_prefix"            envconfig:"BLNK_TRANSACTION_INDEX_QUEUE_PREFIX"`
+	EnableCoalescing           bool          `json:"enable_coalescing"             envconfig:"BLNK_TRANSACTION_ENABLE_COALESCING"`
+	EnableQueuedChecks         bool          `json:"enable_queued_checks"          envconfig:"BLNK_TRANSACTION_ENABLE_QUEUED_CHECKS"`
+	DisableBatchReferenceCheck bool          `json:"disable_batch_reference_check" envconfig:"BLNK_TRANSACTION_DISABLE_BATCH_REFERENCE_CHECK"`
+	// AtomicRollbackTimeout bounds compensation of a failed atomic bulk
+	// request. Zero scales it with the batch size (30s plus 25ms per item).
+	AtomicRollbackTimeout time.Duration   `json:"atomic_rollback_timeout" envconfig:"BLNK_TRANSACTION_ATOMIC_ROLLBACK_TIMEOUT"`
+	HashChain             HashChainConfig `json:"hash_chain"`
 }
 
 type ReconciliationConfig struct {
@@ -466,6 +469,9 @@ func (cnf *Configuration) setTransactionDefaults() {
 		cnf.Transaction.LockWaitTimeout = defaultTransaction.LockWaitTimeout
 	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second {
 		cnf.Transaction.LockWaitTimeout = cnf.Transaction.LockWaitTimeout * time.Second
+	}
+	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second {
+		cnf.Transaction.AtomicRollbackTimeout = cnf.Transaction.AtomicRollbackTimeout * time.Second
 	}
 	if !cnf.Transaction.EnableCoalescing {
 		cnf.Transaction.EnableCoalescing = defaultTransaction.EnableCoalescing
