@@ -123,18 +123,3 @@ func TestPrepareRefundKeepsSkipQueueBehaviour(t *testing.T) {
 	assert.True(t, prepareRefundTransaction(original, RefundOptions{SkipQueue: true}).SkipQueue)
 	assert.False(t, prepareRefundTransaction(original, RefundOptions{SkipQueue: false}).SkipQueue)
 }
-
-// TestPrepareRefundVoidOriginalStaysInflight guards the existing status
-// handling: reversing a voided transaction must still process as an inflight
-// reversal, whatever the caller sets on metadata.
-func TestPrepareRefundVoidOriginalStaysInflight(t *testing.T) {
-	original := originalForRefund()
-	original.Status = StatusVoid
-
-	refund := prepareRefundTransaction(original, RefundOptions{
-		MetaData: map[string]interface{}{"type": "refund"},
-	})
-
-	assert.True(t, refund.Inflight)
-	assert.Empty(t, refund.Status, "status is reset so the queue can assign it")
-}

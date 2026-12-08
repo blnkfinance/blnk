@@ -145,14 +145,20 @@ func (l *Blnk) validateTransactionForRefund(ctx context.Context, originalTxn *mo
 	ctx, span := tracer.Start(ctx, "validateTransactionForRefund")
 	defer span.End()
 
-	// Only settled (APPLIED) or voided originals are refundable. Refunding a
+	// Only settled (APPLIED) originals are refundable. Refunding a
 	// QUEUED/INFLIGHT/SCHEDULED original would reverse funds that were never
-	// settled.
+	// settled. A VOID moved no money either: reversing it would reopen the
+	// released hold without a funds check and without its expiry, so the
+	// caller has to create a new hold instead.
 	switch originalTxn.Status {
-	case StatusApplied, StatusVoid:
+	case StatusApplied:
 		// refundable
+	case StatusVoid:
+		err := fmt.Errorf("transaction %s is VOID and moved no funds, so it cannot be refunded; create a new inflight transaction to hold the funds again", originalTxn.TransactionID)
+		span.RecordError(err)
+		return err
 	default:
-		err := fmt.Errorf("transaction %s cannot be refunded in status %s (only APPLIED or VOID)", originalTxn.TransactionID, originalTxn.Status)
+		err := fmt.Errorf("transaction %s cannot be refunded in status %s (only APPLIED)", originalTxn.TransactionID, originalTxn.Status)
 		span.RecordError(err)
 		return err
 	}
@@ -220,18 +226,10 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 		}
 	}
 
-	// Adjust status based on original status for proper processing
-	if originalTxn.Status == StatusVoid {
-		// A void released reservations without settling money. Its inverse
-		// restores those same reservations, not a hold in the other direction.
-		newTransaction.Source = originalTxn.Source
-		newTransaction.Destination = originalTxn.Destination
-		newTransaction.Inflight = true
-		newTransaction.Status = "" // Reset status to let QueueTransaction handle it
-	} else {
-		newTransaction.Status = "" // Reset status for standard queuing
-		newTransaction.Inflight = false
-	}
+	// Only APPLIED originals reach here (validateTransactionForRefund), so
+	// the reversal always settles.
+	newTransaction.Status = ""
+	newTransaction.Inflight = false
 
 	return newTransaction
 }

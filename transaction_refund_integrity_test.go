@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRefundVoidRestoresTheReleasedHold(t *testing.T) {
+func TestRefundOfVoidIsRejected(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partial_commit=%t", partial), func(t *testing.T) {
 			b, ds := newCoreTestBlnk(t)
@@ -25,36 +25,40 @@ func TestRefundVoidRestoresTheReleasedHold(t *testing.T) {
 				_, err := b.CommitInflightTransaction(context.Background(), hold.TransactionID, big.NewInt(2000))
 				require.NoError(t, err)
 			}
+			voided, err := b.VoidInflightTransaction(context.Background(), hold.TransactionID)
+			require.NoError(t, err)
 			beforeSource, err := ds.GetBalanceByIDLite(source.BalanceID)
 			require.NoError(t, err)
 			beforeDestination, err := ds.GetBalanceByIDLite(destination.BalanceID)
 			require.NoError(t, err)
-			voided, err := b.VoidInflightTransaction(context.Background(), hold.TransactionID)
-			require.NoError(t, err)
-			refund, err := b.RefundTransaction(context.Background(), voided.TransactionID, true)
-			require.NoError(t, err)
-			require.Equal(t, StatusInflight, refund.Status, "reversing a void reopens the released reservation")
+
+			// Reopening the hold would skip the funds check (refunds force
+			// overdraft) and lose its expiry, so a void is not refundable.
+			_, err = b.RefundTransaction(context.Background(), voided.TransactionID, true)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "is VOID and moved no funds")
+			require.False(t, isTransactionAlreadyRefundedError(err))
+
 			afterSource, err := ds.GetBalanceByIDLite(source.BalanceID)
 			require.NoError(t, err)
 			afterDestination, err := ds.GetBalanceByIDLite(destination.BalanceID)
 			require.NoError(t, err)
 			for _, pair := range [][2]*model.Balance{{beforeSource, afterSource}, {beforeDestination, afterDestination}} {
-				require.Equal(t, pair[0].Balance, pair[1].Balance, "a void reversal must not settle money")
-				require.Equal(t, pair[0].InflightDebitBalance, pair[1].InflightDebitBalance, "a void reversal must restore the original debit reservation")
-				require.Equal(t, pair[0].InflightCreditBalance, pair[1].InflightCreditBalance, "a void reversal must restore the original credit reservation")
+				require.Equal(t, pair[0].Balance.String(), pair[1].Balance.String())
+				require.Equal(t, pair[0].InflightDebitBalance.String(), pair[1].InflightDebitBalance.String())
+				require.Equal(t, pair[0].InflightCreditBalance.String(), pair[1].InflightCreditBalance.String())
 			}
-			_, err = b.RefundTransaction(context.Background(), voided.TransactionID, true)
-			require.True(t, isTransactionAlreadyRefundedError(err), "same-direction void reversals must still prevent duplicate refunds")
-			_, err = b.CommitInflightTransaction(context.Background(), refund.TransactionID, nil)
+
+			// Refunding the hold's parent only reverses the committed part.
+			refunds, err := b.ProcessRefundsInBatches(context.Background(), hold.TransactionID, RefundOptions{SkipQueue: true})
+			if !partial {
+				require.Empty(t, refunds, "a fully voided hold has nothing to refund")
+				return
+			}
 			require.NoError(t, err)
-			settledSource, err := ds.GetBalanceByIDLite(source.BalanceID)
-			require.NoError(t, err)
-			settledDestination, err := ds.GetBalanceByIDLite(destination.BalanceID)
-			require.NoError(t, err)
-			require.Equal(t, "-6000", settledSource.Balance.String(), "the reopened hold settles in its original direction")
-			require.Equal(t, "6000", settledDestination.Balance.String())
-			require.Zero(t, settledSource.InflightDebitBalance.Sign())
-			require.Zero(t, settledDestination.InflightCreditBalance.Sign())
+			require.Len(t, refunds, 1)
+			require.False(t, refunds[0].Inflight)
+			require.Equal(t, "2000", refunds[0].PreciseAmount.String())
 		})
 	}
 }
