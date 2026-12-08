@@ -111,11 +111,13 @@ func createAndPopulateTempFile(filename string, reader io.Reader) (*os.File, err
 
 func detectFileTypeFromTempFile(tempFile *os.File, filename string) (string, error) {
 	header := make([]byte, 512)
-	if _, err := tempFile.Read(header); err != nil && err != io.EOF {
+	n, err := tempFile.Read(header)
+	if err != nil && err != io.EOF {
 		return "", fmt.Errorf("error reading file header: %w", err)
 	}
 
-	fileType, err := DetectFileType(header, filename)
+	// Only sniff the bytes actually read: trailing zero padding breaks CSV/JSON detection on small files.
+	fileType, err := DetectFileType(header[:n], filename)
 	if err != nil {
 		return "", fmt.Errorf("error detecting file type: %w", err)
 	}
@@ -180,10 +182,16 @@ func DetectByExtension(filename string) string {
 func DetectByContent(data []byte) (string, error) {
 	mimeType := http.DetectContentType(data)
 
-	switch mimeType {
+	// DetectContentType includes parameters (e.g. "text/plain; charset=utf-8"), so compare the media type only.
+	mediaType := mimeType
+	if parsed, _, err := mime.ParseMediaType(mimeType); err == nil {
+		mediaType = parsed
+	}
+
+	switch mediaType {
 	case "application/octet-stream", "text/plain":
 		return AnalyzeTextContent(data)
-	case "text/csv; charset=utf-8":
+	case "text/csv":
 		return "text/csv", nil
 	default:
 		return mimeType, nil
