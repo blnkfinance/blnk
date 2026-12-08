@@ -44,10 +44,10 @@ func (d Datasource) RecordReconciliation(ctx context.Context, rec *model.Reconci
 	_, err := d.Conn.ExecContext(ctx,
 		`INSERT INTO blnk.reconciliations(
 			reconciliation_id, upload_id, status, matched_transactions, 
-			unmatched_transactions, started_at, completed_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			unmatched_transactions, started_at, completed_at, strategy, is_dry_run
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9)`,
 		rec.ReconciliationID, rec.UploadID, rec.Status, rec.MatchedTransactions,
-		rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt,
+		rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt, rec.Strategy, rec.IsDryRun,
 	)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record reconciliation", err)
@@ -105,8 +105,8 @@ func (d Datasource) UpdateReconciliationStatus(ctx context.Context, id string, s
 
 	result, err := d.Conn.ExecContext(ctx, `
 		UPDATE blnk.reconciliations
-		SET status = $2, matched_transactions = $3, unmatched_transactions = $4, completed_at = $5
-		WHERE reconciliation_id = $1
+		SET status = $2, matched_transactions = $3, unmatched_transactions = $4, completed_at = $5, result_validation = NULL
+		WHERE reconciliation_id = $1 AND result_validation IS DISTINCT FROM 'valid'
 	`, id, status, matchedCount, unmatchedCount, completedAt)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to update reconciliation status", err)

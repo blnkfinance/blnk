@@ -160,8 +160,10 @@ type identity interface {
 
 // reconciliation defines methods for handling reconciliation processes.
 type reconciliation interface {
-	RecordReconciliation(ctx context.Context, rec *model.Reconciliation) error                                                                                          // Records a new reconciliation
-	GetReconciliation(ctx context.Context, id string) (*model.Reconciliation, error)                                                                                    // Retrieves a reconciliation by ID
+	RecordReconciliation(ctx context.Context, rec *model.Reconciliation) error       // Records a new reconciliation
+	GetReconciliation(ctx context.Context, id string) (*model.Reconciliation, error) // Retrieves a reconciliation by ID
+	ListUnmatchedExternal(ctx context.Context, id string, after int64, limit int) ([]model.UnmatchedExternalTransaction, error)
+	CompleteReconciliationResults(ctx context.Context, id string, matchedCount, unmatchedCount int) error
 	UpdateReconciliationStatus(ctx context.Context, id string, status string, matchedCount, unmatchedCount int) error                                                   // Updates the status of a reconciliation
 	GetReconciliationsByUploadID(ctx context.Context, uploadID string) ([]*model.Reconciliation, error)                                                                 // Retrieves reconciliations by upload ID
 	RecordMatch(ctx context.Context, match *model.Match) error                                                                                                          // Records a match in reconciliation

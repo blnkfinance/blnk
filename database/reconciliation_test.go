@@ -77,7 +77,7 @@ func TestRecordReconciliation_Success(t *testing.T) {
 
 	mock.ExpectExec("INSERT INTO blnk.reconciliations").
 		WithArgs(rec.ReconciliationID, rec.UploadID, rec.Status, rec.MatchedTransactions,
-			rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt).
+			rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt, rec.Strategy, rec.IsDryRun).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	err = ds.RecordReconciliation(ctx, rec)
@@ -106,7 +106,7 @@ func TestRecordReconciliation_Fail(t *testing.T) {
 
 	mock.ExpectExec("INSERT INTO blnk.reconciliations").
 		WithArgs(rec.ReconciliationID, rec.UploadID, rec.Status, rec.MatchedTransactions,
-			rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt).
+			rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt, rec.Strategy, rec.IsDryRun).
 		WillReturnError(fmt.Errorf("failed to insert"))
 
 	err = ds.RecordReconciliation(ctx, rec)

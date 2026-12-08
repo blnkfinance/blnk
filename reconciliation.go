@@ -149,6 +149,7 @@ func (s *Blnk) StartReconciliation(ctx context.Context, uploadID string, strateg
 	reconciliation := model.Reconciliation{
 		ReconciliationID: reconciliationID,
 		UploadID:         uploadID,
+		Strategy:         strategy,
 		Status:           StatusStarted,
 		StartedAt:        time.Now(),
 		IsDryRun:         isDryRun,
@@ -204,6 +205,7 @@ func (s *Blnk) StartInstantReconciliation(ctx context.Context, externalTransacti
 	reconciliation := model.Reconciliation{
 		ReconciliationID: reconciliationID,
 		UploadID:         tempID,
+		Strategy:         strategy,
 		Status:           StatusStarted,
 		StartedAt:        time.Now(),
 		IsDryRun:         isDryRun,
@@ -262,6 +264,10 @@ func (s *Blnk) GetReconciliation(ctx context.Context, reconciliationID string) (
 	}
 
 	return reconciliation, nil
+}
+
+func (s *Blnk) ListUnmatchedExternal(ctx context.Context, id string, after int64, limit int) ([]model.UnmatchedExternalTransaction, error) {
+	return s.datasource.ListUnmatchedExternal(ctx, id, after, limit)
 }
 
 // matchesRules checks whether an external transaction matches a group transaction based on specified matching rules.
@@ -623,17 +629,19 @@ func (s *Blnk) finalizeReconciliation(ctx context.Context, reconciliation model.
 
 	logrus.Infof("Finalizing reconciliation. Matches: %d, Unmatched: %d", matchCount, unmatchedCount)
 
-	if !reconciliation.IsDryRun {
-		s.postReconciliationActions(ctx, reconciliation)
+	var err error
+	if reconciliation.Strategy == "one_to_one" && !reconciliation.IsDryRun {
+		err = s.datasource.CompleteReconciliationResults(ctx, reconciliation.ReconciliationID, matchCount, unmatchedCount)
 	} else {
-		logrus.Infof("Dry run completed. Matches: %d, Unmatched: %d", matchCount, unmatchedCount)
+		err = s.datasource.UpdateReconciliationStatus(ctx, reconciliation.ReconciliationID, StatusCompleted, matchCount, unmatchedCount)
 	}
-
-	// Update the final reconciliation status and counts in the data source.
-	err := s.datasource.UpdateReconciliationStatus(ctx, reconciliation.ReconciliationID, StatusCompleted, matchCount, unmatchedCount)
 	if err != nil {
 		logrus.Errorf("Error updating reconciliation status: %v", err)
 		return err
+	}
+
+	if !reconciliation.IsDryRun {
+		s.postReconciliationActions(ctx, reconciliation)
 	}
 
 	logrus.Infof("Reconciliation %s completed. Total matches: %d, Total unmatched: %d", reconciliation.ReconciliationID, matchCount, unmatchedCount)

@@ -1,0 +1,9 @@
+# Unmatched external reconciliation records
+
+Use `GET /reconciliation/{id}/unmatched` with a key that has `reconciliation:read`. This route covers completed, non-dry-run `one_to_one` runs created after the migration. The existing `GET /reconciliation/{id}` summary keeps its fields and legacy dry-run value.
+
+The summary status `completed` means processing finished and the run counters were saved. The unmatched endpoint separately checks whether the stored result can be served. An inconsistent run keeps a 200 summary with `status: "completed"` and its recorded counters, while its unmatched endpoint returns HTTP 500 with `error_detail.code: "RECON_RESULTS_INCONSISTENT"`. A run still in progress returns HTTP 409 from the unmatched endpoint.
+
+Pass `limit` from 1 to 100 (default 50). A successful response contains `items` and `next_cursor`. Each item contains `id`, `reference`, `amount` (decimal string) and `currency`. Reuse a returned cursor with the same run. The end of the list has a null cursor. A verified run with zero unmatched transactions returns `{"items":[],"next_cursor":null}`.
+
+The endpoint returns 404 for an unknown run, 400 for invalid pagination, and 409 for an unavailable run. Reasons include legacy data, dry runs, unsupported strategies, and runs that have not completed. Data inconsistent with the recorded run and upload returns 500. New runs check coverage, counters and unique classifications when completing. The result of that check and the completed summary are committed together. Database guards prevent changes to verified result rows and their upload. A completion retry with the same counters is idempotent. Verified reads use the run header and bounded keyset queries. Eligible runs completed before this validation was introduced keep the read-time check to preserve their behavior. A partial run or a run with invalid stored results cannot return a successful empty page.
