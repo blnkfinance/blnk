@@ -29,6 +29,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/internal/tokenization"
+	coremodel "github.com/blnkfinance/blnk/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,6 +112,7 @@ func TestRespondErrorSentinels(t *testing.T) {
 		{redlock.ErrLockHeld, apierror.ErrGenResourceLocked, http.StatusLocked},
 		{redlock.ErrLockWaitTimeout, apierror.ErrGenResourceLocked, http.StatusLocked},
 		{model2.ErrPrecisionMustBeInteger, apierror.ErrTxnPrecisionNotInteger, http.StatusBadRequest},
+		{&coremodel.CurrencyMismatchError{TransactionCurrency: "USD", Role: "source", BalanceID: "bln_1", BalanceCurrency: "NGN"}, apierror.ErrTxnCurrencyMismatch, http.StatusBadRequest},
 		{sql.ErrNoRows, apierror.ErrGenNotFound, http.StatusNotFound},
 	}
 	for _, tt := range tests {
@@ -140,6 +142,7 @@ func TestRespondErrorMessagePatterns(t *testing.T) {
 		{"cannot commit more than the remaining amount. Available: USD 5.00, Requested: USD 9.00", apierror.ErrTxnCommitAmountExceeded, http.StatusBadRequest},
 		{"insufficient funds in source balance", apierror.ErrTxnInsufficientFunds, http.StatusBadRequest},
 		{"transaction validation failed", apierror.ErrTxnValidation, http.StatusBadRequest},
+		{"currency mismatch: transaction is USD but source balance bln_1 is NGN", apierror.ErrTxnCurrencyMismatch, http.StatusBadRequest},
 		{"no balance data found for time: 2024-01-01", apierror.ErrBalHistoryNotFound, http.StatusNotFound},
 		{"balance validation failed: bad currency", apierror.ErrBalValidation, http.StatusBadRequest},
 		{"field email_address is not tokenizable", apierror.ErrIdtFieldNotTokenizable, http.StatusBadRequest},

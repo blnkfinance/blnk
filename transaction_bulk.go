@@ -516,6 +516,15 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 		}
 	}
 
+	// An atomic batch is all or nothing, so refuse it up front when any item
+	// names a balance in a different currency, before anything is queued.
+	if req.Atomic {
+		if err := l.validateTransactionCurrencies(ctx, req.Transactions...); err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+	}
+
 	// Check if this should be run asynchronously
 	if req.RunAsync {
 		if !asyncBulkSemaphore.TryAcquire(1) {

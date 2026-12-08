@@ -95,6 +95,10 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 			return nil, nil, err
 		}
 	}
+	if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
+		span.RecordError(err)
+		return nil, nil, err
+	}
 	span.AddEvent("Retrieved source and destination balances")
 	return sourceBalance, destinationBalance, nil
 }
@@ -320,6 +324,13 @@ func IsDuplicateReferenceError(err error) bool {
 func (l *Blnk) applyTransactionToBalances(ctx context.Context, balances []*model.Balance, transaction *model.Transaction) error {
 	_, span := tracer.Start(ctx, "Applying Transaction to Balances")
 	defer span.End()
+
+	// Safety net for every path that applies a transaction, including the
+	// coalesced batch and dry-run paths that load balances themselves.
+	if err := checkTransactionCurrency(transaction, balances[0], balances[1]); err != nil {
+		span.RecordError(err)
+		return err
+	}
 
 	span.AddEvent("Calculating new balances")
 

@@ -61,6 +61,7 @@ const (
 	ErrTxnNotFound             ErrorCode = "TXN_NOT_FOUND"
 	ErrTxnInsufficientFunds    ErrorCode = "TXN_INSUFFICIENT_FUNDS"
 	ErrTxnInvalidAmount        ErrorCode = "TXN_INVALID_AMOUNT"
+	ErrTxnCurrencyMismatch     ErrorCode = "TXN_CURRENCY_MISMATCH"
 	ErrTxnPrecisionNotInteger  ErrorCode = "TXN_PRECISION_NOT_INTEGER"
 	ErrTxnInvalidDistribution  ErrorCode = "TXN_INVALID_DISTRIBUTION"
 	ErrTxnDuplicateReference   ErrorCode = "TXN_DUPLICATE_REFERENCE"
@@ -168,6 +169,7 @@ var statusByCode = map[ErrorCode]int{
 	ErrTxnNotFound:             http.StatusNotFound,
 	ErrTxnInsufficientFunds:    http.StatusBadRequest,
 	ErrTxnInvalidAmount:        http.StatusBadRequest,
+	ErrTxnCurrencyMismatch:     http.StatusBadRequest,
 	ErrTxnPrecisionNotInteger:  http.StatusBadRequest,
 	ErrTxnInvalidDistribution:  http.StatusBadRequest,
 	ErrTxnDuplicateReference:   http.StatusConflict,

@@ -284,25 +284,44 @@ func TestPreviewTransactionRejectsReferenceInUse(t *testing.T) {
 	assert.Contains(t, preview.Rejection.Message, "reference preview_ref_1 has already been used")
 }
 
-// TestPreviewTransactionNotesCurrencyMismatch pins that the preview mirrors the
-// ledger rather than being stricter than it: the apply path performs no
-// currency check, so a mismatch is projected with a warning, not rejected.
-func TestPreviewTransactionNotesCurrencyMismatch(t *testing.T) {
-	blnk, dbMock, redisMock := newPreviewTestBlnk(t, false)
+// TestPreviewTransactionRejectsCurrencyMismatch pins dry-run parity with a real
+// post: a transaction whose currency differs from a balance's is projected as
+// rejected, naming the balance at fault, and nothing is written.
+func TestPreviewTransactionRejectsCurrencyMismatch(t *testing.T) {
+	tests := []struct {
+		name           string
+		sourceCurrency string
+		destCurrency   string
+		wantRole       string
+		wantBalanceID  string
+	}{
+		{"source mismatch", "EUR", "USD", "source", previewSourceID},
+		{"destination mismatch", "USD", "NGN", "destination", previewDestinationID},
+	}
 
-	dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)`)).
-		WithArgs("preview_ref_1").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	expectBalanceLite(dbMock, previewSourceID, "EUR", 50000, 50000, 0, 0)
-	expectBalanceLite(dbMock, previewDestinationID, "USD", 0, 0, 0, 0)
-	allowLockRoundTrip(redisMock)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blnk, dbMock, redisMock := newPreviewTestBlnk(t, false)
 
-	preview, err := blnk.PreviewTransaction(context.Background(), previewTransaction(100))
-	require.NoError(t, err)
+			dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)`)).
+				WithArgs("preview_ref_1").
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			expectBalanceLite(dbMock, previewSourceID, tt.sourceCurrency, 50000, 50000, 0, 0)
+			expectBalanceLite(dbMock, previewDestinationID, tt.destCurrency, 0, 0, 0, 0)
+			allowLockRoundTrip(redisMock)
 
-	assert.True(t, preview.WouldApply, "the ledger applies mismatched currencies, so the preview must too")
-	require.NotEmpty(t, preview.Notes)
-	assert.Contains(t, preview.Notes[0], "currency mismatch")
+			preview, err := blnk.PreviewTransaction(context.Background(), previewTransaction(100))
+			require.NoError(t, err)
+
+			assert.False(t, preview.WouldApply, "a real post rejects mismatched currencies, so the preview must too")
+			require.NotNil(t, preview.Rejection)
+			assert.Contains(t, preview.Rejection.Message, "currency mismatch")
+			assert.Contains(t, preview.Rejection.Message, tt.wantRole)
+			assert.Contains(t, preview.Rejection.Message, tt.wantBalanceID)
+			require.Len(t, preview.Balances, 2)
+			assert.Equal(t, preview.Balances[0].CurrentBalance, preview.Balances[0].ResultingBalance, "a rejected projection reports unchanged balances")
+		})
+	}
 }
 
 // TestNormalizePreviewStatus covers the status a preview transaction carries

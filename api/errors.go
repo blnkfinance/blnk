@@ -26,6 +26,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/internal/tokenization"
+	coremodel "github.com/blnkfinance/blnk/model"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 )
@@ -196,6 +197,8 @@ func classifySentinel(err error) (apierror.ErrorCode, bool) {
 		return apierror.ErrIdtTokenizationDisabled, true
 	case errors.Is(err, redlock.ErrLockHeld), errors.Is(err, redlock.ErrLockWaitTimeout):
 		return apierror.ErrGenResourceLocked, true
+	case errors.Is(err, coremodel.ErrCurrencyMismatch):
+		return apierror.ErrTxnCurrencyMismatch, true
 	case errors.Is(err, model2.ErrPrecisionMustBeInteger):
 		return apierror.ErrTxnPrecisionNotInteger, true
 	case errors.Is(err, blnk.ErrEntityNotFound):
@@ -222,6 +225,7 @@ type messagePattern struct {
 
 var messagePatterns = []messagePattern{
 	// Transactions
+	{[]string{"currency mismatch"}, apierror.ErrTxnCurrencyMismatch},
 	{[]string{"transaction", "not found"}, apierror.ErrTxnNotFound},
 	{[]string{"not in inflight status"}, apierror.ErrTxnNotInflight},
 	{[]string{"Transaction already committed"}, apierror.ErrTxnAlreadyCommitted},

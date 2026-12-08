@@ -244,6 +244,10 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 			logrus.Warnf("Stuck transaction %s exceeds its overdraft limit, rejecting", stuckTxn.TransactionID)
 			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())
 		}
+		if errors.Is(err, model.ErrCurrencyMismatch) {
+			logrus.Warnf("Stuck transaction %s does not match its balances' currency, rejecting", stuckTxn.TransactionID)
+			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())
+		}
 
 		p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusFailed)
 		return err
