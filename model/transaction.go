@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -181,7 +182,13 @@ func parseFixedAmount(dist Distribution, precisionDec decimal.Decimal) (decimal.
 		if err != nil {
 			return decimal.Zero, errors.New("invalid fixed amount format")
 		}
-		return fixedAmount.Mul(precisionDec), nil
+		minorUnits := fixedAmount.Mul(precisionDec)
+		// A share that is not a whole number of minor units cannot be paid
+		// exactly. Truncating it would move the difference to "left".
+		if !minorUnits.Equal(minorUnits.Truncate(0)) {
+			return decimal.Zero, errors.New("fixed distribution must be a whole number of minor units at this precision")
+		}
+		return minorUnits, nil
 	}
 
 	return decimal.Zero, nil
@@ -269,8 +276,10 @@ func processLeftDistribution(distributions []Distribution, state *distributionSt
 	return nil
 }
 
-// balanceDistributions truncates recipient shares to minor units, then assigns
-// the residual to the largest unrounded share. Ties follow caller order.
+// balanceDistributions truncates recipient shares to minor units, then hands
+// the residual out by largest remainder: one unit per share, largest
+// fractional part first, ties in caller order. Any residual left after that
+// (an under-allocated split with no "left") goes to the largest share.
 func balanceDistributions(distributions []Distribution, state *distributionState) error {
 	sumDec := decimal.Zero
 	for id, amountDec := range state.amounts {
@@ -279,7 +288,8 @@ func balanceDistributions(distributions []Distribution, state *distributionState
 		sumDec = sumDec.Add(decimal.NewFromBigInt(amount, 0))
 	}
 
-	if sumDec.Cmp(state.totalAmountDec) == 0 {
+	residual := state.totalAmountDec.Sub(sumDec)
+	if residual.Sign() == 0 {
 		return nil
 	}
 
@@ -288,10 +298,41 @@ func balanceDistributions(distributions []Distribution, state *distributionState
 		return errors.New("positive transaction amount requires a positive distribution or 'left'")
 	}
 
+	type remainder struct {
+		id   string
+		frac decimal.Decimal
+	}
+	seen := make(map[string]bool, len(distributions))
+	remainders := make([]remainder, 0, len(distributions))
+	for _, dist := range distributions {
+		if seen[dist.Identifier] {
+			continue
+		}
+		seen[dist.Identifier] = true
+		amountDec := state.amounts[dist.Identifier]
+		if frac := amountDec.Sub(amountDec.Truncate(0)); frac.IsPositive() {
+			remainders = append(remainders, remainder{id: dist.Identifier, frac: frac})
+		}
+	}
+	sort.SliceStable(remainders, func(i, j int) bool {
+		return remainders[i].frac.Cmp(remainders[j].frac) > 0
+	})
+
+	one := decimal.NewFromInt(1)
+	for _, r := range remainders {
+		if residual.Cmp(one) < 0 {
+			break
+		}
+		state.result[r.id] = new(big.Int).Add(state.result[r.id], big.NewInt(1))
+		residual = residual.Sub(one)
+	}
+
+	if residual.Sign() == 0 {
+		return nil
+	}
 	for _, dist := range distributions {
 		if state.amounts[dist.Identifier].Equal(largestAmount) {
-			diff := state.totalAmountDec.Sub(sumDec)
-			state.result[dist.Identifier] = new(big.Int).Add(state.result[dist.Identifier], diff.BigInt())
+			state.result[dist.Identifier] = new(big.Int).Add(state.result[dist.Identifier], residual.BigInt())
 			break
 		}
 	}

@@ -97,8 +97,8 @@ func TestCalculateDistributionsPrecise(t *testing.T) {
 				{Identifier: "@Assoc_REV", Distribution: "left"},
 			},
 			want: map[string]float64{
-				"@TaxiPay_REV": 0.76, // 50% of 1.5
-				"@B_REV":       0.67, // 45% of 1.5
+				"@TaxiPay_REV": 0.75, // 50% of 1.5 is exact, so it stays exact
+				"@B_REV":       0.68, // 45% of 1.5 = 0.675, largest remainder
 				"@Assoc_REV":   0.07, // 5% of 1.5
 			},
 			wantErr: false,
@@ -160,9 +160,9 @@ func TestCalculateDistributionsPrecise(t *testing.T) {
 				{Identifier: "D", Distribution: "left"},
 			},
 			want: map[string]float64{
-				"A": 500.01,
+				"A": 500, // a fixed share is never adjusted
 				"B": 308.64,
-				"C": 123.45,
+				"C": 123.46, // 10% = 123.456, largest remainder
 				"D": 302.46,
 			},
 			wantErr: false,

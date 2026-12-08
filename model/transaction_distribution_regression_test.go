@@ -35,13 +35,23 @@ func TestCalculateDistributionsPrecise_RecipientAllocations(t *testing.T) {
 		},
 		{
 			name: "fractional entries combine before rounding", total: "2",
-			dists:  []Distribution{{Identifier: "a", Distribution: "0.005"}, {Identifier: "a", Distribution: "25%"}, {Identifier: "b", Distribution: "left"}},
+			dists:  []Distribution{{Identifier: "a", Distribution: "25%"}, {Identifier: "a", Distribution: "25%"}, {Identifier: "b", Distribution: "left"}},
 			amount: map[string]string{"a": "1", "b": "1"},
 		},
 		{
-			name: "all fractional shares still conserve the parent", total: "2",
+			name: "all fractional shares use largest remainder", total: "2",
 			dists:  []Distribution{{Identifier: "a", Distribution: "33%"}, {Identifier: "b", Distribution: "33%"}, {Identifier: "c", Distribution: "34%"}},
-			amount: map[string]string{"a": "0", "b": "0", "c": "2"},
+			amount: map[string]string{"a": "1", "b": "0", "c": "1"},
+		},
+		{
+			name: "largest remainder keeps every share within one unit", total: "10",
+			dists:  []Distribution{{Identifier: "a", Distribution: "14%"}, {Identifier: "b", Distribution: "14%"}, {Identifier: "c", Distribution: "17%"}, {Identifier: "d", Distribution: "55%"}},
+			amount: map[string]string{"a": "1", "b": "1", "c": "2", "d": "6"},
+		},
+		{
+			name: "exact fixed share is never adjusted", total: "1001",
+			dists:  []Distribution{{Identifier: "a", Distribution: "5"}, {Identifier: "b", Distribution: "50%"}, {Identifier: "c", Distribution: "left"}},
+			amount: map[string]string{"a": "500", "b": "501", "c": "0"},
 		},
 		{
 			name: "one unit respects a zero percent recipient", total: "1",
@@ -102,6 +112,8 @@ func TestCalculateDistributionsPrecise_RejectsInvalidAllocations(t *testing.T) {
 		{"combined excess with repeated recipient", big.NewInt(10000), []Distribution{{Identifier: "a", Distribution: "80"}, {Identifier: "a", Distribution: "80%"}}},
 		{"one unit still validates over-allocation", big.NewInt(1), []Distribution{{Identifier: "a", Distribution: "101%"}}},
 		{"one unit still validates negative shares", big.NewInt(1), []Distribution{{Identifier: "a", Distribution: "-1%"}, {Identifier: "b", Distribution: "left"}}},
+		{"fixed share below one minor unit", big.NewInt(200), []Distribution{{Identifier: "a", Distribution: "0.005"}, {Identifier: "b", Distribution: "left"}}},
+		{"fixed share with a fractional minor unit", big.NewInt(200), []Distribution{{Identifier: "a", Distribution: "1.005"}, {Identifier: "b", Distribution: "left"}}},
 		{"multiple left recipients", big.NewInt(100), []Distribution{{Identifier: "a", Distribution: "left"}, {Identifier: "b", Distribution: "left"}}},
 		{"no positive recipient", big.NewInt(100), []Distribution{{Identifier: "a", Distribution: "0%"}, {Identifier: "b", Distribution: "0"}}},
 		{"no recipients", big.NewInt(100), nil},
