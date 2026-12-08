@@ -73,6 +73,9 @@ type InflightActionPayload struct {
 	Action        string `json:"action"`         // "commit" | "void"
 	PreciseAmount string `json:"precise_amount"` // big.Int string; "0" = full remaining
 	ActionID      string `json:"action_id"`
+
+	// MetaData is the caller's meta_data for the committed or voided child.
+	MetaData map[string]interface{} `json:"meta_data,omitempty"`
 }
 
 // EnqueueInflightAction enqueues a commit or void to the inflight-commit queue.

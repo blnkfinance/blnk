@@ -403,12 +403,35 @@ func (s *Blnk) initializeReconciliationProgress(ctx context.Context, reconciliat
 // - matchingRules: A list of matching rules to apply during reconciliation.
 // Returns:
 // - reconciler: A function that performs reconciliation according to the specified strategy.
+type internalClaimSet struct {
+	mu      sync.Mutex
+	claimed map[string]struct{}
+}
+
+func newInternalClaimSet() *internalClaimSet {
+	return &internalClaimSet{claimed: make(map[string]struct{})}
+}
+
+func (c *internalClaimSet) tryClaim(id string) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.claimed[id]; exists {
+		return false
+	}
+	c.claimed[id] = struct{}{}
+	return true
+}
+
 func (s *Blnk) createReconciler(strategy string, uploadID string, groupCriteria string, matchingRules []model.MatchingRule) reconciler {
+	claimedInternal := newInternalClaimSet()
 	return func(ctx context.Context, txns []*model.Transaction) ([]model.Match, []string) {
 		switch strategy {
 		case "one_to_one":
-			// Perform one-to-one reconciliation.
-			return s.oneToOneReconciliation(ctx, txns, matchingRules)
+			// Perform one-to-one reconciliation, sharing claimed internal IDs across the run.
+			return s.oneToOneReconciliationWithClaims(ctx, txns, matchingRules, claimedInternal)
 		case "one_to_many":
 			// Perform one-to-many reconciliation.
 			return s.oneToManyReconciliation(ctx, txns, groupCriteria, matchingRules, false)
@@ -628,6 +651,10 @@ func (s *Blnk) finalizeReconciliation(ctx context.Context, reconciliation model.
 // - []model.Match: A list of matched transactions.
 // - []string: A list of unmatched transaction IDs.
 func (s *Blnk) oneToOneReconciliation(ctx context.Context, externalTxns []*model.Transaction, matchingRules []model.MatchingRule) ([]model.Match, []string) {
+	return s.oneToOneReconciliationWithClaims(ctx, externalTxns, matchingRules, newInternalClaimSet())
+}
+
+func (s *Blnk) oneToOneReconciliationWithClaims(ctx context.Context, externalTxns []*model.Transaction, matchingRules []model.MatchingRule, claimedInternal *internalClaimSet) ([]model.Match, []string) {
 	conf, err := config.Fetch()
 	if err != nil {
 		logrus.Errorf("Error fetching configuration: %v", err)
@@ -653,7 +680,7 @@ func (s *Blnk) oneToOneReconciliation(ctx context.Context, externalTxns []*model
 			sem <- struct{}{}        // Acquire token
 			defer func() { <-sem }() // Release token
 
-			err := s.findMatchingInternalTransaction(ctx, extTxn, matchingRules, matchChan, unmatchedChan)
+			err := s.findMatchingInternalTransactionWithClaims(ctx, extTxn, matchingRules, claimedInternal, matchChan, unmatchedChan)
 			if err != nil {
 				unmatchedChan <- extTxn.TransactionID
 				logrus.Errorf("No match found for external transaction %s: %v", extTxn.TransactionID, err)
@@ -1014,17 +1041,25 @@ func (s *Blnk) groupInternalTransactions(ctx context.Context, groupingCriteria s
 // Returns:
 // - error: If any error occurs during processing.
 func (s *Blnk) findMatchingInternalTransaction(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, matchChan chan model.Match, unMatchChan chan string) error {
+	return s.findMatchingInternalTransactionWithClaims(ctx, externalTxn, matchingRules, nil, matchChan, unMatchChan)
+}
+
+func (s *Blnk) findMatchingInternalTransactionWithClaims(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, claimedInternal *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	conf, err := config.Fetch()
 	if err != nil {
 		return err
 	}
 
+	var matchMu sync.Mutex
 	matchFound := false
+
+	searchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	minAmount, maxAmount, minDate, maxDate, currency := s.calculateMatchingBounds(externalTxn, matchingRules)
 
 	_, err = s.ProcessTransactionInBatches(
-		ctx,
+		searchCtx,
 		externalTxn.TransactionID,
 		big.NewInt(int64(externalTxn.Amount)),
 		conf.Transaction.MaxWorkers,
@@ -1036,29 +1071,48 @@ func (s *Blnk) findMatchingInternalTransaction(ctx context.Context, externalTxn 
 		func(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
 			defer wg.Done()
 			for internalTxn := range jobs {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					if s.matchesRules(externalTxn, *internalTxn, matchingRules) {
-						matchChan <- model.Match{
-							ExternalTransactionID: externalTxn.TransactionID,
-							InternalTransactionID: internalTxn.TransactionID,
-							Amount:                externalTxn.Amount,
-							Date:                  externalTxn.CreatedAt,
-						}
-						matchFound = true
-						return
-					}
+				matchMu.Lock()
+				alreadyMatched := matchFound
+				matchMu.Unlock()
+				if alreadyMatched {
+					continue
 				}
+
+				if !s.matchesRules(externalTxn, *internalTxn, matchingRules) {
+					continue
+				}
+
+				matchMu.Lock()
+				if matchFound {
+					matchMu.Unlock()
+					continue
+				}
+				if !claimedInternal.tryClaim(internalTxn.TransactionID) {
+					matchMu.Unlock()
+					continue
+				}
+				matchFound = true
+				matchMu.Unlock()
+
+				matchChan <- model.Match{
+					ExternalTransactionID: externalTxn.TransactionID,
+					InternalTransactionID: internalTxn.TransactionID,
+					Amount:                externalTxn.Amount,
+					Date:                  externalTxn.CreatedAt,
+				}
+				cancel()
 			}
 		},
 	)
-	if err != nil && err != context.Canceled {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 
-	if !matchFound {
+	matchMu.Lock()
+	matched := matchFound
+	matchMu.Unlock()
+
+	if !matched {
 		select {
 		case unMatchChan <- externalTxn.TransactionID:
 		default:
@@ -1484,15 +1538,28 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 	c := externalTxn.Currency
 	currency = &c
 
+	if len(matchingRules) == 0 {
+		return nil, nil, nil, nil, currency
+	}
+
 	var lowestMinAmount, highestMaxAmount float64
 	var earliestMinDate, latestMaxDate time.Time
 
 	firstAmount := true
 	firstDate := true
-	hasAmountCriteria := false
-	hasDateCriteria := false
+	// Matching rules are combined with OR semantics in matchesRules.
+	// A SQL amount/date range filter is sound only when EVERY rule requires
+	// an amount/date equals constraint; otherwise a rule without that bound
+	// could still match candidates outside the range.
+	allRulesConstrainAmount := true
+	allRulesConstrainDate := true
 
 	for _, rule := range matchingRules {
+		ruleHasAmount := false
+		ruleHasDate := false
+		var ruleMinAmount, ruleMaxAmount float64
+		var ruleMinDate, ruleMaxDate time.Time
+
 		for _, criteria := range rule.Criteria {
 			if criteria.Field == "amount" && criteria.Operator == "equals" {
 				drift := criteria.AllowableDrift // fraction: 0.01 = 1%
@@ -1501,19 +1568,18 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 				low := amt - delta
 				high := amt + delta
 
-				if firstAmount {
-					lowestMinAmount = low
-					highestMaxAmount = high
-					firstAmount = false
+				if !ruleHasAmount {
+					ruleMinAmount = low
+					ruleMaxAmount = high
+					ruleHasAmount = true
 				} else {
-					if low < lowestMinAmount {
-						lowestMinAmount = low
+					if low > ruleMinAmount {
+						ruleMinAmount = low
 					}
-					if high > highestMaxAmount {
-						highestMaxAmount = high
+					if high < ruleMaxAmount {
+						ruleMaxAmount = high
 					}
 				}
-				hasAmountCriteria = true
 			}
 			if criteria.Field == "date" && criteria.Operator == "equals" {
 				drift := time.Duration(criteria.AllowableDrift) * time.Second
@@ -1521,28 +1587,61 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 				low := d.Add(-drift)
 				high := d.Add(drift)
 
-				if firstDate {
-					earliestMinDate = low
-					latestMaxDate = high
-					firstDate = false
+				if !ruleHasDate {
+					ruleMinDate = low
+					ruleMaxDate = high
+					ruleHasDate = true
 				} else {
-					if low.Before(earliestMinDate) {
-						earliestMinDate = low
+					if low.After(ruleMinDate) {
+						ruleMinDate = low
 					}
-					if high.After(latestMaxDate) {
-						latestMaxDate = high
+					if high.Before(ruleMaxDate) {
+						ruleMaxDate = high
 					}
 				}
-				hasDateCriteria = true
+			}
+		}
+
+		if !ruleHasAmount {
+			allRulesConstrainAmount = false
+		} else if allRulesConstrainAmount {
+			if firstAmount {
+				lowestMinAmount = ruleMinAmount
+				highestMaxAmount = ruleMaxAmount
+				firstAmount = false
+			} else {
+				if ruleMinAmount < lowestMinAmount {
+					lowestMinAmount = ruleMinAmount
+				}
+				if ruleMaxAmount > highestMaxAmount {
+					highestMaxAmount = ruleMaxAmount
+				}
+			}
+		}
+
+		if !ruleHasDate {
+			allRulesConstrainDate = false
+		} else if allRulesConstrainDate {
+			if firstDate {
+				earliestMinDate = ruleMinDate
+				latestMaxDate = ruleMaxDate
+				firstDate = false
+			} else {
+				if ruleMinDate.Before(earliestMinDate) {
+					earliestMinDate = ruleMinDate
+				}
+				if ruleMaxDate.After(latestMaxDate) {
+					latestMaxDate = ruleMaxDate
+				}
 			}
 		}
 	}
 
-	if hasAmountCriteria {
+	if allRulesConstrainAmount && !firstAmount {
 		minAmount = &lowestMinAmount
 		maxAmount = &highestMaxAmount
 	}
-	if hasDateCriteria {
+	if allRulesConstrainDate && !firstDate {
 		minDate = &earliestMinDate
 		maxDate = &latestMaxDate
 	}

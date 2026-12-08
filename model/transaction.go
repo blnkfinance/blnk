@@ -228,7 +228,10 @@ func processPercentageDistributions(distributions []Distribution, state *distrib
 // validateDistributions checks that total distributions don't exceed limits
 func validateDistributions(state *distributionState) error {
 	hundredDec := decimal.NewFromInt(100)
-	if state.totalPercentage.Cmp(hundredDec) > 0 || state.fixedTotalDec.Cmp(state.totalAmountDec) > 0 {
+	percentTotalDec := state.totalAmountDec.Mul(state.totalPercentage).Div(hundredDec)
+	if state.totalPercentage.Cmp(hundredDec) > 0 ||
+		state.fixedTotalDec.Cmp(state.totalAmountDec) > 0 ||
+		state.fixedTotalDec.Add(percentTotalDec).Cmp(state.totalAmountDec) > 0 {
 		return errors.New("total distributions exceed 100% or total amount")
 	}
 	return nil

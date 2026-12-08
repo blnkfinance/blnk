@@ -436,6 +436,22 @@ func TestRecon_CalculateMatchingBounds(t *testing.T) {
 		assert.Nil(t, minD)
 		assert.Nil(t, maxD)
 	})
+
+	t.Run("or rule without amount or date equals leaves that bound open", func(t *testing.T) {
+		minA, maxA, minD, maxD, _ := b.calculateMatchingBounds(external, []model.MatchingRule{
+			rule(
+				model.MatchingCriteria{Field: "amount", Operator: "equals", AllowableDrift: 0.01},
+				model.MatchingCriteria{Field: "date", Operator: "equals", AllowableDrift: 60},
+			),
+			rule(
+				model.MatchingCriteria{Field: "reference", Operator: "equals"},
+			),
+		})
+		assert.Nil(t, minA, "unconstrained OR rule must keep minAmount open")
+		assert.Nil(t, maxA, "unconstrained OR rule must keep maxAmount open")
+		assert.Nil(t, minD, "unconstrained OR rule must keep minDate open")
+		assert.Nil(t, maxD, "unconstrained OR rule must keep maxDate open")
+	})
 }
 
 // --- one-to-one strategy ---
@@ -703,4 +719,67 @@ func TestRecon_OneToManyReportsUnmatchedWhenNoGroupsExist(t *testing.T) {
 
 	assert.Empty(t, matches)
 	assert.Equal(t, []string{"ext_1"}, unmatched, "transactions must never silently disappear from reconciliation results")
+}
+
+func TestRecon_OneToOne_InternalTransactionClaimedAtMostOnce(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	internal := &model.Transaction{TransactionID: "int_only", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"}
+	ext1 := &model.Transaction{TransactionID: "ext_1", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"}
+	ext2 := &model.Transaction{TransactionID: "ext_2", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"}
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "amount", Operator: "equals", AllowableDrift: 0},
+		{Field: "currency", Operator: "equals"},
+	}}}
+
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, int64(0)).
+		Return([]*model.Transaction{internal}, nil)
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return([]*model.Transaction{}, nil)
+
+	// Batch call: two identical external txns compete for one internal txn.
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{ext1, ext2}, rules)
+	require.Len(t, matches, 1, "one internal transaction must match at most one external transaction")
+	assert.Equal(t, "int_only", matches[0].InternalTransactionID)
+	require.Len(t, unmatched, 1)
+
+	// Per-transaction reconciler closure (as invoked by transactionProcessor.process):
+	// claimed internal IDs must persist across calls in the same reconciliation run.
+	rec := b.createReconciler("one_to_one", "upload_1", "", rules)
+	m1, u1 := rec(context.Background(), []*model.Transaction{ext1})
+	m2, u2 := rec(context.Background(), []*model.Transaction{ext2})
+	require.Len(t, m1, 1)
+	assert.Empty(t, u1)
+	assert.Empty(t, m2, "second external transaction must not claim already-matched internal transaction")
+	assert.Equal(t, []string{"ext_2"}, u2)
+}
+
+func TestRecon_OneToOne_ExternalTransactionMatchedAtMostOnceConcurrently(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	candidates := []*model.Transaction{
+		{TransactionID: "int_1", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"},
+		{TransactionID: "int_2", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"},
+		{TransactionID: "int_3", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"},
+		{TransactionID: "int_4", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"},
+	}
+	external := &model.Transaction{TransactionID: "ext_single", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD"}
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "amount", Operator: "equals", AllowableDrift: 0},
+		{Field: "currency", Operator: "equals"},
+	}}}
+
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, int64(0)).
+		Return(candidates, nil)
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return([]*model.Transaction{}, nil)
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1, "one external transaction must emit at most one match across concurrent workers")
+	assert.Equal(t, "ext_single", matches[0].ExternalTransactionID)
+	assert.Empty(t, unmatched)
 }
