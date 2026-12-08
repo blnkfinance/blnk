@@ -1484,15 +1484,28 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 	c := externalTxn.Currency
 	currency = &c
 
+	if len(matchingRules) == 0 {
+		return nil, nil, nil, nil, currency
+	}
+
 	var lowestMinAmount, highestMaxAmount float64
 	var earliestMinDate, latestMaxDate time.Time
 
 	firstAmount := true
 	firstDate := true
-	hasAmountCriteria := false
-	hasDateCriteria := false
+	// Matching rules are combined with OR semantics in matchesRules.
+	// A SQL amount/date range filter is sound only when EVERY rule requires
+	// an amount/date equals constraint; otherwise a rule without that bound
+	// could still match candidates outside the range.
+	allRulesConstrainAmount := true
+	allRulesConstrainDate := true
 
 	for _, rule := range matchingRules {
+		ruleHasAmount := false
+		ruleHasDate := false
+		var ruleMinAmount, ruleMaxAmount float64
+		var ruleMinDate, ruleMaxDate time.Time
+
 		for _, criteria := range rule.Criteria {
 			if criteria.Field == "amount" && criteria.Operator == "equals" {
 				drift := criteria.AllowableDrift // fraction: 0.01 = 1%
@@ -1501,19 +1514,18 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 				low := amt - delta
 				high := amt + delta
 
-				if firstAmount {
-					lowestMinAmount = low
-					highestMaxAmount = high
-					firstAmount = false
+				if !ruleHasAmount {
+					ruleMinAmount = low
+					ruleMaxAmount = high
+					ruleHasAmount = true
 				} else {
-					if low < lowestMinAmount {
-						lowestMinAmount = low
+					if low > ruleMinAmount {
+						ruleMinAmount = low
 					}
-					if high > highestMaxAmount {
-						highestMaxAmount = high
+					if high < ruleMaxAmount {
+						ruleMaxAmount = high
 					}
 				}
-				hasAmountCriteria = true
 			}
 			if criteria.Field == "date" && criteria.Operator == "equals" {
 				drift := time.Duration(criteria.AllowableDrift) * time.Second
@@ -1521,28 +1533,61 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 				low := d.Add(-drift)
 				high := d.Add(drift)
 
-				if firstDate {
-					earliestMinDate = low
-					latestMaxDate = high
-					firstDate = false
+				if !ruleHasDate {
+					ruleMinDate = low
+					ruleMaxDate = high
+					ruleHasDate = true
 				} else {
-					if low.Before(earliestMinDate) {
-						earliestMinDate = low
+					if low.After(ruleMinDate) {
+						ruleMinDate = low
 					}
-					if high.After(latestMaxDate) {
-						latestMaxDate = high
+					if high.Before(ruleMaxDate) {
+						ruleMaxDate = high
 					}
 				}
-				hasDateCriteria = true
+			}
+		}
+
+		if !ruleHasAmount {
+			allRulesConstrainAmount = false
+		} else if allRulesConstrainAmount {
+			if firstAmount {
+				lowestMinAmount = ruleMinAmount
+				highestMaxAmount = ruleMaxAmount
+				firstAmount = false
+			} else {
+				if ruleMinAmount < lowestMinAmount {
+					lowestMinAmount = ruleMinAmount
+				}
+				if ruleMaxAmount > highestMaxAmount {
+					highestMaxAmount = ruleMaxAmount
+				}
+			}
+		}
+
+		if !ruleHasDate {
+			allRulesConstrainDate = false
+		} else if allRulesConstrainDate {
+			if firstDate {
+				earliestMinDate = ruleMinDate
+				latestMaxDate = ruleMaxDate
+				firstDate = false
+			} else {
+				if ruleMinDate.Before(earliestMinDate) {
+					earliestMinDate = ruleMinDate
+				}
+				if ruleMaxDate.After(latestMaxDate) {
+					latestMaxDate = ruleMaxDate
+				}
 			}
 		}
 	}
 
-	if hasAmountCriteria {
+	if allRulesConstrainAmount && !firstAmount {
 		minAmount = &lowestMinAmount
 		maxAmount = &highestMaxAmount
 	}
-	if hasDateCriteria {
+	if allRulesConstrainDate && !firstDate {
 		minDate = &earliestMinDate
 		maxDate = &latestMaxDate
 	}
