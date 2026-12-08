@@ -77,7 +77,7 @@ func TestIndicatorResolutionConcurrentCreateAndReadFailures(t *testing.T) {
 				ds.On("GetBalanceByIndicator", "@source", "USD").Return((*model.Balance)(nil), missing).Once()
 				var createErr error = apierror.APIError{Code: apierror.ErrConflict}
 				if stage == "create" {
-					createErr = assertIndicatorFailure
+					createErr = errIndicatorResolution
 				}
 				ds.On("CreateBalance", mock.MatchedBy(func(b model.Balance) bool {
 					return b.Indicator == "@source" && b.Currency == "USD" && b.LedgerID == GeneralLedgerID
@@ -86,14 +86,14 @@ func TestIndicatorResolutionConcurrentCreateAndReadFailures(t *testing.T) {
 				if stage != "create" {
 					var lookupErr error
 					if stage == "refetch" {
-						lookupErr = assertIndicatorFailure
+						lookupErr = errIndicatorResolution
 					}
 					ds.On("GetBalanceByIndicator", "@source", "USD").Return(found, lookupErr).Once()
 				}
 				if stage == "queued" || stage == "success" {
 					var queuedErr error
 					if stage == "queued" {
-						queuedErr = assertIndicatorFailure
+						queuedErr = errIndicatorResolution
 					}
 					ds.On("GetBalanceByID", "source", []string{}, true).Return(found, queuedErr).Once()
 				}
@@ -104,7 +104,7 @@ func TestIndicatorResolutionConcurrentCreateAndReadFailures(t *testing.T) {
 					require.Same(t, found, balance)
 				} else {
 					require.Nil(t, balance)
-					require.ErrorIs(t, err, assertIndicatorFailure)
+					require.ErrorIs(t, err, errIndicatorResolution)
 				}
 				ds.AssertExpectations(t)
 			})
@@ -112,4 +112,4 @@ func TestIndicatorResolutionConcurrentCreateAndReadFailures(t *testing.T) {
 	}
 }
 
-var assertIndicatorFailure = errors.New("indicator resolution failure")
+var errIndicatorResolution = errors.New("indicator resolution failure")
