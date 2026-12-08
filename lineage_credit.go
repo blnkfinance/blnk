@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/blnkfinance/blnk/model"
 	"go.opentelemetry.io/otel/attribute"
@@ -30,104 +31,96 @@ func (l *Blnk) processLineageCredit(ctx context.Context, txn *model.Transaction,
 	ctx, span := tracer.Start(ctx, "ProcessLineageCredit")
 	defer span.End()
 
-	identityID := destBalance.IdentityID
-	if identityID == "" {
+	if destBalance.IdentityID == "" {
 		return fmt.Errorf("destination balance %s has no identity_id for lineage tracking", destBalance.BalanceID)
 	}
 
 	// Get or create the shadow and aggregate balances first (before locking)
-	shadowBalance, aggregateBalance, err := l.getOrCreateLineageBalances(ctx, identityID, provider, txn.Currency)
+	mapping, err := l.creditLineageMapping(ctx, destBalance, provider)
 	if err != nil {
 		return err
 	}
 
 	// Use MultiLocker to lock both shadow and aggregate balances
-	locker, err := l.acquireLineageLocks(ctx, []string{shadowBalance.BalanceID, aggregateBalance.BalanceID})
+	locker, err := l.acquireLineageLocks(ctx, []string{mapping.ShadowBalanceID, mapping.AggregateBalanceID})
 	if err != nil {
 		span.RecordError(err)
 		return err
 	}
 	defer l.releaseLock(ctx, locker)
 
-	if err := l.queueShadowCreditTransaction(ctx, txn, destBalance, provider, shadowBalance, aggregateBalance, identityID); err != nil {
+	if err := l.queueShadowCreditTransaction(ctx, txn, destBalance, mapping); err != nil {
 		return err
 	}
 
-	if err := l.upsertCreditLineageMapping(ctx, destBalance, provider, shadowBalance, aggregateBalance, identityID); err != nil {
+	if err := l.datasource.UpsertLineageMapping(ctx, mapping); err != nil {
 		span.RecordError(err)
 		// Debits discover their providers through this mapping. Keep the outbox
 		// retryable until it exists, even if the shadow credit already committed.
-		return err
+		return fmt.Errorf("failed to upsert lineage mapping: %w", err)
 	}
 
 	span.AddEvent("Lineage credit processed", trace.WithAttributes(
 		attribute.String("provider", provider),
-		attribute.String("shadow_balance", shadowBalance.BalanceID),
+		attribute.String("shadow_balance", mapping.ShadowBalanceID),
 	))
 	return nil
 }
 
-// getOrCreateLineageBalances retrieves or creates the shadow and aggregate balances for lineage tracking.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - identityID string: The identity ID associated with the balance.
-// - provider string: The fund provider identifier.
-// - currency string: The currency for the balances.
-//
-// Returns:
-// - *model.Balance: The shadow balance for the provider.
-// - *model.Balance: The aggregate balance for all providers.
-// - error: An error if the balances could not be retrieved or created.
-func (l *Blnk) getOrCreateLineageBalances(ctx context.Context, identityID, provider, currency string) (*model.Balance, *model.Balance, error) {
-	identity, err := l.datasource.GetIdentityByID(identityID)
+func (l *Blnk) creditLineageMapping(ctx context.Context, destination *model.Balance, provider string) (model.LineageMapping, error) {
+	mappings, err := l.datasource.GetLineageMappings(ctx, destination.BalanceID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get identity %s: %w", identityID, err)
+		return model.LineageMapping{}, fmt.Errorf("failed to read destination lineage mappings: %w", err)
 	}
-
-	identifier := l.getIdentityIdentifier(identity)
-	shadowBalanceIndicator := fmt.Sprintf("@%s_%s_lineage", provider, identifier)
-	aggregateBalanceIndicator := fmt.Sprintf("@%s_lineage", identifier)
-
-	shadowBalance, err := l.getOrCreateBalanceByIndicator(ctx, shadowBalanceIndicator, currency)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get/create shadow balance: %w", err)
-	}
-
-	aggregateBalance, err := l.getOrCreateBalanceByIndicator(ctx, aggregateBalanceIndicator, currency)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get/create aggregate balance: %w", err)
-	}
-
-	return shadowBalance, aggregateBalance, nil
+	return l.resolveDestinationMapping(ctx, destination, provider, mappings)
 }
 
-// upsertCreditLineageMapping creates or updates the lineage mapping for a credit transaction.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - destBalance *model.Balance: The destination balance.
-// - provider string: The fund provider identifier.
-// - shadowBalance *model.Balance: The shadow balance for the provider.
-// - aggregateBalance *model.Balance: The aggregate balance.
-// - identityID string: The identity ID associated with the balance.
-//
-// Returns:
-// - error: An error if the mapping could not be created.
-func (l *Blnk) upsertCreditLineageMapping(ctx context.Context, destBalance *model.Balance, provider string, shadowBalance, aggregateBalance *model.Balance, identityID string) error {
+// Existing mappings own their funds even after an identity rename changes the
+// generated indicators. New providers join the balance's original aggregate.
+func (l *Blnk) resolveDestinationMapping(ctx context.Context, destination *model.Balance, provider string, mappings []model.LineageMapping) (model.LineageMapping, error) {
+	for _, mapping := range mappings {
+		if mapping.Provider == provider {
+			return mapping, nil
+		}
+	}
 	mapping := model.LineageMapping{
-		BalanceID:          destBalance.BalanceID,
-		Provider:           provider,
-		ShadowBalanceID:    shadowBalance.BalanceID,
-		AggregateBalanceID: aggregateBalance.BalanceID,
-		IdentityID:         identityID,
+		BalanceID:  destination.BalanceID,
+		IdentityID: destination.IdentityID,
+		Provider:   provider,
 	}
-
-	if err := l.datasource.UpsertLineageMapping(ctx, mapping); err != nil {
-		return fmt.Errorf("failed to upsert lineage mapping: %w", err)
+	var aggregateIndicator string
+	if len(mappings) > 0 {
+		aggregate, err := l.datasource.GetBalanceByIDLite(mappings[0].AggregateBalanceID)
+		if err != nil {
+			return model.LineageMapping{}, fmt.Errorf("failed to read existing lineage aggregate: %w", err)
+		}
+		mapping.AggregateBalanceID = aggregate.BalanceID
+		aggregateIndicator = aggregate.Indicator
+		// A custom aggregate without an indicator still has a stable ID.
+		if aggregateIndicator == "" {
+			aggregateIndicator = aggregate.BalanceID
+		}
+	} else {
+		identity, err := l.datasource.GetIdentityByID(destination.IdentityID)
+		if err != nil {
+			return model.LineageMapping{}, fmt.Errorf("failed to get identity %s: %w", destination.IdentityID, err)
+		}
+		aggregateIndicator = fmt.Sprintf("@%s_lineage", l.getIdentityIdentifier(identity))
 	}
-
-	return nil
+	shadowIndicator := fmt.Sprintf("@%s_%s", provider, strings.TrimPrefix(aggregateIndicator, "@"))
+	shadow, err := l.getOrCreateBalanceByIndicator(ctx, shadowIndicator, destination.Currency)
+	if err != nil {
+		return model.LineageMapping{}, fmt.Errorf("failed to get/create shadow balance: %w", err)
+	}
+	mapping.ShadowBalanceID = shadow.BalanceID
+	if mapping.AggregateBalanceID == "" {
+		aggregate, err := l.getOrCreateBalanceByIndicator(ctx, aggregateIndicator, destination.Currency)
+		if err != nil {
+			return model.LineageMapping{}, fmt.Errorf("failed to get/create aggregate balance: %w", err)
+		}
+		mapping.AggregateBalanceID = aggregate.BalanceID
+	}
+	return mapping, nil
 }
 
 // queueShadowCreditTransaction queues a shadow transaction to track credited funds from a provider.
@@ -136,27 +129,24 @@ func (l *Blnk) upsertCreditLineageMapping(ctx context.Context, destBalance *mode
 // - ctx context.Context: The context for the operation.
 // - txn *model.Transaction: The original credit transaction.
 // - destBalance *model.Balance: The destination balance.
-// - provider string: The fund provider identifier.
-// - shadowBalance *model.Balance: The shadow balance for the provider.
-// - aggregateBalance *model.Balance: The aggregate balance.
-// - identityID string: The identity ID associated with the balance.
+// - mapping model.LineageMapping: The recorded provider endpoints.
 //
 // Returns:
 // - error: An error if the shadow transaction could not be queued.
-func (l *Blnk) queueShadowCreditTransaction(ctx context.Context, txn *model.Transaction, destBalance *model.Balance, provider string, shadowBalance, aggregateBalance *model.Balance, identityID string) error {
+func (l *Blnk) queueShadowCreditTransaction(ctx context.Context, txn *model.Transaction, destBalance *model.Balance, mapping model.LineageMapping) error {
 	shadowTxn := &model.Transaction{
-		Source:        shadowBalance.BalanceID,
-		Destination:   aggregateBalance.BalanceID,
+		Source:        mapping.ShadowBalanceID,
+		Destination:   mapping.AggregateBalanceID,
 		Amount:        txn.Amount,
 		PreciseAmount: new(big.Int).Set(txn.PreciseAmount),
 		Currency:      destBalance.Currency,
 		Precision:     txn.Precision,
-		Reference:     fmt.Sprintf("%s_shadow_%s", txn.Reference, provider),
-		Description:   fmt.Sprintf("Shadow credit from %s", provider),
+		Reference:     fmt.Sprintf("%s_shadow_%s", txn.Reference, mapping.Provider),
+		Description:   fmt.Sprintf("Shadow credit from %s", mapping.Provider),
 		MetaData: map[string]interface{}{
 			"_shadow_for":   txn.TransactionID,
-			"_provider":     provider,
-			"_identity_id":  identityID,
+			"_provider":     mapping.Provider,
+			"_identity_id":  mapping.IdentityID,
 			"_lineage_type": "credit",
 			"_main_balance": destBalance.BalanceID,
 		},
@@ -181,7 +171,7 @@ func (l *Blnk) queueShadowCreditTransaction(ctx context.Context, txn *model.Tran
 		if prior.Source != shadowTxn.Source || prior.Destination != shadowTxn.Destination ||
 			prior.Currency != shadowTxn.Currency || prior.PreciseAmount == nil ||
 			prior.PreciseAmount.Cmp(shadowTxn.PreciseAmount) != 0 || prior.Status != wantStatus ||
-			prior.MetaData["_shadow_for"] != txn.TransactionID || prior.MetaData["_provider"] != provider ||
+			prior.MetaData["_shadow_for"] != txn.TransactionID || prior.MetaData["_provider"] != mapping.Provider ||
 			prior.MetaData["_lineage_type"] != "credit" || prior.MetaData["_main_balance"] != destBalance.BalanceID {
 			return fmt.Errorf("prior shadow credit %s does not match lineage credit", shadowTxn.Reference)
 		}

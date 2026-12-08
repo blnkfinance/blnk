@@ -19,8 +19,6 @@ package blnk
 import (
 	"math/big"
 	"time"
-
-	"github.com/blnkfinance/blnk/model"
 )
 
 // LineageProviderKey is the metadata key used to identify the provider of funds in a transaction.
@@ -74,7 +72,7 @@ type LineageOutboxPayload struct {
 // Fields:
 // - Provider string: The name/identifier of the fund provider.
 // - Amount *big.Int: The total amount received from this provider.
-// - Available *big.Int: The amount still available (not yet spent).
+// - Available *big.Int: Settled funds available after spending and inflight release holds.
 // - Spent *big.Int: The amount that has been debited.
 // - BalanceID string: The ID of the shadow balance tracking this provider's funds.
 type ProviderBreakdown struct {
@@ -89,7 +87,7 @@ type ProviderBreakdown struct {
 //
 // Fields:
 // - BalanceID string: The ID of the balance being queried.
-// - TotalWithLineage *big.Int: The total funds tracked across all providers.
+// - TotalWithLineage *big.Int: The sum of available funds across all providers.
 // - AggregateBalanceID string: The ID of the aggregate shadow balance.
 // - Providers []ProviderBreakdown: The breakdown of funds by provider.
 type BalanceLineage struct {
@@ -97,11 +95,6 @@ type BalanceLineage struct {
 	TotalWithLineage   *big.Int            `json:"total_with_lineage"`
 	AggregateBalanceID string              `json:"aggregate_balance_id"`
 	Providers          []ProviderBreakdown `json:"providers"`
-}
-
-type destinationLineageInfo struct {
-	shadowBalance    *model.Balance
-	aggregateBalance *model.Balance
 }
 
 // processLineage handles fund lineage tracking for a transaction.

@@ -43,6 +43,7 @@ func creditShadow(parent *model.Transaction) model.Transaction {
 }
 
 func expectExistingCreditBalances(ds *mocks.MockDataSource) {
+	ds.On("GetLineageMappings", mock.Anything, "main").Return([]model.LineageMapping(nil), nil)
 	ds.On("GetIdentityByID", "identity").Return(&model.Identity{IdentityID: "identity"}, nil)
 	ds.On("GetBalanceByIndicator", "@provider_identity_lineage", "USD").Return(&model.Balance{BalanceID: "shadow"}, nil)
 	ds.On("GetBalanceByIndicator", "@identity_lineage", "USD").Return(&model.Balance{BalanceID: "aggregate"}, nil)

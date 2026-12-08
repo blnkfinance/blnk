@@ -67,3 +67,34 @@ func TestPreciseAmountsRetainMinorUnitsBeyondSixteenDecimals(t *testing.T) {
 		}
 	}
 }
+
+func TestOverdraftLimitBetweenMinorUnits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   float64
+		units   int64
+		allowed bool
+	}{
+		{"last cent below ceiling", 1.239, 123, true},
+		{"next cent exceeds ceiling", 1.239, 124, false},
+		{"half cent cannot cover one cent", 0.005, 1, false},
+	} {
+		for _, inflight := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/inflight=%t", tc.name, inflight), func(t *testing.T) {
+				source, destination := &Balance{}, &Balance{}
+				source.InitializeBalanceFields()
+				destination.InitializeBalanceFields()
+				beforeSource, beforeDestination := source.Clone(), destination.Clone()
+				txn := &Transaction{PreciseAmount: big.NewInt(tc.units), Precision: 100, AllowOverdraft: true, OverdraftLimit: tc.limit, Inflight: inflight}
+				err := UpdateBalances(txn, source, destination)
+				if tc.allowed {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, ErrOverdraftLimitExceeded)
+				require.Equal(t, beforeSource, source)
+				require.Equal(t, beforeDestination, destination)
+			})
+		}
+	}
+}

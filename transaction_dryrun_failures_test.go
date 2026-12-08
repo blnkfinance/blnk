@@ -299,19 +299,26 @@ func TestDryRunInflightParentRejectsVoidedLegWithoutConsumingAnotherHold(t *test
 }
 
 func TestDryRunQueuedAvailabilityUsesAllOutstandingReservations(t *testing.T) {
-	b, ds := newDryRunFailureBlnk(t)
-	b.config.Transaction.EnableQueuedChecks = true
-	source := dryRunBalance("source", 100, 30, 0)
-	source.QueuedDebitBalance = big.NewInt(40)
-	ds.On("GetBalanceByID", "source", []string{}, true).Return(source, nil)
-	ds.On("GetBalanceByID", "destination", []string{}, true).Return(dryRunBalance("destination", 0, 0, 0), nil)
-	txn := dryRunTxn("new", "source", "destination", 31, "")
-	ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil)
-	preview, err := b.PreviewTransaction(context.Background(), txn)
-	require.NoError(t, err)
-	assert.False(t, preview.WouldApply)
-	assert.Equal(t, "30", dryRunProjected(t, preview, "source").CurrentAvailable)
-	assert.Equal(t, "100", dryRunProjected(t, preview, "source").ResultingBalance)
+	for _, identifier := range []string{"source", "@treasury"} {
+		t.Run(identifier, func(t *testing.T) {
+			b, ds := newDryRunFailureBlnk(t)
+			b.config.Transaction.EnableQueuedChecks = true
+			source := dryRunBalance("source", 100, 30, 0)
+			if identifier == "@treasury" {
+				ds.On("GetBalanceByIndicator", identifier, "USD").Return(source.Clone(), nil)
+			}
+			source.QueuedDebitBalance = big.NewInt(40)
+			ds.On("GetBalanceByID", "source", []string{}, true).Return(source, nil)
+			ds.On("GetBalanceByID", "destination", []string{}, true).Return(dryRunBalance("destination", 0, 0, 0), nil)
+			txn := dryRunTxn("new", identifier, "destination", 31, "")
+			ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil)
+			preview, err := b.PreviewTransaction(context.Background(), txn)
+			require.NoError(t, err)
+			assert.False(t, preview.WouldApply)
+			assert.Equal(t, "30", dryRunProjected(t, preview, "source").CurrentAvailable)
+			assert.Equal(t, "100", dryRunProjected(t, preview, "source").ResultingBalance)
+		})
+	}
 }
 
 func TestDryRunBulkDuplicateReferenceDoesNotConsumeBalances(t *testing.T) {
@@ -339,6 +346,78 @@ func TestDryRunBulkDuplicateReferenceDoesNotConsumeBalances(t *testing.T) {
 			rejection := preview.Results[len(preview.Results)-1].Rejection
 			require.NotNil(t, rejection)
 			assert.Contains(t, rejection.Message, "has already been used")
+		})
+	}
+}
+
+func TestDryRunBulkSharesBalanceBetweenIndicatorAndID(t *testing.T) {
+	for _, indicatorFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("indicatorFirst=%t", indicatorFirst), func(t *testing.T) {
+			b, ds := newDryRunFailureBlnk(t)
+			treasury := dryRunBalance("treasury-id", 0, 0, 0)
+			treasury.Indicator = "@treasury"
+			depositTo, withdrawFrom := treasury.Indicator, treasury.BalanceID
+			if !indicatorFirst {
+				depositTo, withdrawFrom = withdrawFrom, depositTo
+			}
+			ds.On("GetBalanceByIndicator", treasury.Indicator, "USD").Return(treasury.Clone(), nil).Maybe()
+			ds.On("GetBalanceByIDLite", treasury.BalanceID).Return(treasury.Clone(), nil).Maybe()
+			ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil)
+			ds.On("GetBalanceByIDLite", "recipient").Return(dryRunBalance("recipient", 0, 0, 0), nil)
+			ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
+			preview, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{
+				SkipQueue: true, Transactions: []*model.Transaction{
+					dryRunTxn("deposit", "source", depositTo, 50, ""),
+					dryRunTxn("withdraw", withdrawFrom, "recipient", 30, ""),
+				},
+			})
+			require.NoError(t, err)
+			require.True(t, preview.WouldApply)
+			require.Len(t, preview.Balances, 3)
+			assert.Equal(t, "source", preview.Balances[0].BalanceID)
+			assert.Equal(t, treasury.BalanceID, preview.Balances[1].BalanceID)
+			assert.Equal(t, "0", preview.Balances[1].CurrentBalance)
+			assert.Equal(t, "20", preview.Balances[1].ResultingBalance)
+			assert.Equal(t, "recipient", preview.Balances[2].BalanceID)
+			assert.Equal(t, "30", preview.Balances[2].ResultingBalance)
+		})
+	}
+}
+
+func TestDryRunBulkKeepsIndicatorBalancesSeparateByCurrency(t *testing.T) {
+	for _, virtual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("virtual=%t", virtual), func(t *testing.T) {
+			b, ds := newDryRunFailureBlnk(t)
+			ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
+			usd := dryRunTxn("deposit-usd", "usd-source", "@treasury", 50, "")
+			eur := dryRunTxn("deposit-eur", "eur-source", "@treasury", 30, "")
+			eur.Currency = "EUR"
+			for _, txn := range []*model.Transaction{usd, eur} {
+				source := dryRunBalance(txn.Source, 100, 0, 0)
+				source.Currency = txn.Currency
+				ds.On("GetBalanceByIDLite", txn.Source).Return(source, nil)
+				call := ds.On("GetBalanceByIndicator", "@treasury", txn.Currency)
+				if virtual {
+					call.Return((*model.Balance)(nil), sql.ErrNoRows)
+				} else {
+					balance := dryRunBalance("treasury-"+txn.Currency, 0, 0, 0)
+					balance.Currency = txn.Currency
+					balance.Indicator = "@treasury"
+					call.Return(balance, nil)
+				}
+			}
+			preview, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{
+				SkipQueue: true, Transactions: []*model.Transaction{usd, eur},
+			})
+			require.NoError(t, err)
+			require.True(t, preview.WouldApply)
+			require.Len(t, preview.Balances, 4)
+			for i, txn := range []*model.Transaction{usd, eur} {
+				destination := preview.Balances[2*i+1]
+				assert.Equal(t, txn.Currency, destination.Currency)
+				assert.Equal(t, virtual, destination.Virtual)
+				assert.Equal(t, txn.PreciseAmount.String(), destination.ResultingBalance)
+			}
 		})
 	}
 }
@@ -479,4 +558,168 @@ func TestDryRunInflightRefusalsNeverReadBalances(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDryRunRefundUsesDefaultPageSize(t *testing.T) {
+	for _, size := range []int{0, -1} {
+		t.Run(fmt.Sprintf("batch_size_%d", size), func(t *testing.T) {
+			b, ds := newDryRunFailureBlnk(t)
+			b.config.Transaction.BatchSize = size
+			ds.On("GetRefundableTransactionsByParentID", mock.Anything, "parent", 100, int64(0)).
+				Return([]*model.Transaction{}, nil).Once()
+
+			preview, err := b.PreviewRefund(context.Background(), "parent")
+			require.ErrorContains(t, err, "not found for refund")
+			require.Nil(t, preview)
+		})
+	}
+}
+
+func TestDryRunRefundLaterPageFailureDiscardsEarlierLegs(t *testing.T) {
+	b, ds := newDryRunFailureBlnk(t)
+	firstPage := []*model.Transaction{
+		dryRunTxn("first", "source", "a", 30, StatusApplied),
+		dryRunTxn("second", "source", "b", 20, StatusApplied),
+	}
+	failure := errors.New("refund page unavailable")
+	ds.On("GetRefundableTransactionsByParentID", mock.Anything, "parent", 2, int64(0)).
+		Return(firstPage, nil).Once()
+	ds.On("GetRefundableTransactionsByParentID", mock.Anything, "parent", 2, int64(2)).
+		Return([]*model.Transaction(nil), failure).Once()
+
+	preview, err := b.PreviewRefund(context.Background(), "parent")
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, preview)
+}
+
+func TestDryRunDuplicateReferenceMatchesPostingWithInsufficientFunds(t *testing.T) {
+	b, ds, _, _ := newPostingFailureBlnk(t)
+	txn := dryRunTxn("duplicate", "source", "destination", 10, "")
+	txn.SkipQueue = true
+	ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(true, nil).Twice()
+	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 0, 0, 0), nil).Once()
+	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil).Once()
+	_, postErr := b.RecordTransaction(context.Background(), txn.Clone())
+	require.ErrorContains(t, postErr, "has already been used")
+	preview, err := b.PreviewTransaction(context.Background(), txn)
+	require.NoError(t, err)
+	require.False(t, preview.WouldApply)
+	require.NotNil(t, preview.Rejection)
+	require.Equal(t, postErr.Error(), preview.Rejection.Message)
+}
+
+func TestDryRunRepeatedPreviewsPreserveDatasourceBalances(t *testing.T) {
+	b, ds := newDryRunFailureBlnk(t)
+	txn := dryRunTxn("repeat", "source", "destination", 70, "")
+	source := dryRunBalance("source", 100, 0, 0)
+	destination := dryRunBalance("destination", 0, 0, 0)
+	ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil).Twice()
+	ds.On("GetBalanceByIDLite", "source").Return(source, nil).Twice()
+	ds.On("GetBalanceByIDLite", "destination").Return(destination, nil).Twice()
+	for i := 0; i < 2; i++ {
+		preview, err := b.PreviewTransaction(context.Background(), txn)
+		require.NoError(t, err)
+		require.True(t, preview.WouldApply)
+		require.Equal(t, "30", dryRunProjected(t, preview, "source").ResultingBalance)
+		require.Equal(t, "70", dryRunProjected(t, preview, "destination").ResultingBalance)
+	}
+	require.Equal(t, "100", source.Balance.String())
+	require.Equal(t, "0", destination.Balance.String())
+}
+
+func TestDryRunSingleReadsBalancesUnderPostingLocks(t *testing.T) {
+	for _, identifier := range []string{"source", "@treasury"} {
+		t.Run(identifier, func(t *testing.T) {
+			b, ds, server, _ := newPostingFailureBlnk(t)
+			txn := dryRunTxn("transfer", identifier, "destination", 70, "")
+			// A concurrent post spends 80 before the preview gets the pair locks.
+			// The unlocked source snapshot is 100; the locked snapshot is 20.
+			source := dryRunBalance("source", 100, 0, 0)
+			lockedSource := dryRunBalance("source", 20, 0, 0)
+			if identifier == "@treasury" {
+				ds.On("GetBalanceByIndicator", identifier, "USD").Return(source, nil).Once()
+			}
+			ds.On("GetBalanceByIDLite", "source").Run(func(mock.Arguments) {
+				if !server.Exists("source") || !server.Exists("destination") {
+					*lockedSource = *source.Clone()
+				}
+			}).Return(lockedSource, nil).Maybe()
+			ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 80, 0, 0), nil)
+			ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil).Once()
+			result, err := b.PreviewTransaction(context.Background(), txn)
+			require.NoError(t, err)
+			require.False(t, result.WouldApply)
+			require.Equal(t, "20", dryRunProjected(t, result, "source").CurrentBalance)
+			require.False(t, server.Exists("source"))
+			require.False(t, server.Exists("destination"))
+		})
+	}
+}
+
+func TestDryRunRelocksIndicatorCreatedDuringResolution(t *testing.T) {
+	b, ds, server, _ := newPostingFailureBlnk(t)
+	txn := dryRunTxn("transfer", "@treasury", "destination", 70, "")
+	ds.On("GetBalanceByIndicator", "@treasury", "USD").Return((*model.Balance)(nil), sql.ErrNoRows).Once()
+	ds.On("GetBalanceByIndicator", "@treasury", "USD").Run(func(mock.Arguments) {
+		require.True(t, server.Exists("@treasury"))
+	}).Return(dryRunBalance("source", 0, 0, 0), nil).Once()
+	ds.On("GetBalanceByIDLite", "source").Run(func(mock.Arguments) {
+		require.False(t, server.Exists("@treasury"))
+		require.True(t, server.Exists("source"))
+		require.True(t, server.Exists("destination"))
+	}).Return(dryRunBalance("source", 100, 0, 0), nil).Once()
+	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil)
+	ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil).Once()
+
+	result, err := b.PreviewTransaction(context.Background(), txn)
+	require.NoError(t, err)
+	require.True(t, result.WouldApply)
+	projection := dryRunProjected(t, result, "source")
+	require.False(t, projection.Virtual)
+	require.Equal(t, "30", projection.ResultingBalance)
+}
+
+func TestDryRunQueuedBulkStopsAtDuplicateAdmission(t *testing.T) {
+	b, ds, _ := newSettlementMock(t)
+	first := dryRunTxn("duplicate", "source", "destination", 10, "")
+	later := dryRunTxn("later", "source", "destination", 10, "")
+	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil)
+	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil)
+	duplicate := errors.New("duplicate key value violates unique constraint on reference")
+	ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
+		return txn.Reference == first.Reference
+	})).Return((*model.Transaction)(nil), duplicate).Once()
+
+	ctx := context.Background()
+	result, err := b.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{
+		Transactions: []*model.Transaction{first.Clone(), later.Clone()},
+	})
+	require.ErrorIs(t, err, duplicate)
+	require.Equal(t, "failed", result.Status)
+	ds.On("TransactionExistsByRef", mock.Anything, first.Reference).Return(true, nil).Once()
+	ds.On("TransactionExistsByRef", mock.Anything, later.Reference).Return(false, nil).Maybe()
+	preview, err := b.PreviewBulkTransactions(ctx, &model.BulkTransactionRequest{
+		Transactions: []*model.Transaction{first, later},
+	})
+	require.NoError(t, err)
+	require.False(t, preview.WouldApply)
+	require.Len(t, preview.Results, 1, "queue admission stops before the second item is dispatched")
+	require.Contains(t, preview.Results[0].Rejection.Message, first.Reference)
+	ds.AssertExpectations(t)
+}
+
+func TestDryRunQueuedBulkContinuesAfterProjectedWorkerRejection(t *testing.T) {
+	b, ds := newDryRunFailureBlnk(t)
+	unfunded := dryRunTxn("unfunded", "source", "destination", 110, "")
+	funded := dryRunTxn("funded", "source", "destination", 10, "")
+	ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
+	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil)
+	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil)
+	preview, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{
+		Transactions: []*model.Transaction{unfunded, funded},
+	})
+	require.NoError(t, err)
+	require.Len(t, preview.Results, 2)
+	require.False(t, preview.Results[0].WouldApply)
+	require.True(t, preview.Results[1].WouldApply)
 }

@@ -340,6 +340,8 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 
 	// A queued placeholder is replaced by its own booked child, never hidden
 	// by a different sibling's hold. Settled holds retain their INFLIGHT row.
+	// Legacy void refunds can still carry an earlier group's metadata. Only
+	// match those new holds by their own ID or the void they reopen.
 	rows, err := d.Conn.QueryContext(ctx, `
 		WITH inflight_transactions AS (
 			SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
@@ -375,11 +377,17 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 		SELECT hold.* FROM all_inflight_transactions hold
 		LEFT JOIN blnk.transactions original
 			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		WHERE hold.transaction_id = $1 OR hold.parent_transaction = $1 OR NOT EXISTS (
+			SELECT 1 FROM blnk.transactions voided
+			WHERE voided.transaction_id = hold.parent_transaction
+			AND voided.status = 'VOID'
+			AND hold.reference = voided.transaction_id || $4
+		)
 		-- Keep a logical leg in the same position when its worker books the hold.
 		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
 			COALESCE(original.transaction_id, hold.transaction_id) DESC
 		LIMIT $2 OFFSET $3
-	`, parentTransactionID, batchSize, offset)
+	`, parentTransactionID, batchSize, offset, model.RefundReferenceSuffix)
 	if err != nil {
 		span.RecordError(err)
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve inflight transactions", err)

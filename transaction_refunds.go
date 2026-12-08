@@ -122,8 +122,7 @@ func (l *Blnk) getOriginalTransactionForRefund(ctx context.Context, transactionI
 			queuedTxn, queueErr := l.queue.GetTransactionFromQueue(transactionID)
 			if queueErr != nil {
 				span.RecordError(queueErr)
-				// Return the original DB error if queue retrieval also fails
-				return nil, fmt.Errorf("transaction %s not found: %w", transactionID, err)
+				return nil, fmt.Errorf("failed to locate transaction %s: database lookup: %w; queue lookup: %w", transactionID, err, queueErr)
 			}
 			if queuedTxn == nil {
 				err := fmt.Errorf("transaction %s not found", transactionID)
@@ -215,16 +214,6 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	newTransaction.ParentTransaction = originalTxn.TransactionID
 	newTransaction.SkipQueue = opts.SkipQueue
 
-	if originalTxn.Status == StatusVoid {
-		prepareVoidReversal(newTransaction, originalTxn)
-	} else {
-		newTransaction.Source = originalTxn.Destination // Swap source and destination
-		newTransaction.Destination = originalTxn.Source
-		newTransaction.AllowOverdraft = true
-		newTransaction.Inflight = false
-	}
-	newTransaction.Status = "" // Reset status to let QueueTransaction handle it
-
 	if opts.Description != "" {
 		newTransaction.Description = opts.Description
 	}
@@ -237,6 +226,16 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 			newTransaction.MetaData[k] = v
 		}
 	}
+
+	if originalTxn.Status == StatusVoid {
+		prepareVoidReversal(newTransaction, originalTxn)
+	} else {
+		newTransaction.Source = originalTxn.Destination // Swap source and destination
+		newTransaction.Destination = originalTxn.Source
+		newTransaction.AllowOverdraft = true
+		newTransaction.Inflight = false
+	}
+	newTransaction.Status = "" // Reset status to let QueueTransaction handle it
 
 	return newTransaction
 }
@@ -266,6 +265,9 @@ func prepareVoidReversal(reversal, voided *model.Transaction) {
 		reversal.OverdraftLimit = metadataNumber(voided.MetaData["overdraft_limit"])
 	}
 
+	// A reopened hold belongs to a new action group even if refund options
+	// supplied the previous group. A retry of that action must skip it.
+	delete(reversal.MetaData, "QUEUED_PARENT_TRANSACTION")
 	delete(reversal.MetaData, LineageFundAllocation)
 }
 

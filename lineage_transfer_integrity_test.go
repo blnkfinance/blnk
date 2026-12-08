@@ -84,7 +84,7 @@ func TestLineageDebitRejectsUnrelatedReleaseReferences(t *testing.T) {
 				ds.On("GetTransactionByRef", mock.Anything, "transfer_release_provider").Return(prior, nil).Once()
 				b := &Blnk{datasource: ds}
 				if processing {
-					err := b.processAllocations(context.Background(), txn, []Allocation{{BalanceID: "shadow", Amount: big.NewInt(40)}}, []model.LineageMapping{mapping}, &model.Balance{BalanceID: "main"}, nil, nil, nil)
+					err := b.processAllocations(context.Background(), txn, []Allocation{{BalanceID: "shadow", Amount: big.NewInt(40)}}, []model.LineageMapping{mapping}, &model.Balance{BalanceID: "main"}, nil, nil)
 					require.Error(t, err, "a collided release must not authorize destination movement")
 				} else {
 					_, _, err := b.priorLineageReleases(context.Background(), txn, []model.LineageMapping{mapping})

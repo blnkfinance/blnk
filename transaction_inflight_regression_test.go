@@ -320,3 +320,100 @@ func TestInflightParentSnapshotDoesNotSkipSiblingWhenQueuedLegIsRejected(t *test
 	assert.Equal(t, "0", after.InflightDebitBalance.String())
 	assert.Equal(t, "2000", after.DebitBalance.String())
 }
+
+func TestHoldSettlementIgnoresPaymentToDifferentDestination(t *testing.T) {
+	for _, action := range []string{InflightActionCommit, InflightActionVoid} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			b, ds := newCoreTestBlnk(t)
+			source, destination := newBalancePair(t, ds)
+			_, other := newBalancePair(t, ds)
+			hold, err := b.QueueTransaction(ctx, &model.Transaction{
+				Source: source.BalanceID, Destination: destination.BalanceID,
+				Amount: 100, Precision: 100, Currency: "USD",
+				Reference: model.GenerateUUIDWithSuffix("hold"), Inflight: true, SkipQueue: true, AllowOverdraft: true,
+			})
+			require.NoError(t, err)
+			_, err = b.CommitInflightTransaction(ctx, hold.TransactionID, big.NewInt(2000))
+			require.NoError(t, err)
+			related, err := b.QueueTransaction(ctx, &model.Transaction{
+				ParentTransaction: hold.TransactionID,
+				Source:            source.BalanceID, Destination: other.BalanceID,
+				Amount: 10, Precision: 100, Currency: "USD",
+				Reference: model.GenerateUUIDWithSuffix("related_payment"), SkipQueue: true, AllowOverdraft: true,
+			})
+			require.NoError(t, err)
+
+			if action == InflightActionCommit {
+				replayed, err := b.CommitInflightTransactionWithRef(ctx, hold.TransactionID, related.PreciseAmount, related.Reference)
+				require.ErrorContains(t, err, "has already been used")
+				require.Nil(t, replayed)
+			}
+
+			var settled *model.Transaction
+			if action == InflightActionVoid {
+				settled, err = b.VoidInflightTransaction(ctx, hold.TransactionID)
+			} else {
+				settled, err = b.CommitInflightTransaction(ctx, hold.TransactionID, nil)
+			}
+			require.NoError(t, err)
+			require.Equal(t, "8000", settled.PreciseAmount.String())
+			src, err := ds.GetBalanceByIDLite(source.BalanceID)
+			require.NoError(t, err)
+			dst, err := ds.GetBalanceByIDLite(destination.BalanceID)
+			require.NoError(t, err)
+			require.Zero(t, src.InflightDebitBalance.Sign())
+			require.Zero(t, dst.InflightCreditBalance.Sign())
+			require.Equal(t, "1000", balanceOf(t, ds, other.BalanceID))
+		})
+	}
+}
+
+func TestInflightActionCannotSpendAnOvercommittedHold(t *testing.T) {
+	for _, action := range []string{InflightActionCommit, InflightActionVoid} {
+		t.Run(action, func(t *testing.T) {
+			b, ds, _ := newSettlementMock(t)
+			hold := settlementHold()
+			ds.On("GetTransaction", mock.Anything, hold.TransactionID).Return(hold, nil)
+			ds.On("IsParentTransactionVoid", mock.Anything, hold.TransactionID).Return(false, nil)
+			ds.On("GetTotalCommittedTransactions", mock.Anything, hold.TransactionID).Return(big.NewInt(6001), nil)
+			// The balance also contains an unrelated hold; any reported movement is wrong.
+			ds.On("GetBalanceByIDLite", hold.Source).Return(dryRunBalance(hold.Source, 10000, 1000, 0), nil).Maybe()
+			ds.On("GetBalanceByIDLite", hold.Destination).Return(dryRunBalance(hold.Destination, 0, 0, 1000), nil).Maybe()
+
+			preview, err := b.PreviewInflightAction(context.Background(), hold.TransactionID, action, nil)
+			require.NoError(t, err)
+			require.False(t, preview.WouldApply, "overcommitted hold projected amount %s", preview.PreciseAmount)
+			require.Equal(t, "0", preview.PreciseAmount)
+			require.NotNil(t, preview.Rejection)
+			require.Contains(t, preview.Rejection.Message, "already committed")
+			require.Empty(t, preview.Balances)
+			ds.AssertNotCalled(t, "GetBalanceByIDLite", mock.Anything)
+		})
+	}
+}
+
+func TestQueueInflightActionRejectsExhaustedHoldAndParent(t *testing.T) {
+	for _, action := range []string{InflightActionCommit, InflightActionVoid} {
+		for _, target := range []string{"hold", "parent"} {
+			t.Run(action+"/"+target, func(t *testing.T) {
+				b, ds, _ := newSettlementMock(t)
+				b.config.Queue.InflightCommitQueue = "inflight_amount_validation"
+				hold := settlementHold()
+				if target == "parent" {
+					ds.On("GetTransaction", mock.Anything, target).Return(&model.Transaction{TransactionID: target, Status: StatusApplied}, nil).Once()
+					ds.On("GetInflightTransactionsByParentID", mock.Anything, target, inflightSnapshotLimit, int64(0)).Return([]*model.Transaction{hold}, nil).Once()
+				} else {
+					ds.On("GetTransaction", mock.Anything, target).Return(hold, nil).Once()
+					ds.On("IsParentTransactionVoid", mock.Anything, target).Return(false, nil).Once()
+				}
+				ds.On("GetTotalCommittedTransactions", mock.Anything, hold.TransactionID).Return(big.NewInt(6001), nil).Once()
+				result, queued, err := b.QueueInflightAction(context.Background(), target, nil, action, "")
+				require.ErrorContains(t, err, "already committed")
+				require.Nil(t, result)
+				require.False(t, queued)
+				ds.AssertExpectations(t)
+			})
+		}
+	}
+}

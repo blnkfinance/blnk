@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -103,4 +104,45 @@ func assertProportionalConservation(t *testing.T, sources []LineageSource, amoun
 		require.Equal(t, capacities[source.BalanceID], source.Balance.String())
 	}
 	require.Equal(t, allocations, b.proportionalAllocation(sources, amount), "allocation must be deterministic")
+}
+
+func TestLineageSequentialAllocationPreservesSingleUnitRemainder(t *testing.T) {
+	// Both funded providers can cover 2^80 units. One additional unit
+	// must come from the other provider, despite the empty one in between.
+	capacity := new(big.Int).Lsh(big.NewInt(1), 80)
+	for _, tc := range []struct{ strategy, first, second string }{
+		{AllocationFIFO, "oldest", "newest"},
+		{AllocationLIFO, "newest", "oldest"},
+	} {
+		t.Run(tc.strategy, func(t *testing.T) {
+			sources := []LineageSource{
+				{BalanceID: "newest", Balance: new(big.Int).Set(capacity), CreatedAt: time.Unix(3, 0)},
+				{BalanceID: "oldest", Balance: new(big.Int).Set(capacity), CreatedAt: time.Unix(1, 0)},
+				{BalanceID: "empty", Balance: new(big.Int), CreatedAt: time.Unix(2, 0)},
+			}
+			requested := new(big.Int).Add(capacity, big.NewInt(1))
+			got := (&Blnk{}).calculateAllocation(sources, requested, tc.strategy)
+			require.Equal(t, []Allocation{
+				{BalanceID: tc.first, Amount: capacity},
+				{BalanceID: tc.second, Amount: big.NewInt(1)},
+			}, got)
+		})
+	}
+}
+
+func TestLineageProportionalAllocationRedistributesAcrossProviders(t *testing.T) {
+	// With four equal providers and three units requested, every share
+	// rounds down to zero. No single provider can absorb all three units.
+	sources := []LineageSource{
+		{BalanceID: "a", Balance: big.NewInt(1)},
+		{BalanceID: "b", Balance: big.NewInt(1)},
+		{BalanceID: "c", Balance: big.NewInt(1)},
+		{BalanceID: "d", Balance: big.NewInt(1)},
+	}
+	got := (&Blnk{}).calculateAllocation(sources, big.NewInt(3), AllocationProp)
+	require.Equal(t, []Allocation{
+		{BalanceID: "b", Amount: big.NewInt(1)},
+		{BalanceID: "c", Amount: big.NewInt(1)},
+		{BalanceID: "d", Amount: big.NewInt(1)},
+	}, got)
 }

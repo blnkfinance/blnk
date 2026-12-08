@@ -409,28 +409,32 @@ func hashBalanceID(balanceID string) int {
 // - *model.Transaction: A pointer to the Transaction model if found.
 // - error: An error if the transaction could not be retrieved.
 func (q *Queue) GetTransactionFromQueue(transactionID string) (*model.Transaction, error) {
+	var queues []string
 	for i := 1; i <= q.config.Queue.NumberOfQueues; i++ {
-		queueName := fmt.Sprintf("%s_%d", q.config.Queue.TransactionQueue, i)
-		task, err := q.Inspector.GetTaskInfo(queueName, transactionID)
-		if err == nil && task != nil {
-			var txn model.Transaction
-			if err := json.Unmarshal(task.Payload, &txn); err != nil {
-				return nil, err
-			}
-			return &txn, nil
-		}
+		queues = append(queues, fmt.Sprintf("%s_%d", q.config.Queue.TransactionQueue, i))
 	}
 	if q.config.Queue.EnableHotLane {
-		task, err := q.Inspector.GetTaskInfo(q.config.Queue.HotQueueName, transactionID)
-		if err == nil && task != nil {
-			var txn model.Transaction
-			if err := json.Unmarshal(task.Payload, &txn); err != nil {
-				return nil, err
-			}
-			return &txn, nil
-		}
+		queues = append(queues, q.config.Queue.HotQueueName)
 	}
-	return nil, nil // Return nil if transaction is not found in any queue
+
+	var readErr error
+	for _, name := range queues {
+		task, err := q.Inspector.GetTaskInfo(name, transactionID)
+		if errors.Is(err, asynq.ErrQueueNotFound) || errors.Is(err, asynq.ErrTaskNotFound) {
+			continue
+		}
+		if err != nil {
+			// A later queue can still establish where the transaction is.
+			readErr = errors.Join(readErr, fmt.Errorf("read queue %s: %w", name, err))
+			continue
+		}
+		var txn model.Transaction
+		if err := json.Unmarshal(task.Payload, &txn); err != nil {
+			return nil, err
+		}
+		return &txn, nil
+	}
+	return nil, readErr
 }
 
 // queueInflightCommit enqueues a task to handle inflight commit for a transaction.
