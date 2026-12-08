@@ -313,6 +313,10 @@ func IsDuplicateReferenceError(err error) bool {
 		return false
 	}
 
+	var unresolved *queuedReferenceResolutionError
+	if errors.As(err, &unresolved) {
+		return false
+	}
 	var pqErr *pq.Error
 	if errors.As(err, &pqErr) {
 		return pqErr.Code == "23505" && strings.Contains(strings.ToLower(pqErr.Constraint), "reference")
@@ -478,7 +482,18 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
 	}
-	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	result, err := l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	if err == nil || !IsDuplicateReferenceError(err) {
+		return result, err
+	}
+	outcome, created, err := l.resolveQueuedReferenceOutcome(ctx, transaction, "queued execution reference belongs to another transaction")
+	if err != nil {
+		return transactionExecutionResult{}, err
+	}
+	if err := l.completeQueuedReferenceOutcome(ctx, outcome, created); err != nil {
+		return transactionExecutionResult{}, err
+	}
+	return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: outcome}, nil
 }
 
 // RefundWorker processes refund transactions from the jobs channel and sends the results to the results channel.

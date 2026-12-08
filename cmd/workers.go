@@ -81,12 +81,6 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 	// single-transaction path itself, so the batch is attempted only once per task.
 	_, err := b.blnk.ProcessQueuedTransaction(ctx, txn, b.cnf.Queue.EnableHotLane && t.Type() == b.cnf.Queue.HotQueueName)
 	if err != nil {
-		// Handle reference already used error
-		if blnk.IsDuplicateReferenceError(err) {
-			span.RecordError(err)
-			return nil
-		}
-
 		if strings.Contains(strings.ToLower(err.Error()), "insufficient funds") {
 			if !b.cnf.Queue.InsufficientFundRetries {
 				return handleTransactionRejection(ctx, b, txn, err)
