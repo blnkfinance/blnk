@@ -24,8 +24,10 @@ func TestBulkEnqueueFailurePreventsQueuedSiblingLanding(t *testing.T) {
 	ctx := context.Background()
 	first := dryRunTxn("first", "source", "destination", 10, "")
 	invalid := dryRunTxn("invalid", "source", "destination", 0, "")
-	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Once()
-	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil).Once()
+	// Twice each: once in the atomic bulk currency check added by #489,
+	// and once when the accepted item is prepared for the queue.
+	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Twice()
+	ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil).Twice()
 	persisted := new(model.Transaction)
 	ds.On("RecordTransaction", mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { *persisted = *args.Get(1).(*model.Transaction).Clone() }).
@@ -66,8 +68,10 @@ func TestAsyncBulkEnqueueFailureReportsOnceAndStopsQueuedSiblings(t *testing.T) 
 			ctx := context.Background()
 			first := dryRunTxn("first", "source", "destination", 10, "")
 			invalid := dryRunTxn("invalid", "source", "destination", 0, "")
-			ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Once()
-			ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil).Once()
+			// Twice each: once in the atomic bulk currency check added by #489,
+			// and once when the accepted item is prepared for the queue.
+			ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Twice()
+			ds.On("GetBalanceByIDLite", "destination").Return(dryRunBalance("destination", 0, 0, 0), nil).Twice()
 			persisted := new(model.Transaction)
 			ds.On("RecordTransaction", mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) { *persisted = *args.Get(1).(*model.Transaction).Clone() }).
