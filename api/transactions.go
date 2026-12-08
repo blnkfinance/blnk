@@ -530,8 +530,10 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 
 	// Default: route the action through the inflight-commit queue. The response
 	// is the still-inflight parent plus a queued marker; the worker applies it.
+	opts := blnk.InflightActionOptions{MetaData: req.MetaData}
+
 	if !req.SkipQueue {
-		txn, queued, err := a.blnk.QueueInflightAction(c.Request.Context(), id, amount, status, req.Reference)
+		txn, queued, err := a.blnk.QueueInflightActionWithOptions(c.Request.Context(), id, amount, status, req.Reference, opts)
 		if err != nil {
 			if errors.Is(err, blnk.ErrInflightActionQueued) {
 				respondCode(c, apierror.ErrGenConflict, "a commit or void is already queued for this transaction", nil)
@@ -549,7 +551,7 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 	}
 
 	// skip_queue: process synchronously (legacy behavior).
-	transaction, err := a.blnk.ProcessTransactionInBatches(c.Request.Context(), id, amount, 1, false, a.blnk.GetInflightTransactionsByParentID, a.blnk.InflightWorker(status, req.Reference))
+	transaction, err := a.blnk.ProcessTransactionInBatches(c.Request.Context(), id, amount, 1, false, a.blnk.GetInflightTransactionsByParentID, a.blnk.InflightWorkerWithOptions(status, req.Reference, opts))
 	if err != nil {
 		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
 		return

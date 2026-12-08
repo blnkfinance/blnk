@@ -110,7 +110,7 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 			return err // This will trigger a retry
 		}
 
-		if strings.Contains(strings.ToLower(err.Error()), "transaction exceeds overdraft limit") {
+		if errors.Is(err, model.ErrOverdraftLimitExceeded) {
 			return handleTransactionRejection(ctx, b, txn, err)
 		}
 
@@ -253,8 +253,9 @@ func (b *blnkInstance) indexData(ctx context.Context, t *asynq.Task) error {
 }
 
 // indexBatchData indexes a batch of items into TypeSense in dependency order.
-// It first indexes all dependencies (e.g., balances), then indexes the primary item (e.g., transaction).
-// This ensures referential integrity in the search index.
+// Balances go in first so the transaction can reference them. The primary
+// transaction is re-read from Postgres immediately before upsert so a
+// create-time snapshot cannot overwrite a later metadata refresh.
 func (b *blnkInstance) indexBatchData(ctx context.Context, t *asynq.Task) error {
 	if b.cnf.TypeSense.Dns == "" {
 		return nil
@@ -279,8 +280,15 @@ func (b *blnkInstance) indexBatchData(ctx context.Context, t *asynq.Task) error 
 		return err
 	}
 
-	// Handle the batch notification - indexes dependencies first, then primary.
-	err = newSearch.HandleBatchNotification(ctx, &batch)
+	// Re-read the primary from Postgres immediately before upsert so a
+	// create-time snapshot cannot overwrite a later metadata refresh.
+	err = b.blnk.ProcessIndexBatch(ctx, &batch, func(ctx context.Context, collection string, document interface{}) error {
+		payload, err := blnk.DocumentToIndexMap(document)
+		if err != nil {
+			return err
+		}
+		return newSearch.HandleNotification(ctx, collection, payload)
+	})
 	if err != nil {
 		err = markWorkerSearchBackpressure(ctx, err)
 		if !errors.Is(err, search.ErrMemoryBackpressure) {
@@ -318,7 +326,7 @@ func (b *blnkInstance) processInflightCommit(ctx context.Context, t *asynq.Task)
 		}
 	}
 
-	retryable, err := b.blnk.RunInflightActionByParent(ctx, p.TransactionID, action, amount, p.ActionID)
+	retryable, err := b.blnk.RunInflightActionByParentWithOptions(ctx, p.TransactionID, action, amount, p.ActionID, blnk.InflightActionOptions{MetaData: p.MetaData})
 	if err != nil && retryable {
 		return err // transient failure; asynq will retry
 	}
@@ -527,6 +535,12 @@ func workerCommands(b *blnkInstance) *cobra.Command {
 // so the full worker lifecycle is testable; startup failures are returned to
 // the caller, which keeps the process-exit decision at the command layer.
 func runWorkers(ctx context.Context, b *blnkInstance, conf *config.Configuration) error {
+	// Same gate as blnk start. An insecure config must not bring up the queue
+	// panel unless BLNK_ALLOW_INSECURE is set.
+	if err := conf.RequireAPIAuthentication(); err != nil {
+		return err
+	}
+
 	phClient, shutdown, err := initializeTelemetryAndObservability(context.Background(), conf)
 	if err != nil {
 		return err

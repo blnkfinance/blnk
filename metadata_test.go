@@ -110,6 +110,28 @@ func TestUpdateMetadata(t *testing.T) {
 		mockDS.AssertExpectations(t)
 	})
 
+	t.Run("Update Transaction Metadata leaves execution flags", func(t *testing.T) {
+		mockDS := new(mocks.MockDataSource)
+		blnk := &Blnk{datasource: mockDS}
+
+		mockDS.On("TransactionExistsByIDOrParentID", ctx, "txn_123").Return(true, nil)
+
+		newMetadata := map[string]interface{}{
+			"invoice":         "INV-1",
+			"allow_overdraft": true,
+			"inflight":        false,
+			"atomic":          true,
+		}
+		mockDS.On("UpdateTransactionMetadata", ctx, "txn_123", map[string]interface{}{"invoice": "INV-1"}).Return(nil)
+
+		result, err := blnk.UpdateMetadata(ctx, "txn_123", newMetadata)
+
+		assert.NoError(t, err)
+		assert.Equal(t, map[string]interface{}{"invoice": "INV-1"}, result)
+		assert.Equal(t, true, newMetadata["allow_overdraft"], "the caller's map is left as they sent it")
+		mockDS.AssertExpectations(t)
+	})
+
 	t.Run("Update Balance Metadata", func(t *testing.T) {
 		mockDS := new(mocks.MockDataSource)
 		blnk := &Blnk{datasource: mockDS}
@@ -299,6 +321,28 @@ func setupMetadataQueuesBlnk(t *testing.T, mockDS *mocks.MockDataSource, webhook
 func listWebhookTasks(t *testing.T, redisAddr, queueName string) []*asynq.TaskInfo {
 	t.Helper()
 	return listQueuedTasks(t, redisAddr, queueName)
+}
+
+// metadataEvents returns queued webhook tasks for one event and one entity id.
+// Tasks that are not that webhook are ignored.
+func metadataEvents(t *testing.T, tasks []*asynq.TaskInfo, event, idField, id string) []*asynq.TaskInfo {
+	t.Helper()
+	matched := make([]*asynq.TaskInfo, 0, 1)
+	for _, task := range tasks {
+		var wh NewWebhook
+		if err := json.Unmarshal(task.Payload, &wh); err != nil {
+			continue
+		}
+		data, ok := wh.Payload.(map[string]interface{})
+		if !ok || wh.Event != event {
+			continue
+		}
+		if idField != "" && data[idField] != id {
+			continue
+		}
+		matched = append(matched, task)
+	}
+	return matched
 }
 
 func listQueuedTasks(t *testing.T, redisAddr, queueName string) []*asynq.TaskInfo {
@@ -605,6 +649,26 @@ func TestUpdateMetadata_TransactionPatchPayloadWithoutRefetch(t *testing.T) {
 	mockDS.AssertExpectations(t)
 }
 
+// TestUpdateMetadata_TransactionIgnoresOverdraftLimit checks that a metadata
+// update cannot change the overdraft limit queue recovery reads back for a
+// queued transaction.
+func TestUpdateMetadata_TransactionIgnoresOverdraftLimit(t *testing.T) {
+	mockDS := new(mocks.MockDataSource)
+	newMetadata := map[string]interface{}{"tag": "vip", "overdraft_limit": 1000.0}
+	mockDS.On("TransactionExistsByIDOrParentID", mock.Anything, "txn_od_1").Return(true, nil).Once()
+	mockDS.On("UpdateTransactionMetadata", mock.Anything, "txn_od_1", map[string]interface{}{"tag": "vip"}).Return(nil).Once()
+	mockDS.On("ListTransactionsByMetadataScope", mock.Anything, "txn_od_1", mock.Anything, mock.Anything).
+		Return([]*model.Transaction{}, nil).Maybe()
+
+	b, _ := setupMetadataWebhookBlnk(t, mockDS, "http://localhost:1/webhooks")
+	got, err := b.UpdateMetadata(context.Background(), "txn_od_1", newMetadata)
+	require.NoError(t, err)
+
+	assert.NotContains(t, got, "overdraft_limit")
+	assert.Equal(t, 1000.0, newMetadata["overdraft_limit"], "caller's map must not be modified")
+	mockDS.AssertExpectations(t)
+}
+
 // TestUpdateMetadata_TransactionIndexUsesFullDocumentNotPatch guards against a
 // regression where the Typesense index payload for a transaction metadata
 // update was the webhook patch stub ({transaction_id, meta_data_patch}). That
@@ -709,7 +773,10 @@ func TestUpdateMetadata_BalanceIndexRereadsCurrentPosition(t *testing.T) {
 	_, err := b.UpdateMetadata(context.Background(), "bln_idx_1", newMetadata)
 	require.NoError(t, err)
 
-	tasks := listWebhookTasks(t, b.Config().Redis.Dns, webhookQueue)
+	// Count this balance's metadata event only. A system.error from an
+	// earlier test's notify goroutine can share the process-wide sender
+	// and land on this queue under the race detector.
+	tasks := metadataEvents(t, listWebhookTasks(t, b.Config().Redis.Dns, webhookQueue), "balance.metadata.updated", "balance_id", "bln_idx_1")
 	require.Len(t, tasks, 1)
 	event, data := decodeMetadataWebhook(t, tasks[0])
 	assert.Equal(t, "balance.metadata.updated", event)

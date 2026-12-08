@@ -323,3 +323,27 @@ func TestGetEffectiveDate(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitTransactionPrecise_RejectsCombinedFixedAndPercentageOverflow(t *testing.T) {
+	txn := Transaction{
+		TransactionID: "txn-over-120",
+		Amount:        100,
+		PreciseAmount: big.NewInt(10000),
+		Precision:     100,
+		Currency:      "USD",
+		Source:        "@treasury",
+		Destinations: []Distribution{
+			{Identifier: "@alice", Distribution: "60"},
+			{Identifier: "@bob", Distribution: "60%"},
+		},
+	}
+
+	legs, err := txn.SplitTransactionPrecise(context.Background())
+	if err == nil {
+		var sum int64
+		for _, leg := range legs {
+			sum += leg.PreciseAmount.Int64()
+		}
+		t.Fatalf("expected error when fixed + percentage exceeds 100%%, got nil with %d legs totaling %d minor units", len(legs), sum)
+	}
+}

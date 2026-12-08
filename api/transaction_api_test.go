@@ -632,6 +632,69 @@ func TestInflightTransaction_Commit_API(t *testing.T) {
 	assert.Equal(t, int64(0), dbAfterCommit.InflightBalance.Int64(), "Destination inflight balance should be 0 after commit")
 }
 
+func TestInflightTransaction_Commit_WithMetaData_API(t *testing.T) {
+	router, b, err := setupRouter()
+	if err != nil {
+		t.Fatalf("Failed to setup router: %v", err)
+	}
+	cnf, err := config.Fetch()
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ledger, err := b.CreateLedger(model.Ledger{Name: gofakeit.Name()})
+	assert.NoError(t, err)
+	sourceBalance, err := b.CreateBalance(ctx, model.Balance{LedgerID: ledger.LedgerID, Currency: "USD"})
+	assert.NoError(t, err)
+	destBalance, err := b.CreateBalance(ctx, model.Balance{LedgerID: ledger.LedgerID, Currency: "USD"})
+	assert.NoError(t, err)
+
+	inflightPayload := model2.RecordTransaction{
+		Amount:         4,
+		Precision:      100,
+		Reference:      "inflight_meta_" + gofakeit.UUID(),
+		Description:    "Inflight hold with metadata",
+		Currency:       "USD",
+		Source:         sourceBalance.BalanceID,
+		Destination:    destBalance.BalanceID,
+		AllowOverDraft: true,
+		Inflight:       true,
+		SkipQueue:      true,
+		MetaData:       map[string]interface{}{"type": "deposit"},
+	}
+	payloadBytes, _ := request.ToJsonReq(&inflightPayload)
+	var hold model.Transaction
+	resp, err := SetUpTestRequest(TestRequest{
+		Payload: payloadBytes, Response: &hold, Method: "POST", Route: "/transactions", Router: router,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, resp.Code)
+	assert.Equal(t, "INFLIGHT", hold.Status)
+
+	commitPayload := model2.InflightUpdate{
+		Status:    "commit",
+		Amount:    4,
+		SkipQueue: true,
+		MetaData:  map[string]interface{}{"settled_at": "2026-12-01T00:00:00Z"},
+	}
+	commitBytes, _ := request.ToJsonReq(&commitPayload)
+	var committed model.Transaction
+	resp, err = SetUpTestRequest(TestRequest{
+		Payload: commitBytes, Response: &committed, Method: "PUT",
+		Route: "/transactions/inflight/" + hold.TransactionID, Router: router,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "deposit", committed.MetaData["type"])
+	assert.Equal(t, "2026-12-01T00:00:00Z", committed.MetaData["settled_at"])
+
+	ds, err := database.NewDataSource(cnf)
+	assert.NoError(t, err)
+	child, err := pollForTransactionStatus(ctx, ds, committed.Reference, "APPLIED", 500*time.Millisecond, 10*time.Second)
+	assert.NoError(t, err)
+	assert.Equal(t, "deposit", child.MetaData["type"], "inherited from the hold")
+	assert.Equal(t, "2026-12-01T00:00:00Z", child.MetaData["settled_at"], "from the commit request")
+}
+
 func TestInflightTransaction_Void_API(t *testing.T) {
 	router, b, err := setupRouter()
 	if err != nil {
