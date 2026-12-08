@@ -135,7 +135,13 @@ func (l *Blnk) rollbackFailedBulkRequest(ctx context.Context, batchID string, si
 	err := l.withFailedQueuedAtomicBatch(ctx, batchID, size, func(ctx context.Context) error {
 		var err error
 		count, err = l.rollBackQueuedAtomicBatch(ctx, batchID, isInflight)
-		return err
+		if err != nil {
+			return err
+		}
+		// The request answers for the batch. Mark it reported so the worker
+		// rejects the items still queued without a bulk_transaction.failed
+		// webhook for a request that already got its error.
+		return l.redis.SetNX(ctx, atomicBatchReportedKey(batchID), time.Now().UTC().Format(time.RFC3339), atomicBatchMarkTTL).Err()
 	})
 	action := "refunded"
 	if isInflight {
@@ -149,6 +155,13 @@ func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, 
 	budget := l.atomicRollbackBudget(ctx, batchID, size)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
+	// Write the durable rejection first: it needs only Postgres, so a Redis
+	// outage that failed the request cannot also leave the queued items free
+	// to apply. The unique reference makes it safe without the batch lock.
+	// It is repeated under the lock below, so a failure here is only logged.
+	if err := l.persistQueuedAtomicBatchFailure(ctx, batchID); err != nil {
+		logrus.WithError(err).WithField("batch_id", batchID).Warn("failed to record atomic batch failure before taking its lock")
+	}
 	if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
 		return err
 	}
@@ -168,8 +181,10 @@ func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, 
 // persistQueuedAtomicBatchFailure rejects an actual accepted item before
 // compensation. Its immutable child is durable evidence that prevents both
 // workers and queue recovery from resuming this batch after Redis data loss.
-// The caller holds the batch lock; RecordTransaction deliberately avoids the
-// recursive rollback performed by RejectTransaction for atomic items.
+// It may run without the batch lock: the rejection takes the execution
+// reference the worker would use, so the unique reference index lets only one
+// of them land. RecordTransaction deliberately avoids the recursive rollback
+// performed by RejectTransaction for atomic items.
 func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID string) error {
 	rejected, err := l.datasource.BatchHasRejectedTransaction(ctx, batchID)
 	if err != nil || rejected {

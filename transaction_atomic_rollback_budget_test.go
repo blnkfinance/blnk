@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/blnkfinance/blnk/model"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,4 +71,59 @@ func TestBatchHasRejectedTransactionIgnoresOtherBatches(t *testing.T) {
 	rejected, err = ds.BatchHasRejectedTransaction(ctx, direct)
 	require.NoError(t, err)
 	require.True(t, rejected)
+}
+
+// A queued atomic batch that fails while Redis is unavailable must still
+// leave durable evidence in Postgres, so the worker rejects the item that was
+// queued before the failure once Redis is back (#438).
+func TestQueuedAtomicAbortRecordsRejectionWithoutRedis(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	source, destination := newBalancePair(t, ds)
+
+	batchID := model.GenerateUUIDWithSuffix("bulk")
+	item := &model.Transaction{
+		Reference: model.GenerateUUIDWithSuffix("ref"), Source: source.BalanceID, Destination: destination.BalanceID,
+		Amount: 50, Precision: 100, Currency: "USD", Atomic: true, AllowOverdraft: true,
+	}
+	require.NoError(t, b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false))
+
+	live := b.redis
+	b.redis = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 100 * time.Millisecond})
+	_, err := b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
+	_ = b.redis.Close()
+	b.redis = live
+	require.Error(t, err, "the abort cannot finish without Redis")
+
+	rejected, err := ds.BatchHasRejectedTransaction(ctx, batchID)
+	require.NoError(t, err)
+	require.True(t, rejected, "the batch must be failed in Postgres before Redis is needed")
+	pending, err := ds.GetPendingAtomicBatchTransaction(ctx, batchID)
+	require.NoError(t, err)
+	require.Nil(t, pending, "the queued item must have its rejection recorded")
+}
+
+// After a sync request has rolled its queued batch back and answered with the
+// error, the worker rejects the leftover items without reporting the batch
+// again.
+func TestSyncQueuedAtomicAbortMarksBatchReported(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	source, destination := newBalancePair(t, ds)
+
+	batchID := model.GenerateUUIDWithSuffix("bulk")
+	item := &model.Transaction{
+		Reference: model.GenerateUUIDWithSuffix("ref"), Source: source.BalanceID, Destination: destination.BalanceID,
+		Amount: 50, Precision: 100, Currency: "USD", Atomic: true, AllowOverdraft: true,
+	}
+	require.NoError(t, b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false))
+	t.Cleanup(func() {
+		b.redis.Del(ctx, atomicBatchFailedKey(batchID), atomicBatchReportedKey(batchID))
+	})
+
+	_, err := b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
+	require.NoError(t, err)
+	reported, err := b.redis.Exists(ctx, atomicBatchReportedKey(batchID)).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), reported, "a sync abort answers the request, so the batch is already reported")
 }

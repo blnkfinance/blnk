@@ -30,7 +30,10 @@ func TestBulkEnqueueFailurePreventsQueuedSiblingLanding(t *testing.T) {
 	ds.On("RecordTransaction", mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { *persisted = *args.Get(1).(*model.Transaction).Clone() }).
 		Return(persisted, nil).Once()
+	// Once before the batch lock, which records the rejection, and once
+	// under it, which finds that rejection.
 	ds.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(false, nil).Once()
+	ds.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(true, nil).Once()
 	ds.On("GetPendingAtomicBatchTransaction", mock.Anything, mock.Anything).Return(persisted, nil).Once()
 	ds.On("TransactionExistsByRef", mock.Anything, "first-ref_q").Return(false, nil).Once()
 	ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
@@ -69,8 +72,10 @@ func TestAsyncBulkEnqueueFailureReportsOnceAndStopsQueuedSiblings(t *testing.T) 
 			ds.On("RecordTransaction", mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) { *persisted = *args.Get(1).(*model.Transaction).Clone() }).
 				Return(persisted, nil).Once()
+			// The first abort checks before the batch lock, which records the
+			// rejection, and under it; the retry below checks twice more.
 			ds.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(false, nil).Once()
-			ds.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(true, nil).Once()
+			ds.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(true, nil).Times(3)
 			ds.On("GetPendingAtomicBatchTransaction", mock.Anything, mock.Anything).Return(persisted, nil).Once()
 			ds.On("TransactionExistsByRef", mock.Anything, "first-ref_q").Return(false, nil).Once()
 			ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
@@ -128,8 +133,9 @@ func TestBulkRollbackWaitsForActiveWorkerAfterCallerCancellation(t *testing.T) {
 	unlock := func() { unlockOnce.Do(func() { require.NoError(t, workerLock.Unlock(context.Background())) }) }
 	t.Cleanup(unlock)
 	rollbackStarted := make(chan struct{})
-	ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, nil).Once()
-	ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return((*model.Transaction)(nil), nil).Once()
+	// The evidence is looked up before the batch lock and again under it.
+	ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, nil).Twice()
+	ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return((*model.Transaction)(nil), nil).Twice()
 	ds.On("GetRefundableTransactionsByParentID", mock.Anything, batchID, 2, int64(0)).
 		Run(func(args mock.Arguments) {
 			rollbackCtx := args.Get(0).(context.Context)
@@ -205,26 +211,27 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 			const batchID = "bulk_abort_failure"
 			failure := errors.New("injected " + stage)
 			original := dryRunTxn("queued", "source", "destination", 10, StatusQueued)
+			// Each read fails both before the batch lock and under it.
 			switch stage {
 			case "state read":
-				ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, failure).Once()
+				ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, failure).Twice()
 			default:
-				ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, nil).Once()
+				ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, nil).Twice()
 				if stage == "pending read" {
-					ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return((*model.Transaction)(nil), failure).Once()
+					ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return((*model.Transaction)(nil), failure).Twice()
 				} else {
-					ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return(original, nil).Once()
+					ds.On("GetPendingAtomicBatchTransaction", mock.Anything, batchID).Return(original, nil).Twice()
 					switch stage {
 					case "reference read":
-						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, failure).Once()
+						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, failure).Twice()
 					case "duplicate reference":
-						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(true, nil).Once()
+						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(true, nil).Twice()
 					case "rejection write":
-						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, nil).Once()
+						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, nil).Twice()
 						ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
 							return txn.Status == StatusRejected && txn.ParentTransaction == original.TransactionID &&
 								txn.MetaData["QUEUED_PARENT_TRANSACTION"] == batchID && txn.PreciseAmount.Cmp(original.PreciseAmount) == 0
-						})).Return((*model.Transaction)(nil), failure).Once()
+						})).Return((*model.Transaction)(nil), failure).Twice()
 					}
 				}
 			}
