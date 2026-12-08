@@ -55,6 +55,7 @@ func TestStatusForCode(t *testing.T) {
 		{ErrTxnNotFound, http.StatusNotFound},
 		{ErrTxnInsufficientFunds, http.StatusBadRequest},
 		{ErrTxnInvalidAmount, http.StatusBadRequest},
+		{ErrTxnCurrencyMismatch, http.StatusBadRequest},
 		{ErrTxnPrecisionNotInteger, http.StatusBadRequest},
 		{ErrTxnInvalidDistribution, http.StatusBadRequest},
 		{ErrTxnDuplicateReference, http.StatusConflict},

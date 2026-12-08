@@ -97,6 +97,11 @@ func (l *Blnk) QueueTransaction(ctx context.Context, transaction *model.Transact
 	var transactions []*model.Transaction
 	var err error
 	if len(transaction.Sources) > 0 || len(transaction.Destinations) > 0 {
+		// Refuse the whole split before any leg is saved or applied.
+		if err = l.validateTransactionCurrencies(ctx, transaction); err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
 		transactions, err = l.handleSplitTransactions(ctx, transaction)
 		if err != nil {
 			span.RecordError(err)

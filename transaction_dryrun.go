@@ -619,21 +619,6 @@ func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.Transactio
 		preview.AddNote("scheduled_for is ignored in a dry run; the projection shows the effect as if applied now")
 	}
 
-	// The apply path does not compare a transaction's currency against its
-	// balances, so a mismatch is projected rather than rejected — but it is
-	// almost always a mistake, and better seen here than after posting.
-	for _, resolved := range []*previewBalance{source, destination} {
-		if resolved.virtual || resolved.balance.Currency == "" || transaction.Currency == "" {
-			continue
-		}
-		if resolved.balance.Currency != transaction.Currency {
-			preview.AddNote(fmt.Sprintf(
-				"currency mismatch: transaction is %s but %s balance %s is %s; the ledger applies this as raw minor units",
-				transaction.Currency, resolved.role, resolved.balance.BalanceID, resolved.balance.Currency,
-			))
-		}
-	}
-
 	if transaction.Reference != "" {
 		exists, err := l.datasource.TransactionExistsByRef(ctx, transaction.Reference)
 		if err != nil {
