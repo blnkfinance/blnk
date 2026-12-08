@@ -482,14 +482,40 @@ func (l *Blnk) rollBackQueuedAtomicBatch(ctx context.Context, batchID string, is
 		return l.refundBatchTransactions(ctx, batchID)
 	}
 
-	// Only what is already inflight. With nothing inflight the lookup falls
-	// back to the batch's QUEUED rows; those the worker will now reject.
-	inflightOnly := func(ctx context.Context, parentID string, batchSize int, offset int64) ([]*model.Transaction, error) {
-		txns, err := l.GetInflightTransactionsByParentID(ctx, parentID, batchSize, offset)
-		if err != nil || len(txns) == 0 || txns[0].Status != StatusInflight {
-			return nil, err
+	// Roll back only booked holds. GetInflightTransactionsByParentID now
+	// returns pending queued siblings alongside them (the failed batch's
+	// worker rejects those), so a page may start with a QUEUED row. Read the
+	// whole batch and filter before paginating, so an all-queued page cannot
+	// hide booked siblings on a later page.
+	var booked []*model.Transaction
+	pageSize := l.Config().Transaction.BatchSize
+	if pageSize <= 0 {
+		pageSize = 100
+	}
+	for offset := int64(0); ; {
+		page, err := l.GetInflightTransactionsByParentID(ctx, batchID, pageSize, offset)
+		if err != nil {
+			return 0, err
 		}
-		return txns, nil
+		for _, leg := range page {
+			if leg.Status == StatusInflight {
+				booked = append(booked, leg)
+			}
+		}
+		if len(page) < pageSize {
+			break
+		}
+		offset += int64(len(page))
+	}
+	inflightOnly := func(ctx context.Context, parentID string, batchSize int, offset int64) ([]*model.Transaction, error) {
+		if offset >= int64(len(booked)) {
+			return nil, nil
+		}
+		end := offset + int64(batchSize)
+		if end > int64(len(booked)) {
+			end = int64(len(booked))
+		}
+		return booked[offset:end], nil
 	}
 	// A voided item keeps its INFLIGHT row, so a later pass finds it again.
 	// The void reference is derived from the batch id, so voiding it again
