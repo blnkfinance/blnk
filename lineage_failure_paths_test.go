@@ -36,13 +36,14 @@ func TestLineageCreditPreparationFailureDoesNotPost(t *testing.T) {
 				ds.On("CreateBalance", mock.MatchedBy(func(balance model.Balance) bool { return balance.Indicator == indicator })).Return(model.Balance{}, cause)
 			default:
 				expectExistingCreditBalances(ds)
-				if stage == "lock canceled" {
+				switch stage {
+				case "lock canceled":
 					canceled, cancel := context.WithCancel(ctx)
 					cancel()
 					ctx = canceled
-				} else if stage == "reference read" {
+				case "reference read":
 					ds.On("TransactionExistsByRef", mock.Anything, "deposit_shadow_provider").Return(false, cause)
-				} else {
+				default:
 					ds.On("TransactionExistsByRef", mock.Anything, "deposit_shadow_provider").Return(true, nil)
 					ds.On("GetTransactionByRef", mock.Anything, "deposit_shadow_provider").Return(model.Transaction{}, cause)
 				}
@@ -117,13 +118,14 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 				}
 				err := b.ProcessLineageFromOutbox(context.Background(), entry)
 				require.Error(t, err)
-				if stage == "initial pending" {
+				switch stage {
+				case "initial pending":
 					require.ErrorContains(t, err, "pending")
-				} else if stage == "commit write" {
+				case "commit write":
 					require.ErrorContains(t, err, "failed to commit 1 shadow transactions: [shadow]")
-				} else if stage == "void write" {
+				case "void write":
 					require.ErrorContains(t, err, "failed to void 1 shadow transactions: [shadow]")
-				} else {
+				default:
 					require.ErrorIs(t, err, cause)
 				}
 				ds.AssertExpectations(t)

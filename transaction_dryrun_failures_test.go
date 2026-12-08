@@ -197,11 +197,12 @@ func TestDryRunRefundFailuresDoNotInventRefundableMoney(t *testing.T) {
 			b, ds := newDryRunFailureBlnk(t)
 			txn := dryRunTxn("original", "source", "destination", 30, StatusApplied)
 			failure := errors.New("read failed")
-			if operation == "lookup" {
+			switch operation {
+			case "lookup":
 				ds.On("GetRefundableTransactionsByParentID", mock.Anything, "original", 2, int64(0)).Return([]*model.Transaction(nil), failure)
-			} else if operation == "empty" {
+			case "empty":
 				ds.On("GetRefundableTransactionsByParentID", mock.Anything, "original", 2, int64(0)).Return([]*model.Transaction{}, nil)
-			} else {
+			default:
 				if operation == "same balance" {
 					txn.Destination = "source"
 				}
@@ -219,12 +220,13 @@ func TestDryRunRefundFailuresDoNotInventRefundableMoney(t *testing.T) {
 				}
 			}
 			preview, err := b.PreviewRefund(context.Background(), "original")
-			if operation == "lookup" || operation == "source lookup" {
+			switch operation {
+			case "lookup", "source lookup":
 				require.ErrorIs(t, err, failure)
 				assert.Nil(t, preview)
-			} else if operation == "empty" {
+			case "empty":
 				require.ErrorContains(t, err, "not found for refund")
-			} else {
+			default:
 				require.NoError(t, err)
 				require.False(t, preview.WouldApply)
 				require.NotNil(t, preview.Rejection)

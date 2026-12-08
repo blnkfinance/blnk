@@ -205,9 +205,10 @@ func TestRefundWorkersPropagateReadFailuresWithoutPosting(t *testing.T) {
 			cause := errors.New("refund original read failed")
 			ds.On("GetTransaction", mock.Anything, "original").Return((*model.Transaction)(nil), cause).Once()
 			worker := b.RefundWorker
-			if workerKind == "queue option" {
+			switch workerKind {
+			case "queue option":
 				worker = b.RefundWorkerWithOptions(true)
-			} else if workerKind == "refund options" {
+			case "refund options":
 				worker = b.RefundWorkerWithRefundOptions(RefundOptions{SkipQueue: true, Description: "reversal"})
 			}
 			jobs := make(chan *model.Transaction, 1)

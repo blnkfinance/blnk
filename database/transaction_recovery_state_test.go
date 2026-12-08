@@ -55,13 +55,14 @@ func TestPendingAtomicBatchLookupDistinguishesNoWorkFromFailure(t *testing.T) {
 			}
 			original, err := (Datasource{Conn: db}).GetPendingAtomicBatchTransaction(context.Background(), "bulk_test")
 			require.Nil(t, original)
-			if stage == "empty" {
+			switch stage {
+			case "empty":
 				require.NoError(t, err)
-			} else if stage == "original read failure" {
+			case "original read failure":
 				var apiErr apierror.APIError
 				require.ErrorAs(t, err, &apiErr)
 				require.Equal(t, failure, apiErr.Details)
-			} else {
+			default:
 				require.ErrorIs(t, err, failure, "an unreadable batch must not be mistaken for completed work")
 			}
 			require.NoError(t, mock.ExpectationsWereMet())

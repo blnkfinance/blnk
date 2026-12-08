@@ -29,8 +29,8 @@ func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 			cause := errors.New("plan write unavailable")
 			work := settlementShadowWork("hold", &model.Transaction{TransactionID: "commit", PreciseAmount: big.NewInt(40)}, model.LineageTypeShadowCommit, nil)
 			work.ID = 1
-			var entry *model.LineageOutbox = work
-			var pending []model.LineageOutbox = []model.LineageOutbox{*work}
+			entry := work
+			pending := []model.LineageOutbox{*work}
 			if legacy {
 				entry = nil
 				pending = nil
@@ -143,10 +143,11 @@ func TestShadowCommitPlanSurvivesPartialWrites(t *testing.T) {
 			require.NotNil(t, work)
 			fault.fail = false
 			var later *model.Transaction
-			if next == "commit" {
+			switch next {
+			case "commit":
 				later, err = b.CommitInflightTransaction(ctx, hold.TransactionID, big.NewInt(2000))
 				require.NoError(t, err)
-			} else if next == "void" {
+			case "void":
 				later, err = b.VoidInflightTransaction(ctx, hold.TransactionID)
 				require.NoError(t, err)
 			}
