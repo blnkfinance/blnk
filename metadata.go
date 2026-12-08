@@ -26,14 +26,22 @@ var serverOwnedTransactionFlagKeys = []string{"allow_overdraft", "overdraft_limi
 
 // engineOwnedTransactionMetadataKeys are written and read by the engine
 // itself: batch linkage, lineage shadows, queue routing, recovery and
-// rejection bookkeeping, and the reconciliation trigger in SQL. An inflight
-// commit or void patch must not set them on the child it records.
+// rejection bookkeeping, the reconciliation trigger in SQL, and the fund
+// lineage keys (the provider that decides whether shadow settlement runs, the
+// allocation it settles, and the shadow-only linkage keys). An inflight commit
+// or void patch must not set, change or clear them on the child it records.
 var engineOwnedTransactionMetadataKeys = []string{
 	"QUEUED_PARENT_TRANSACTION",
 	"BLNK_RUN_RECONCILIATION",
 	"_shadow_for",
 	"_provider",
 	"_lineage_type",
+	"_main_balance",
+	"_identity_id",
+	"_from_balance",
+	"_allocation",
+	LineageProviderKey,
+	LineageFundAllocation,
 	"queue_lane",
 	"recovery_attempts",
 	"blnk_rejection_reason",
