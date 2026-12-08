@@ -141,7 +141,7 @@ func TestBulkRollbackWaitsForActiveWorkerAfterCallerCancellation(t *testing.T) {
 		}).Return([]*model.Transaction{}, nil).Once()
 	done := make(chan error, 1)
 	go func() {
-		_, err := b.rollbackFailedBulkRequest(ctx, batchID, false, true)
+		_, err := b.rollbackFailedBulkRequest(ctx, batchID, 0, false, true)
 		done <- err
 	}()
 	require.Eventually(t, func() bool {
@@ -228,7 +228,7 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 					}
 				}
 			}
-			count, err := b.rollbackFailedBulkRequest(context.Background(), batchID, false, true)
+			count, err := b.rollbackFailedBulkRequest(context.Background(), batchID, 0, false, true)
 			require.Zero(t, count)
 			if stage == "duplicate reference" {
 				require.ErrorContains(t, err, "already has an execution reference")

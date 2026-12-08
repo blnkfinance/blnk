@@ -95,19 +95,44 @@ func (l *Blnk) rollbackBatchTransactions(ctx context.Context, batchID string, is
 	return action, count, rollbackErr
 }
 
+const (
+	// minAtomicRollbackBudget is the least time a failed atomic batch gets to
+	// wait for the batch lock and compensate its items.
+	minAtomicRollbackBudget = 30 * time.Second
+	// atomicRollbackPerItem is added per batch item: compensation writes one
+	// refund or void per applied item.
+	atomicRollbackPerItem = 25 * time.Millisecond
+)
+
+// atomicRollbackBudget is how long compensation of a failed atomic batch may
+// run once it is detached from the caller. transaction.atomic_rollback_timeout
+// sets it; otherwise it scales with the batch size, taken from size when the
+// caller knows it or from the queued batch's tracked size.
+func (l *Blnk) atomicRollbackBudget(ctx context.Context, batchID string, size int) time.Duration {
+	if configured := l.Config().Transaction.AtomicRollbackTimeout; configured > 0 {
+		return configured
+	}
+	if size <= 0 && l.redis != nil {
+		if tracked, err := l.redis.HGet(ctx, atomicBatchProgressKey(batchID), "size").Int(); err == nil {
+			size = tracked
+		}
+	}
+	return minAtomicRollbackBudget + time.Duration(size)*atomicRollbackPerItem
+}
+
 // rollbackFailedBulkRequest compensates accepted work even if the caller has
 // disconnected. Queued atomic items must be stopped before taking the batch
 // lock: a worker already holding it may finish, but subsequent workers must
 // reject their items, and rollback waits until the current worker is done.
-func (l *Blnk) rollbackFailedBulkRequest(ctx context.Context, batchID string, isInflight, queuedAtomic bool) (int, error) {
+func (l *Blnk) rollbackFailedBulkRequest(ctx context.Context, batchID string, size int, isInflight, queuedAtomic bool) (int, error) {
 	if !queuedAtomic {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.atomicRollbackBudget(ctx, batchID, size))
 		defer cancel()
 		_, count, err := l.rollbackBatchTransactions(ctx, batchID, isInflight)
 		return count, err
 	}
 	var count int
-	err := l.withFailedQueuedAtomicBatch(ctx, batchID, func(ctx context.Context) error {
+	err := l.withFailedQueuedAtomicBatch(ctx, batchID, size, func(ctx context.Context) error {
 		var err error
 		count, err = l.rollBackQueuedAtomicBatch(ctx, batchID, isInflight)
 		return err
@@ -120,8 +145,9 @@ func (l *Blnk) rollbackFailedBulkRequest(ctx context.Context, batchID string, is
 	return count, err
 }
 
-func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, rollback func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, size int, rollback func(context.Context) error) error {
+	budget := l.atomicRollbackBudget(ctx, batchID, size)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 	if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
 		return err
@@ -129,7 +155,7 @@ func (l *Blnk) withFailedQueuedAtomicBatch(ctx context.Context, batchID string, 
 	// Compensation has no guaranteed later task to retry it. Always wait for
 	// the active worker, even when ordinary workers use fail-fast locking.
 	locker := redlock.NewLocker(l.redis, atomicBatchLockKey(batchID), model.GenerateUUIDWithSuffix("loc"))
-	if err := locker.WaitLock(ctx, l.Config().Transaction.LockDuration, 30*time.Second); err != nil {
+	if err := locker.WaitLock(ctx, l.Config().Transaction.LockDuration, budget); err != nil {
 		return fmt.Errorf("failed to acquire rollback lock for atomic batch %s: %w", batchID, err)
 	}
 	defer l.releaseSingleLock(ctx, locker)
@@ -300,7 +326,7 @@ func (l *Blnk) handleAsyncBulkTransactionFailure(ctx context.Context, err error,
 		// Enqueue failure and worker rejection share the same report marker.
 		// Remaining queued items retry incomplete rollback without reporting
 		// the failure a second time after this handler has finished it.
-		if rollbackErr := l.withFailedQueuedAtomicBatch(ctx, batchID, func(ctx context.Context) error {
+		if rollbackErr := l.withFailedQueuedAtomicBatch(ctx, batchID, 0, func(ctx context.Context) error {
 			return l.failQueuedAtomicBatch(ctx, err, batchID, isInflight)
 		}); rollbackErr != nil {
 			logrus.WithError(rollbackErr).WithField("batch_id", batchID).Error("failed to roll back async atomic batch")
@@ -311,7 +337,7 @@ func (l *Blnk) handleAsyncBulkTransactionFailure(ctx context.Context, err error,
 	var errorMessage string
 
 	if isAtomic {
-		count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, isInflight, queuedAtomic)
+		count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, 0, isInflight, queuedAtomic)
 		errorMessage = batchFailureMessage(err, isInflight, count, rollbackErr)
 	} else {
 		// If not atomic, just include the original error and note about no rollback
@@ -708,7 +734,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 
 		var responseError string
 		if req.Atomic {
-			count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, req.Inflight, !req.SkipQueue)
+			count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, len(req.Transactions), req.Inflight, !req.SkipQueue)
 			responseError = batchFailureMessage(err, req.Inflight, count, rollbackErr)
 		} else {
 			responseError = fmt.Sprintf("%s. Previous transactions were not rolled back.", err.Error())
