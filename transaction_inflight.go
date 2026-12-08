@@ -120,11 +120,49 @@ func (l *Blnk) VoidWorker(ctx context.Context, jobs <-chan *model.Transaction, r
 	l.InflightWorker(InflightActionVoid, "")(ctx, jobs, results, wg, amount)
 }
 
+// InflightActionOptions holds optional fields for an inflight commit or void.
+type InflightActionOptions struct {
+	// MetaData is merged onto the metadata the committed or voided child
+	// inherits from the hold, with these keys winning on conflict.
+	// Server-owned execution flags keep the hold's values.
+	MetaData map[string]interface{}
+}
+
+// mergeInflightActionMetadata returns the metadata for a committed or voided
+// child: the hold's metadata with the caller's keys merged over it. It builds
+// a new map so the hold's map is left untouched. Server-owned execution flags
+// keep the hold's values, the same rule UpdateTransactionMetadata applies: the
+// inherited inflight flag, for one, tells prepareTransactionOutbox to skip the
+// lineage the hold already recorded.
+func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[string]interface{} {
+	if len(patch) == 0 {
+		return inherited
+	}
+	merged := cloneMetadata(inherited)
+	for k, v := range patch {
+		merged[k] = v
+	}
+	for _, key := range serverOwnedTransactionFlagKeys {
+		if v, ok := inherited[key]; ok {
+			merged[key] = v
+		} else {
+			delete(merged, key)
+		}
+	}
+	return merged
+}
+
 // InflightWorker returns a worker that commits or voids every inflight leg it
 // receives. A non-empty actionID gives each leg a deterministic reference, so
 // repeating the same action replays the original result instead of applying
 // it again.
 func (l *Blnk) InflightWorker(action, actionID string) transactionWorker {
+	return l.InflightWorkerWithOptions(action, actionID, InflightActionOptions{})
+}
+
+// InflightWorkerWithOptions is InflightWorker with options, such as meta_data
+// for the committed or voided children.
+func (l *Blnk) InflightWorkerWithOptions(action, actionID string, opts InflightActionOptions) transactionWorker {
 	return func(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
 		ctx, span := tracer.Start(ctx, "InflightWorker")
 		defer span.End()
@@ -137,7 +175,7 @@ func (l *Blnk) InflightWorker(action, actionID string) transactionWorker {
 				span.RecordError(err)
 				continue
 			}
-			txn, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID)
+			txn, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID, opts.MetaData)
 			if err != nil {
 				results <- BatchJobResult{Error: err}
 				span.RecordError(err)
@@ -190,6 +228,10 @@ func (l *Blnk) CommitInflightTransaction(ctx context.Context, transactionID stri
 // the unique reference index. An empty reference preserves the legacy behavior
 // of generating a random reference.
 func (l *Blnk) CommitInflightTransactionWithRef(ctx context.Context, transactionID string, amount *big.Int, reference string) (*model.Transaction, error) {
+	return l.commitInflightTransaction(ctx, transactionID, amount, reference, nil)
+}
+
+func (l *Blnk) commitInflightTransaction(ctx context.Context, transactionID string, amount *big.Int, reference string, metaData map[string]interface{}) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "CommitInflightTransaction")
 	defer span.End()
 
@@ -221,7 +263,7 @@ func (l *Blnk) CommitInflightTransactionWithRef(ctx context.Context, transaction
 	span.AddEvent("Inflight transaction committed", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 	metrics.InflightCommitTotal.Add(ctx, 1)
 
-	committedTxn, err := l.finalizeCommitment(ctx, transaction, false, reference)
+	committedTxn, err := l.finalizeCommitment(ctx, transaction, false, reference, metaData)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +302,7 @@ func (l *Blnk) CommitInflightTransactionWithQueue(ctx context.Context, transacti
 
 	span.AddEvent("Inflight transaction committed", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 
-	committedTxn, err := l.finalizeCommitment(ctx, transaction, true, "")
+	committedTxn, err := l.finalizeCommitment(ctx, transaction, true, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +440,7 @@ func (l *Blnk) convertPreciseToFloat(preciseAmount *big.Int, precision float64) 
 // Returns:
 // - *model.Transaction: A pointer to the finalized Transaction model.
 // - error: An error if the transaction could not be queued.
-func (l *Blnk) finalizeCommitment(ctx context.Context, transaction *model.Transaction, withQueue bool, reference string) (*model.Transaction, error) {
+func (l *Blnk) finalizeCommitment(ctx context.Context, transaction *model.Transaction, withQueue bool, reference string, metaData map[string]interface{}) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "FinalizeCommitment")
 	defer span.End()
 
@@ -415,6 +457,7 @@ func (l *Blnk) finalizeCommitment(ctx context.Context, transaction *model.Transa
 	} else {
 		transaction.Reference = model.GenerateUUIDWithSuffix("ref")
 	}
+	transaction.MetaData = mergeInflightActionMetadata(transaction.MetaData, metaData)
 	transaction.Hash = transaction.HashTxn()
 
 	if withQueue {
@@ -457,6 +500,10 @@ func (l *Blnk) VoidInflightTransaction(ctx context.Context, transactionID string
 // caller-supplied reference for the voided child, making asynq retries
 // idempotent. An empty reference preserves the legacy random-reference behavior.
 func (l *Blnk) VoidInflightTransactionWithRef(ctx context.Context, transactionID string, reference string) (*model.Transaction, error) {
+	return l.voidInflightTransaction(ctx, transactionID, reference, nil)
+}
+
+func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string, reference string, metaData map[string]interface{}) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "VoidInflightTransaction")
 	defer span.End()
 
@@ -494,7 +541,7 @@ func (l *Blnk) VoidInflightTransactionWithRef(ctx context.Context, transactionID
 	span.AddEvent("Inflight transaction voided", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 	metrics.InflightVoidTotal.Add(ctx, 1)
 
-	voidedTxn, err := l.finalizeVoidTransaction(ctx, transaction, amountLeft, reference)
+	voidedTxn, err := l.finalizeVoidTransaction(ctx, transaction, amountLeft, reference, metaData)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +650,7 @@ func (l *Blnk) calculateRemainingAmount(ctx context.Context, transaction *model.
 // Returns:
 // - *model.Transaction: A pointer to the voided Transaction model.
 // - error: An error if the transaction could not be queued.
-func (l *Blnk) finalizeVoidTransaction(ctx context.Context, transaction *model.Transaction, amountLeft *big.Int, reference string) (*model.Transaction, error) {
+func (l *Blnk) finalizeVoidTransaction(ctx context.Context, transaction *model.Transaction, amountLeft *big.Int, reference string, metaData map[string]interface{}) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "FinalizeVoidTransaction")
 	defer span.End()
 
@@ -621,6 +668,7 @@ func (l *Blnk) finalizeVoidTransaction(ctx context.Context, transaction *model.T
 	} else {
 		transaction.Reference = model.GenerateUUIDWithSuffix("ref")
 	}
+	transaction.MetaData = mergeInflightActionMetadata(transaction.MetaData, metaData)
 	transaction.Hash = transaction.HashTxn()
 	model.ApplyPrecision(transaction)
 
@@ -715,12 +763,12 @@ func (l *Blnk) findInflightActionByRef(ctx context.Context, transactionID, actio
 // applyInflightActionToLeg commits or voids a single inflight leg using the
 // deterministic reference derived from actionID, so repeating the same action
 // replays the leg's original child instead of applying it again.
-func (l *Blnk) applyInflightActionToLeg(ctx context.Context, leg *model.Transaction, action string, amount *big.Int, actionID string) (*model.Transaction, error) {
+func (l *Blnk) applyInflightActionToLeg(ctx context.Context, leg *model.Transaction, action string, amount *big.Int, actionID string, metaData map[string]interface{}) (*model.Transaction, error) {
 	ref := inflightActionReference(leg.TransactionID, action, actionID)
 	if action == InflightActionVoid {
-		return l.VoidInflightTransactionWithRef(ctx, leg.TransactionID, ref)
+		return l.voidInflightTransaction(ctx, leg.TransactionID, ref, metaData)
 	}
-	return l.CommitInflightTransactionWithRef(ctx, leg.TransactionID, amount, ref)
+	return l.commitInflightTransaction(ctx, leg.TransactionID, amount, ref, metaData)
 }
 
 // replayInflightAction returns the first leg's child when an earlier action
@@ -753,6 +801,12 @@ func (l *Blnk) replayInflightAction(ctx context.Context, transactionID, action s
 // contention, fetch failure, not-yet-visible), so the asynq task should retry;
 // already-finalized legs are terminal, skipped, and never block the ack.
 func (l *Blnk) RunInflightActionByParent(ctx context.Context, parentTransactionID, action string, amount *big.Int, actionID string) (retryable bool, err error) {
+	return l.RunInflightActionByParentWithOptions(ctx, parentTransactionID, action, amount, actionID, InflightActionOptions{})
+}
+
+// RunInflightActionByParentWithOptions is RunInflightActionByParent with
+// options, such as meta_data for the committed or voided children.
+func (l *Blnk) RunInflightActionByParentWithOptions(ctx context.Context, parentTransactionID, action string, amount *big.Int, actionID string, opts InflightActionOptions) (retryable bool, err error) {
 	ctx, span := tracer.Start(ctx, "RunInflightActionByParent")
 	defer span.End()
 
@@ -770,7 +824,7 @@ func (l *Blnk) RunInflightActionByParent(ctx context.Context, parentTransactionI
 	var applied, skipped int
 	var lastTransientErr error
 	for _, leg := range legs {
-		switch _, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID); {
+		switch _, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID, opts.MetaData); {
 		case err == nil:
 			applied++
 		case l.isTerminalInflightError(err):
@@ -907,6 +961,13 @@ func (l *Blnk) validateInflightActionAmount(ctx context.Context, transaction *mo
 // original child is returned with queued unset; reusing it for a different
 // action or amount is a duplicate-reference error.
 func (l *Blnk) QueueInflightAction(ctx context.Context, transactionID string, amount *big.Int, action, reference string) (txn *model.Transaction, queued bool, err error) {
+	return l.QueueInflightActionWithOptions(ctx, transactionID, amount, action, reference, InflightActionOptions{})
+}
+
+// QueueInflightActionWithOptions is QueueInflightAction with options, such as
+// meta_data for the committed or voided children. The options travel with the
+// queued task.
+func (l *Blnk) QueueInflightActionWithOptions(ctx context.Context, transactionID string, amount *big.Int, action, reference string, opts InflightActionOptions) (txn *model.Transaction, queued bool, err error) {
 	ctx, span := tracer.Start(ctx, "QueueInflightAction")
 	defer span.End()
 
@@ -936,6 +997,7 @@ func (l *Blnk) QueueInflightAction(ctx context.Context, transactionID string, am
 		Action:        action,
 		PreciseAmount: preciseAmount,
 		ActionID:      actionID,
+		MetaData:      opts.MetaData,
 	}
 	if err := l.queue.EnqueueInflightAction(ctx, payload); err != nil {
 		span.RecordError(err)
