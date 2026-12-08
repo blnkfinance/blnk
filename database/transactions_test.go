@@ -502,7 +502,7 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
@@ -570,7 +570,7 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
@@ -633,7 +633,7 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 			SELECT t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, t.precision, 
 				   t.currency, t.destination, t.description, t.status, t.created_at, t.meta_data, t.scheduled_for, t.hash, t.effective_date
 			FROM blnk.transactions t
-			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1) 
+			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
 			-- Don't include transactions that have been rejected (check by reference with _q suffix)
 			AND NOT EXISTS (
