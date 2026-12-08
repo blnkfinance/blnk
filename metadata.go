@@ -24,6 +24,21 @@ var ErrEntityNotFound = errors.New("entity not found")
 // patch must not change them. UpdateTransactionMetadata strips the same keys.
 var serverOwnedTransactionFlagKeys = []string{"allow_overdraft", "overdraft_limit", "inflight", "atomic"}
 
+// engineOwnedTransactionMetadataKeys are written and read by the engine
+// itself: batch linkage, lineage shadows, queue routing, recovery and
+// rejection bookkeeping, and the reconciliation trigger in SQL. An inflight
+// commit or void patch must not set them on the child it records.
+var engineOwnedTransactionMetadataKeys = []string{
+	"QUEUED_PARENT_TRANSACTION",
+	"BLNK_RUN_RECONCILIATION",
+	"_shadow_for",
+	"_provider",
+	"_lineage_type",
+	"queue_lane",
+	"recovery_attempts",
+	"blnk_rejection_reason",
+}
+
 // metadataUpdatedWebhookData flattens a resource snapshot into the webhook
 // `data` object, matching ledger.created / balance.created / identity.created:
 // resource fields sit at the top of `data`, with event_id and timestamp added

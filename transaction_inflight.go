@@ -144,7 +144,7 @@ type InflightActionOptions struct {
 // a new map so the hold's map is left untouched. Server-owned execution flags
 // keep the hold's values, the same rule UpdateTransactionMetadata applies: the
 // inherited inflight flag, for one, tells prepareTransactionOutbox to skip the
-// lineage the hold already recorded.
+// lineage the hold already recorded. Engine-owned keys follow the same rule.
 func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[string]interface{} {
 	if len(patch) == 0 {
 		return inherited
@@ -153,7 +153,7 @@ func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[st
 	for k, v := range patch {
 		merged[k] = v
 	}
-	for _, key := range serverOwnedTransactionFlagKeys {
+	for _, key := range append(serverOwnedTransactionFlagKeys, engineOwnedTransactionMetadataKeys...) {
 		if v, ok := inherited[key]; ok {
 			merged[key] = v
 		} else {
