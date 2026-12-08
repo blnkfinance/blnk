@@ -66,6 +66,7 @@ func TestStatusForCode(t *testing.T) {
 		{ErrTxnBulkEmpty, http.StatusBadRequest},
 		{ErrTxnBulkLimitExceeded, http.StatusBadRequest},
 		{ErrTxnValidation, http.StatusBadRequest},
+		{ErrTxnInflightPending, http.StatusConflict},
 		{ErrBalNotFound, http.StatusNotFound},
 		{ErrBalHistoryNotFound, http.StatusNotFound},
 		{ErrBalInvalidTimestamp, http.StatusBadRequest},
