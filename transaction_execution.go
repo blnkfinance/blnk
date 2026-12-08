@@ -840,7 +840,10 @@ func (l *Blnk) prepareTransactionOutbox(ctx context.Context, transaction *model.
 	}
 
 	// Skip lineage for commits of inflight transactions - lineage was already created for the original.
-	isInflightCommit := transaction.ParentTransaction != "" && transaction.MetaData != nil && transaction.MetaData["inflight"] == true
+	// The hold a refund reopens is not a commit: the void released the original's
+	// shadow reservations, so the new hold has to reserve them again.
+	isInflightCommit := transaction.ParentTransaction != "" && transaction.MetaData != nil && transaction.MetaData["inflight"] == true &&
+		!isRefundOfParent(transaction)
 	if isInflightCommit {
 		return nil
 	}

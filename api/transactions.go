@@ -233,6 +233,12 @@ type refundTransactionRequest struct {
 // "description" and "meta_data" set those fields on the reversal, which
 // otherwise inherits the original transaction's.
 //
+// Refunding an applied transaction reverses the settled money. Refunding a
+// voided transaction moves no money: it reopens the hold the void released,
+// in its original direction and for the amount the void released, and the
+// reopened hold is funds-checked like a new inflight transaction. Refunding a
+// hold by its own id does both for each of its commits and voids.
+//
 // Parameters:
 // - c: The Gin context containing the request and response.
 //

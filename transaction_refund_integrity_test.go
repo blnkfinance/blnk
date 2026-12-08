@@ -1,7 +1,6 @@
 package blnk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -10,58 +9,6 @@ import (
 	"github.com/blnkfinance/blnk/model"
 	"github.com/stretchr/testify/require"
 )
-
-func TestRefundOfVoidIsRejected(t *testing.T) {
-	for _, partial := range []bool{false, true} {
-		t.Run(fmt.Sprintf("partial_commit=%t", partial), func(t *testing.T) {
-			b, ds := newCoreTestBlnk(t)
-			source, destination := newBalancePair(t, ds)
-			hold, err := b.QueueTransaction(context.Background(), &model.Transaction{
-				Reference: model.GenerateUUIDWithSuffix("hold"), Source: source.BalanceID, Destination: destination.BalanceID,
-				Amount: 60, Precision: 100, Currency: "USD", AllowOverdraft: true, Inflight: true, SkipQueue: true,
-			})
-			require.NoError(t, err)
-			if partial {
-				_, err := b.CommitInflightTransaction(context.Background(), hold.TransactionID, big.NewInt(2000))
-				require.NoError(t, err)
-			}
-			voided, err := b.VoidInflightTransaction(context.Background(), hold.TransactionID)
-			require.NoError(t, err)
-			beforeSource, err := ds.GetBalanceByIDLite(source.BalanceID)
-			require.NoError(t, err)
-			beforeDestination, err := ds.GetBalanceByIDLite(destination.BalanceID)
-			require.NoError(t, err)
-
-			// Reopening the hold would skip the funds check (refunds force
-			// overdraft) and lose its expiry, so a void is not refundable.
-			_, err = b.RefundTransaction(context.Background(), voided.TransactionID, true)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "is VOID and moved no funds")
-			require.False(t, isTransactionAlreadyRefundedError(err))
-
-			afterSource, err := ds.GetBalanceByIDLite(source.BalanceID)
-			require.NoError(t, err)
-			afterDestination, err := ds.GetBalanceByIDLite(destination.BalanceID)
-			require.NoError(t, err)
-			for _, pair := range [][2]*model.Balance{{beforeSource, afterSource}, {beforeDestination, afterDestination}} {
-				require.Equal(t, pair[0].Balance.String(), pair[1].Balance.String())
-				require.Equal(t, pair[0].InflightDebitBalance.String(), pair[1].InflightDebitBalance.String())
-				require.Equal(t, pair[0].InflightCreditBalance.String(), pair[1].InflightCreditBalance.String())
-			}
-
-			// Refunding the hold's parent only reverses the committed part.
-			refunds, err := b.ProcessRefundsInBatches(context.Background(), hold.TransactionID, RefundOptions{SkipQueue: true})
-			if !partial {
-				require.Empty(t, refunds, "a fully voided hold has nothing to refund")
-				return
-			}
-			require.NoError(t, err)
-			require.Len(t, refunds, 1)
-			require.False(t, refunds[0].Inflight)
-			require.Equal(t, "2000", refunds[0].PreciseAmount.String())
-		})
-	}
-}
 
 func TestRefundPreparationKeepsOriginalAccountingFieldsImmutable(t *testing.T) {
 	for _, metadata := range []map[string]interface{}{nil, {}, {"reason": "requested"}} {
