@@ -83,11 +83,14 @@ func TestDryRunSynchronousTinySplitDiscardsZeroLegs(t *testing.T) {
 				preview, err = b.PreviewTransaction(context.Background(), txn)
 				require.NoError(t, err)
 			}
-			require.True(t, preview.WouldApply, "posting this split discards zero legs and applies its two-unit remainder")
-			require.Len(t, preview.Legs, 1)
-			assert.Equal(t, "2", preview.Legs[0].PreciseAmount)
+			// Largest remainder gives 33/33/34 of 2 units as 1/0/1; the zero leg is discarded.
+			require.True(t, preview.WouldApply, "posting this split discards zero legs and applies the rest")
+			require.Len(t, preview.Legs, 2)
+			assert.Equal(t, "1", preview.Legs[0].PreciseAmount)
+			assert.Equal(t, "1", preview.Legs[1].PreciseAmount)
 			assert.Equal(t, "8", dryRunProjected(t, preview, "source").ResultingBalance)
-			assert.Equal(t, "2", dryRunProjected(t, preview, "c").ResultingBalance)
+			assert.Equal(t, "1", dryRunProjected(t, preview, "a").ResultingBalance)
+			assert.Equal(t, "1", dryRunProjected(t, preview, "c").ResultingBalance)
 		})
 	}
 }
