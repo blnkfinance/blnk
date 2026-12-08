@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -153,7 +154,7 @@ func mergeInflightActionMetadata(inherited, patch map[string]interface{}) map[st
 	for k, v := range patch {
 		merged[k] = v
 	}
-	for _, key := range append(serverOwnedTransactionFlagKeys, engineOwnedTransactionMetadataKeys...) {
+	for _, key := range slices.Concat(serverOwnedTransactionFlagKeys, engineOwnedTransactionMetadataKeys) {
 		if v, ok := inherited[key]; ok {
 			merged[key] = v
 		} else {
