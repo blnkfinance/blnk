@@ -41,7 +41,7 @@ func (d Datasource) GetTotalCommittedTransactions(ctx context.Context, parentID 
 		JOIN blnk.transactions child ON child.parent_transaction = hold.transaction_id
 		WHERE hold.transaction_id = $1 AND child.status = 'APPLIED'
 		  AND child.source = hold.source AND child.destination = hold.destination
-		  AND child.currency = hold.currency
+		  AND child.currency = hold.currency AND child.precision = hold.precision
 		GROUP BY child.parent_transaction
 	`
 

@@ -417,3 +417,23 @@ func TestQueueInflightActionRejectsExhaustedHoldAndParent(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitSumIgnoresPaymentWithDifferentPrecision(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	src, dst := newBalancePair(t, ds)
+	hold, err := b.QueueTransaction(ctx, &model.Transaction{
+		Source: src.BalanceID, Destination: dst.BalanceID, Reference: model.GenerateUUIDWithSuffix("hold"),
+		Amount: 10, Precision: 100, Currency: "USD", Inflight: true, SkipQueue: true, AllowOverdraft: true,
+	})
+	require.NoError(t, err)
+	_, err = b.QueueTransaction(ctx, &model.Transaction{
+		Source: src.BalanceID, Destination: dst.BalanceID, ParentTransaction: hold.TransactionID,
+		Reference: model.GenerateUUIDWithSuffix("payment"), Amount: 1, Precision: 10, Currency: "USD",
+		SkipQueue: true, AllowOverdraft: true,
+	})
+	require.NoError(t, err)
+	committed, err := b.CommitInflightTransaction(ctx, hold.TransactionID, nil)
+	require.NoError(t, err)
+	require.Equal(t, "1000", committed.PreciseAmount.String())
+}

@@ -391,3 +391,19 @@ func TestValidateRefundAcceptsVoidAndRejectsOtherUnsettledStatuses(t *testing.T)
 		})
 	}
 }
+
+func TestPrepareRefundOfVoidKeepsABoundedOverdraftLimit(t *testing.T) {
+	for _, tc := range []struct {
+		allow bool
+		limit float64
+	}{{false, 60}, {true, 60}, {true, -1}} {
+		t.Run(fmt.Sprintf("allow=%t/limit=%g", tc.allow, tc.limit), func(t *testing.T) {
+			original := originalForRefund()
+			original.Status = StatusVoid
+			original.MetaData = map[string]interface{}{"allow_overdraft": tc.allow, "overdraft_limit": tc.limit}
+			refund := prepareRefundTransaction(original, RefundOptions{})
+			require.Equal(t, tc.allow, refund.AllowOverdraft)
+			require.Equal(t, tc.limit, refund.OverdraftLimit)
+		})
+	}
+}

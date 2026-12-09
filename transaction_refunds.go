@@ -258,12 +258,8 @@ func prepareVoidReversal(reversal, voided *model.Transaction) {
 	reversal.Destination = voided.Destination
 	reversal.Inflight = true
 
-	reversal.AllowOverdraft = false
-	reversal.OverdraftLimit = 0
-	if allowed, _ := voided.MetaData["allow_overdraft"].(bool); allowed {
-		reversal.AllowOverdraft = true
-		reversal.OverdraftLimit = metadataNumber(voided.MetaData["overdraft_limit"])
-	}
+	reversal.AllowOverdraft, _ = voided.MetaData["allow_overdraft"].(bool)
+	reversal.OverdraftLimit = metadataNumber(voided.MetaData["overdraft_limit"])
 
 	// A reopened hold belongs to a new action group even if refund options
 	// supplied the previous group. A retry of that action must skip it.
