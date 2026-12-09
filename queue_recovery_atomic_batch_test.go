@@ -195,6 +195,7 @@ func TestRecoverWithThreshold_AtomicBatchWaitsForItsFailedItem(t *testing.T) {
 		Return([]*model.Transaction{first, second, elsewhere}, nil).Once()
 	mockDS.On("GetTransactionsByParent", mock.Anything, mock.Anything, 100, int64(0)).Return([]*model.Transaction{}, nil)
 	mockDS.On("UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockDS.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(false, nil)
 
 	var replayed []string
 	processor.processQueuedTransaction = func(ctx context.Context, txn *model.Transaction, hotLane bool) (transactionExecutionResult, error) {

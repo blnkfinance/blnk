@@ -332,7 +332,10 @@ func (q *Queue) Enqueue(ctx context.Context, transaction *model.Transaction) err
 }
 
 // QueuedAtomicBatchTask is the type of the task that runs the items of a
-// queued atomic bulk request.
+// queued atomic bulk request. Workers must be upgraded before the API: a
+// worker without a handler for this type fails the task, so asynq retries it
+// rather than dropping it, and queue recovery still finds the QUEUED rows if
+// the retries run out.
 const QueuedAtomicBatchTask = "new:atomic_batch"
 
 // QueuedAtomicBatch is the payload of a QueuedAtomicBatchTask: the queued
@@ -344,7 +347,11 @@ type QueuedAtomicBatch struct {
 }
 
 // EnqueueQueuedAtomicBatch enqueues the items of a queued atomic bulk request
-// as one task, on the queue of the first item's source.
+// as one task, on the queue of the first item's source. The other items do not
+// go through their own sources' queues, so they are not ordered against other
+// transactions on those queues; the balance locks keep each item correct, and
+// the batch lock keeps the batch's items in the order sent. The whole batch is
+// one payload, so its size grows with the request.
 func (q *Queue) EnqueueQueuedAtomicBatch(ctx context.Context, batch *QueuedAtomicBatch) error {
 	ctx, span := tracer.Start(ctx, "Adding Atomic Batch To Redis Queue")
 	defer span.End()

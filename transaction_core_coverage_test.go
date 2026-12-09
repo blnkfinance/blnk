@@ -403,7 +403,8 @@ func TestRollbackBatch_RefundsNonInflightBatch(t *testing.T) {
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 40, Precision: 100, Currency: "USD", AllowOverdraft: true},
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 60, Precision: 100, Currency: "USD", AllowOverdraft: true},
 	}
-	require.NoError(t, b.processBulkTransactions(context.Background(), txns, batchID, false, true))
+	_, err := b.processBulkTransactions(context.Background(), txns, batchID, false, true)
+	require.NoError(t, err)
 
 	action, count, err := b.rollbackBatchTransactions(context.Background(), batchID, false)
 	require.NoError(t, err)
@@ -451,7 +452,8 @@ func TestRollbackBatch_VoidsInflightBatch(t *testing.T) {
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 25, Precision: 100, Currency: "USD", AllowOverdraft: true},
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 35, Precision: 100, Currency: "USD", AllowOverdraft: true},
 	}
-	require.NoError(t, b.processBulkTransactions(context.Background(), txns, batchID, true, true))
+	_, err := b.processBulkTransactions(context.Background(), txns, batchID, true, true)
+	require.NoError(t, err)
 
 	action, count, err := b.rollbackBatchTransactions(context.Background(), batchID, true)
 	require.NoError(t, err)

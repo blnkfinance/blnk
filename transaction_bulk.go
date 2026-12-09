@@ -48,9 +48,14 @@ func (e *BulkTransactionError) Error() string { return e.Message }
 
 func (e *BulkTransactionError) Unwrap() error { return e.cause }
 
-func (l *Blnk) processBulkTransactions(ctx context.Context, transactions []*model.Transaction, batchID string, inflight bool, skipQueue bool) error {
+// processBulkTransactions saves and queues the items of a bulk request in the
+// order sent. The queued items of an atomic request are enqueued together, as
+// one task, once every item is saved. When an item fails, nothing is enqueued:
+// the items saved before it are returned as pending, and the caller enqueues
+// them with enqueueQueuedAtomicBatch only after it has marked the batch failed,
+// so the worker rejects them instead of applying them.
+func (l *Blnk) processBulkTransactions(ctx context.Context, transactions []*model.Transaction, batchID string, inflight bool, skipQueue bool) (pending *QueuedAtomicBatch, err error) {
 	batch := &QueuedAtomicBatch{BatchID: batchID}
-	defer l.enqueueQueuedAtomicBatch(ctx, batch)
 
 	for i, txn := range transactions {
 		// Set transaction properties
@@ -71,18 +76,19 @@ func (l *Blnk) processBulkTransactions(ctx context.Context, transactions []*mode
 			// validation errors for the same batch ("transactions[0]", and the
 			// "index" field of error_detail.details), so a client pointing at the
 			// offending item does not have to know which layer rejected it.
-			return fmt.Errorf("failed to queue transactions[%d] (Reference: %s, Source: %s, Destination: %s, Amount: %.2f): %w",
+			return batch, fmt.Errorf("failed to queue transactions[%d] (Reference: %s, Source: %s, Destination: %s, Amount: %.2f): %w",
 				i, txn.Reference, txn.Source, txn.Destination, txn.Amount, err)
 		}
 	}
-	return nil
+	l.enqueueQueuedAtomicBatch(ctx, batch)
+	return nil, nil
 }
 
 // enqueueQueuedAtomicBatch enqueues the items of a queued atomic bulk request
 // saved so far as one task. Their rows are saved, so when the enqueue fails,
 // queue recovery picks them up.
 func (l *Blnk) enqueueQueuedAtomicBatch(ctx context.Context, batch *QueuedAtomicBatch) {
-	if len(batch.Transactions) == 0 {
+	if batch == nil || len(batch.Transactions) == 0 {
 		return
 	}
 	if err := l.queue.EnqueueQueuedAtomicBatch(context.WithoutCancel(ctx), batch); err != nil {
@@ -738,11 +744,14 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 			}
 
 			// Process transactions in batch
-			err := l.processBulkTransactions(bgCtx, asyncTxns, batchID, inflight, skipQueue)
+			pending, err := l.processBulkTransactions(bgCtx, asyncTxns, batchID, inflight, skipQueue)
 
 			if err != nil {
-				// Handle failure (rollback if atomic, send webhook)
+				// Handle failure (rollback if atomic, send webhook). The items
+				// saved before the failure are enqueued only after the batch is
+				// marked failed, so the worker rejects them.
 				l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, atomic, inflight, queuedAtomic)
+				l.enqueueQueuedAtomicBatch(bgCtx, pending)
 			} else if queuedAtomic {
 				logrus.Infof("Queued async bulk transaction batch %s", batchID)
 			} else {
@@ -768,7 +777,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 		batchID, len(req.Transactions), req.Atomic, req.Inflight)
 
 	// Process transactions in batch
-	if err := l.processBulkTransactions(ctx, req.Transactions, batchID, req.Inflight, req.SkipQueue); err != nil {
+	if pending, err := l.processBulkTransactions(ctx, req.Transactions, batchID, req.Inflight, req.SkipQueue); err != nil {
 		span.RecordError(err)
 		logrus.WithError(err).WithField("batch_id", batchID).Error("sync bulk transaction error")
 
@@ -776,6 +785,9 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 		if req.Atomic {
 			count, rollbackErr := l.rollbackFailedBulkRequest(ctx, batchID, len(req.Transactions), req.Inflight, !req.SkipQueue)
 			responseError = batchFailureMessage(err, req.Inflight, count, rollbackErr)
+			// The batch is marked failed now, so the worker rejects the items
+			// saved before the failure instead of applying them.
+			l.enqueueQueuedAtomicBatch(ctx, pending)
 		} else {
 			responseError = fmt.Sprintf("%s. Previous transactions were not rolled back.", err.Error())
 		}
