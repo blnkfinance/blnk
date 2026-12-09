@@ -183,16 +183,30 @@ func (a Api) QueueTransaction(c *gin.Context) {
 		return
 	}
 
-	// Queue the transaction using the Blnk service
-	resp, err := a.blnk.QueueTransaction(c.Request.Context(), newTransaction.ToTransaction())
+	// Queue the transaction using the Blnk service. A retry that repeats a
+	// recorded reference with the same money movement gets the recorded
+	// transaction back, marked with the Idempotent-Replay header.
+	resp, replayed, err := a.blnk.QueueTransactionIdempotent(c.Request.Context(), newTransaction.ToTransaction())
 	if err != nil {
 		logrus.WithError(err).Error("failed to queue transaction")
 		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrTxnValidation))
 		return
 	}
+	markIdempotentReplay(c, replayed)
 
 	// Return a response with the queued transaction, properly transformed
 	c.JSON(http.StatusCreated, transformTransaction(resp))
+}
+
+// IdempotentReplayHeader marks a response that returns a transaction or batch
+// recorded by an earlier request with the same reference, instead of creating
+// a new one.
+const IdempotentReplayHeader = "Idempotent-Replay"
+
+func markIdempotentReplay(c *gin.Context, replayed bool) {
+	if replayed {
+		c.Header(IdempotentReplayHeader, "true")
+	}
 }
 
 // refundTransactionRequest is the optional JSON body of a refund
@@ -630,8 +644,9 @@ func (a Api) CreateBulkTransactions(c *gin.Context) {
 		return
 	}
 
-	// Call the service layer method to handle bulk transaction creation
-	result, err := a.blnk.CreateBulkTransactions(c.Request.Context(), bulkReq)
+	// Call the service layer method to handle bulk transaction creation. A
+	// retry whose items are already recorded in one batch gets that batch.
+	result, replayed, err := a.blnk.CreateBulkTransactionsIdempotent(c.Request.Context(), bulkReq)
 	// Handle the response based on the result and error from the service layer
 	if err != nil {
 		// Some failures (e.g. async-bulk semaphore saturation) return a nil
@@ -664,6 +679,7 @@ func (a Api) CreateBulkTransactions(c *gin.Context) {
 	}
 
 	// Handle successful responses
+	markIdempotentReplay(c, replayed)
 	if bulkReq.RunAsync {
 		// Async request acknowledged
 		c.JSON(http.StatusAccepted, gin.H{

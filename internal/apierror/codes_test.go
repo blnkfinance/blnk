@@ -59,6 +59,7 @@ func TestStatusForCode(t *testing.T) {
 		{ErrTxnPrecisionNotInteger, http.StatusBadRequest},
 		{ErrTxnInvalidDistribution, http.StatusBadRequest},
 		{ErrTxnDuplicateReference, http.StatusConflict},
+		{ErrTxnIdempotencyConflict, http.StatusConflict},
 		{ErrTxnNotInflight, http.StatusBadRequest},
 		{ErrTxnAlreadyCommitted, http.StatusConflict},
 		{ErrTxnAlreadyVoided, http.StatusConflict},

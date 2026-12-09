@@ -68,8 +68,12 @@ func TestQueuedTransactionDuplicateReferenceConflicts(t *testing.T) {
 	first := doJSON(router, http.MethodPost, "/transactions", queuedTransferBody(reference, src, dst))
 	require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
 
-	second := doJSON(router, http.MethodPost, "/transactions", queuedTransferBody(reference, src, dst))
-	assertErrorCode(t, second, http.StatusConflict, apierror.ErrTxnDuplicateReference)
+	// Same reference, different money movement: refused. The same payload
+	// would replay the first transaction instead.
+	changed := queuedTransferBody(reference, src, dst)
+	changed["amount"] = 5
+	second := doJSON(router, http.MethodPost, "/transactions", changed)
+	assertErrorCode(t, second, http.StatusConflict, apierror.ErrTxnIdempotencyConflict)
 }
 
 func TestQueuedTransactionWithUnknownBalanceIsNotAccepted(t *testing.T) {
