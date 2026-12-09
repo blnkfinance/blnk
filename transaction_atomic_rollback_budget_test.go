@@ -86,11 +86,12 @@ func TestQueuedAtomicAbortRecordsRejectionWithoutRedis(t *testing.T) {
 		Reference: model.GenerateUUIDWithSuffix("ref"), Source: source.BalanceID, Destination: destination.BalanceID,
 		Amount: 50, Precision: 100, Currency: "USD", Atomic: true, AllowOverdraft: true,
 	}
-	require.NoError(t, b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false))
+	_, err := b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false)
+	require.NoError(t, err)
 
 	live := b.redis
 	b.redis = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 100 * time.Millisecond})
-	_, err := b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
+	_, err = b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
 	_ = b.redis.Close()
 	b.redis = live
 	require.Error(t, err, "the abort cannot finish without Redis")
@@ -116,12 +117,13 @@ func TestSyncQueuedAtomicAbortMarksBatchReported(t *testing.T) {
 		Reference: model.GenerateUUIDWithSuffix("ref"), Source: source.BalanceID, Destination: destination.BalanceID,
 		Amount: 50, Precision: 100, Currency: "USD", Atomic: true, AllowOverdraft: true,
 	}
-	require.NoError(t, b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false))
+	_, err := b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false)
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		b.redis.Del(ctx, atomicBatchFailedKey(batchID), atomicBatchReportedKey(batchID))
 	})
 
-	_, err := b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
+	_, err = b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
 	require.NoError(t, err)
 	reported, err := b.redis.Exists(ctx, atomicBatchReportedKey(batchID)).Result()
 	require.NoError(t, err)

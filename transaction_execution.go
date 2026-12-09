@@ -840,10 +840,14 @@ func (l *Blnk) prepareTransactionOutbox(ctx context.Context, transaction *model.
 	}
 
 	// Skip lineage for commits of inflight transactions - lineage was already created for the original.
-	// The hold a refund reopens is not a commit: the void released the original's
-	// shadow reservations, so the new hold has to reserve them again.
+	// A commit carries the hold's inflight flag in its meta_data but is not
+	// inflight itself. A row that is inflight is a hold, even when it has a
+	// parent: the queue copy of a queued hold has the QUEUED placeholder as its
+	// parent. It records the hold's lineage, as a hold applied directly does.
+	// The hold a refund reopens is not a commit either: the void released the
+	// original's shadow reservations, so the new hold has to reserve them again.
 	isInflightCommit := transaction.ParentTransaction != "" && transaction.MetaData != nil && transaction.MetaData["inflight"] == true &&
-		!isRefundOfParent(transaction)
+		!transaction.Inflight && !isRefundOfParent(transaction)
 	if isInflightCommit {
 		return nil
 	}
