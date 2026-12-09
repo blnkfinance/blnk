@@ -30,6 +30,11 @@ import (
 // table is keyed so the chain can be partitioned later without a redesign.
 const chainKey = "global"
 
+// ChainBacklogCountCap bounds the backlog count. On an install that is still
+// sealing a large history, an exact count would visit every unsealed row on each
+// poll tick; past this many the count simply reads as the cap.
+const ChainBacklogCountCap = 100000
+
 // ChainPendingTransactions seals the next batch of unchained transactions into
 // the global hash chain in a single DB transaction. It locks the one chain_state
 // row FOR UPDATE (serializing every chainer instance — a second writer blocks,
@@ -181,11 +186,14 @@ func (d Datasource) GetChainedTransactionsAfter(ctx context.Context, afterSeq in
 }
 
 // CountUnchainedTransactions returns how many transactions older than cutoff are
-// still unchained — the chainer's backlog, for the lag metric.
+// still unchained — the chainer's backlog, for the lag metric. The count stops
+// at ChainBacklogCountCap so it stays cheap while a large history is sealed.
 func (d Datasource) CountUnchainedTransactions(ctx context.Context, cutoff time.Time) (int64, error) {
 	var n int64
 	if err := d.Conn.QueryRowContext(ctx,
-		`SELECT count(*) FROM blnk.transactions WHERE chain_seq IS NULL AND created_at < $1`, cutoff,
+		`SELECT count(*) FROM (
+			SELECT 1 FROM blnk.transactions WHERE chain_seq IS NULL AND created_at < $1 LIMIT $2
+		) AS pending`, cutoff, ChainBacklogCountCap,
 	).Scan(&n); err != nil {
 		return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to count unchained transactions", err)
 	}

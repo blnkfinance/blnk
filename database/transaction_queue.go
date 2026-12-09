@@ -219,6 +219,7 @@ func (d Datasource) GetTransactionsByParent(ctx context.Context, parentID string
 // IsTransactionRefunded checks if a transaction has already been refunded by looking for
 // a child that reverses its full movement. Older refunds have generated
 // references, so the check also works without a canonical refund reference.
+// A rejected attempt leaves the original eligible for another refund.
 // Parameters:
 // - ctx: Context for managing request and tracing.
 // - transaction: The original transaction to check for refunds.
@@ -255,6 +256,12 @@ func (d Datasource) IsTransactionRefunded(ctx context.Context, transaction *mode
 			AND child.currency = original.currency
 			AND child.precision = original.precision
 			AND child.precise_amount = original.precise_amount
+			AND child.status <> 'REJECTED'
+			AND NOT (
+				child.status = 'QUEUED'
+				AND EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = child.transaction_id AND c.status = 'REJECTED')
+				AND NOT EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = child.transaction_id AND c.status <> 'REJECTED')
+			)
 		)
 	`, transaction.TransactionID, source, destination).Scan(&exists)
 	if err != nil {

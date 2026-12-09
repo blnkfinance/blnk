@@ -268,9 +268,10 @@ func prepareVoidReversal(reversal, voided *model.Transaction) {
 }
 
 // isRefundOfParent reports whether transaction is the reversal of its parent,
-// which carries the parent's deterministic refund reference.
+// which carries one of the parent's refund references (see
+// model.RefundAttemptReference).
 func isRefundOfParent(transaction *model.Transaction) bool {
-	return transaction.ParentTransaction != "" && transaction.Reference == model.RefundReference(transaction.ParentTransaction)
+	return model.IsRefundReference(transaction.ParentTransaction, transaction.Reference)
 }
 
 // metadataNumber reads a numeric meta_data value, which is a float64 after a
@@ -316,8 +317,8 @@ func (l *Blnk) RefundTransactionWithOptions(ctx context.Context, transactionID s
 	ctx, span := tracer.Start(ctx, "RefundTransaction")
 	defer span.End()
 
-	// Serialize refunds of the same transaction so the already-refunded check
-	// can't be raced into a double refund.
+	// Serialize refunds of the same transaction so callers rarely race. The
+	// lock is an optimization: refundTransaction stays correct without it.
 	lockKey := fmt.Sprintf("refund:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
 	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {
@@ -325,6 +326,17 @@ func (l *Blnk) RefundTransactionWithOptions(ctx context.Context, transactionID s
 		return nil, fmt.Errorf("failed to acquire lock for refund: %w", err)
 	}
 	defer l.releaseSingleLock(ctx, locker)
+
+	return l.refundTransaction(ctx, transactionID, opts)
+}
+
+// refundTransaction does the work of RefundTransactionWithOptions once the
+// refund lock is held. It does not rely on that lock: if the lock is lost,
+// nextRefundReference and the unique reference index still let only one live
+// refund of the transaction be recorded.
+func (l *Blnk) refundTransaction(ctx context.Context, transactionID string, opts RefundOptions) (*model.Transaction, error) {
+	ctx, span := tracer.Start(ctx, "refundTransaction")
+	defer span.End()
 
 	// 1. Retrieve the original transaction (from DB or Queue)
 	originalTxn, err := l.getOriginalTransactionForRefund(ctx, transactionID)
@@ -339,18 +351,69 @@ func (l *Blnk) RefundTransactionWithOptions(ctx context.Context, transactionID s
 		return nil, err // Error includes context from the helper function
 	}
 
-	// 3. Prepare the refund transaction object
+	// 3. Prepare the refund transaction object. An attempt that was rejected
+	// earlier keeps its reference, so this one takes the next free one.
 	refundTxnObject := prepareRefundTransaction(originalTxn, opts)
-
-	// 4. Queue the refund transaction for processing
-	queuedRefundTxn, err := l.QueueTransaction(ctx, refundTxnObject)
+	refundTxnObject.Reference, err = l.nextRefundReference(ctx, originalTxn.TransactionID)
 	if err != nil {
 		span.RecordError(err)
-		return nil, fmt.Errorf("failed to queue refund transaction %s: %w", refundTxnObject.TransactionID, err)
+		return nil, err
+	}
+
+	// 4. Queue the refund transaction for processing
+	queuedRefundTxn, err := l.queueRefund(ctx, refundTxnObject, originalTxn.TransactionID)
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
 	}
 
 	span.AddEvent("Refund transaction queued", trace.WithAttributes(attribute.String("refund.transaction.id", queuedRefundTxn.TransactionID)))
 	return queuedRefundTxn, nil
+}
+
+// nextRefundReference returns the reference for the next attempt to refund
+// originalID: the first free one in the sequence of model.RefundAttemptReference.
+//
+// Attempts are numbered in order and a later number is only taken when every
+// earlier attempt was rejected, which is final. A taken reference whose attempt
+// was not rejected means a refund is recorded or under way, so the transaction
+// is already refunded, even if the already-refunded check ran before that
+// attempt was recorded (for example after the refund lock was lost).
+//
+// This keeps the unique reference index the guarantee against a double refund:
+// two callers that both pass the already-refunded check either reach the same
+// free reference, and only one insert succeeds, or one of them finds the
+// other's attempt and stops. Two attempts that are not rejected can never hold
+// different references.
+func (l *Blnk) nextRefundReference(ctx context.Context, originalID string) (string, error) {
+	for attempt := 1; ; attempt++ {
+		reference := model.RefundAttemptReference(originalID, attempt)
+		used, rejected, err := l.datasource.RefundAttemptOutcome(ctx, reference)
+		if err != nil {
+			return "", fmt.Errorf("failed to check refund reference %s: %w", reference, err)
+		}
+		if !used {
+			return reference, nil
+		}
+		if !rejected {
+			return "", &errTransactionAlreadyRefunded{transactionID: originalID}
+		}
+	}
+}
+
+// queueRefund queues a prepared refund. The unique reference index is what
+// stops a second refund: a caller that raced another one to the same free
+// attempt reference is refused by it and told the transaction is already
+// refunded (see nextRefundReference).
+func (l *Blnk) queueRefund(ctx context.Context, refund *model.Transaction, originalID string) (*model.Transaction, error) {
+	queued, err := l.QueueTransaction(ctx, refund)
+	if err != nil {
+		if IsDuplicateReferenceError(err) {
+			return nil, &errTransactionAlreadyRefunded{transactionID: originalID}
+		}
+		return nil, fmt.Errorf("failed to queue refund transaction %s: %w", refund.TransactionID, err)
+	}
+	return queued, nil
 }
 
 // errTransactionAlreadyRefunded marks a leg that was already reversed. Fan-out

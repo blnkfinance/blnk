@@ -31,6 +31,11 @@ import (
 // never starves the ticker; the next tick simply continues.
 const maxBatchesPerTick = 50
 
+// chainErrorLogInterval limits how often the same chainer failure is logged, so
+// a persistent problem (for example a database that has not been migrated yet)
+// shows up in the logs without filling them every poll tick.
+const chainErrorLogInterval = 5 * time.Minute
+
 // ChainProcessor seals transactions into the tamper-evident hash chain off the
 // hot path. It polls for unchained rows and links them in a single DB
 // transaction per batch — modeled on LineageOutboxProcessor.
@@ -43,6 +48,11 @@ type ChainProcessor struct {
 	wg            sync.WaitGroup
 	running       bool
 	mu            sync.Mutex
+
+	// lastErrLog and suppressedErrs throttle repeated failure logs. They are only
+	// touched from the processor loop.
+	lastErrLog     time.Time
+	suppressedErrs int
 }
 
 // NewChainProcessor builds a ChainProcessor from the HashChain config (with safe
@@ -68,6 +78,22 @@ func NewChainProcessor(blnk *Blnk) *ChainProcessor {
 		trailingDelay: trailingDelay,
 		stopCh:        make(chan struct{}),
 	}
+}
+
+// StartHashChainIfEnabled starts the hash-chain processor unless the chain has
+// been turned off in config (transaction.hash_chain.enabled=false or
+// BLNK_TRANSACTION_HASHCHAIN_ENABLED=false). It returns nil when the chain is
+// off. The caller stops the returned processor on shutdown.
+func StartHashChainIfEnabled(ctx context.Context, blnk *Blnk) *ChainProcessor {
+	hc := blnk.Config().Transaction.HashChain
+	if !hc.Enabled {
+		logrus.Info("Hash chain is off (transaction.hash_chain.enabled is false)")
+		return nil
+	}
+	p := NewChainProcessor(blnk)
+	p.Start(ctx)
+	logrus.Info("Hash chain is on; set BLNK_TRANSACTION_HASHCHAIN_ENABLED=false to turn it off")
+	return p
 }
 
 // Start launches the background chainer loop.
@@ -133,7 +159,7 @@ func (p *ChainProcessor) processTick(ctx context.Context) {
 	for i := 0; i < maxBatchesPerTick; i++ {
 		n, err := p.blnk.datasource.ChainPendingTransactions(ctx, cutoff, p.batchSize)
 		if err != nil {
-			logrus.WithError(err).Error("hash-chain: failed to seal batch")
+			p.logSealError(err)
 			break
 		}
 		if n < p.batchSize {
@@ -141,6 +167,22 @@ func (p *ChainProcessor) processTick(ctx context.Context) {
 		}
 	}
 	p.recordMetrics(ctx, cutoff)
+}
+
+// logSealError logs a failed batch at most once per chainErrorLogInterval,
+// noting how many repeats were left out.
+func (p *ChainProcessor) logSealError(err error) {
+	if !p.lastErrLog.IsZero() && time.Since(p.lastErrLog) < chainErrorLogInterval {
+		p.suppressedErrs++
+		return
+	}
+	entry := logrus.WithError(err)
+	if p.suppressedErrs > 0 {
+		entry = entry.WithField("repeats_since_last_log", p.suppressedErrs)
+	}
+	entry.Error("hash-chain: failed to seal batch")
+	p.lastErrLog = time.Now()
+	p.suppressedErrs = 0
 }
 
 func (p *ChainProcessor) recordMetrics(ctx context.Context, cutoff time.Time) {
@@ -151,6 +193,18 @@ func (p *ChainProcessor) recordMetrics(ctx context.Context, cutoff time.Time) {
 	if backlog, err := p.blnk.datasource.CountUnchainedTransactions(ctx, cutoff); err == nil {
 		metrics.ChainBacklog.Record(ctx, backlog)
 	}
+}
+
+// ChainBacklog returns how many transactions are not yet sealed into the chain
+// (capped, see database.ChainBacklogCountCap). Rows younger than the trailing
+// delay are not counted. verify-chain uses it to say that older history is still
+// being sealed, which is not a break in the chain.
+func (l *Blnk) ChainBacklog(ctx context.Context) (int64, error) {
+	delay := l.Config().Transaction.HashChain.TrailingDelay
+	if delay <= 0 {
+		delay = 30 * time.Second
+	}
+	return l.datasource.CountUnchainedTransactions(ctx, time.Now().UTC().Add(-delay))
 }
 
 // ChainVerifyResult is the outcome of replaying the chain from genesis.

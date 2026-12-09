@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
@@ -28,9 +29,23 @@ func priorShadowCommitBlocked(entry model.LineageOutbox, parentID string) error 
 	return fmt.Errorf("%w for %s", errPriorShadowCommitPending, parentID)
 }
 
+// errShadowSettlementBusy means another worker held a parent's settlement lock
+// for the whole wait. It says nothing about the work itself, so it is not a
+// failed attempt: whoever holds the lock is doing or finishing the same work.
+var errShadowSettlementBusy = errors.New("shadow settlement is held by another worker")
+
+// shadowSettlementLockWait is how long a settlement waits for another worker
+// that is settling the same parent. A settlement takes milliseconds, so waiting
+// lets the caller return with the shadows settled instead of leaving the work
+// to a later retry.
+var shadowSettlementLockWait = 5 * time.Second
+
 func (l *Blnk) lockShadowSettlement(ctx context.Context, parentID string) (*redlock.Locker, error) {
 	locker := redlock.NewLocker(l.redis, "shadow-settlement:"+parentID, model.GenerateUUIDWithSuffix("loc"))
-	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {
+	if err := locker.WaitLock(ctx, l.Config().Transaction.LockDuration, shadowSettlementLockWait); err != nil {
+		if errors.Is(err, redlock.ErrLockWaitTimeout) {
+			err = fmt.Errorf("%w: %w", errShadowSettlementBusy, err)
+		}
 		return nil, fmt.Errorf("failed to acquire shadow settlement lock: %w", err)
 	}
 	return locker, nil
