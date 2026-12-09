@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/blnkfinance/blnk/database"
 	"github.com/blnkfinance/blnk/database/mocks"
@@ -88,9 +89,25 @@ func TestShadowSettlementLockAndCompletionBoundaries(t *testing.T) {
 	t.Run("busy parent does not read or move shadows", func(t *testing.T) {
 		b, ds, server := newSettlementMock(t)
 		require.NoError(t, server.Set("shadow-settlement:hold", "other-worker"))
+		wait := shadowSettlementLockWait
+		shadowSettlementLockWait = 50 * time.Millisecond
+		t.Cleanup(func() { shadowSettlementLockWait = wait })
 		_, err := b.runShadowCommit(context.Background(), "hold", "commit", big.NewInt(40), nil)
-		require.ErrorIs(t, err, redlock.ErrLockHeld)
+		require.ErrorIs(t, err, errShadowSettlementBusy)
+		require.ErrorIs(t, err, redlock.ErrLockWaitTimeout)
 		require.Empty(t, ds.Calls)
+	})
+	t.Run("waits for the worker that holds the parent and finds the work done", func(t *testing.T) {
+		b, ds, server := newSettlementMock(t)
+		require.NoError(t, server.Set("shadow-settlement:hold", "other-worker"))
+		ds.On("GetOutboxByTransactionID", mock.Anything, "hold_commit_shadow_commit").Return(&model.LineageOutbox{Status: model.OutboxStatusCompleted}, nil).Once()
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			server.Del("shadow-settlement:hold")
+		}()
+		_, err := b.runShadowCommit(context.Background(), "hold", "commit", big.NewInt(40), nil)
+		require.NoError(t, err)
+		ds.AssertExpectations(t)
 	})
 	t.Run("completed plan ignores stale delivery", func(t *testing.T) {
 		b, ds, server := newSettlementMock(t)
