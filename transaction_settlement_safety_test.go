@@ -209,3 +209,63 @@ func TestSettlementWriteFailureCanRetryWithoutLosingFunds(t *testing.T) {
 		})
 	}
 }
+
+func TestQueuedCommitValidatesMovementBeforePostingAndOnReplay(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	source, destination := newBalancePair(t, ds)
+	hold, err := b.QueueTransaction(ctx, &model.Transaction{
+		Source: source.BalanceID, Destination: destination.BalanceID, Reference: model.GenerateUUIDWithSuffix("hold"),
+		Amount: 60, Precision: 100, Currency: "USD", AllowOverdraft: true, Inflight: true, SkipQueue: true,
+	})
+	require.NoError(t, err)
+	queued, err := b.CommitInflightTransactionWithQueue(ctx, hold.TransactionID, big.NewInt(2000))
+	require.NoError(t, err)
+	payload, err := b.queue.GetTransactionFromQueue(queued.TransactionID)
+	require.NoError(t, err)
+	require.NotNil(t, payload)
+
+	posted, err := b.ProcessQueuedTransaction(ctx, payload, false)
+	require.NoError(t, err)
+	require.Equal(t, queued.TransactionID, posted.TransactionID)
+	for _, phase := range []string{"replay", "first delivery"} {
+		for _, tc := range []struct {
+			name   string
+			change func(*model.Transaction)
+		}{
+			{"wrong source", func(tx *model.Transaction) { tx.Source = destination.BalanceID }},
+			{"wrong destination", func(tx *model.Transaction) { tx.Destination = source.BalanceID }},
+			{"wrong currency", func(tx *model.Transaction) { tx.Currency = "EUR" }},
+			{"wrong precision", func(tx *model.Transaction) { tx.Precision = 10 }},
+			{"inflight flag", func(tx *model.Transaction) { tx.Inflight = true }},
+			{"missing amount", func(tx *model.Transaction) { tx.PreciseAmount = nil }},
+			{"zero amount", func(tx *model.Transaction) { tx.PreciseAmount = big.NewInt(0) }},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				changed := payload.Clone()
+				if phase == "first delivery" {
+					changed.Reference = model.GenerateUUIDWithSuffix("new_commit")
+					changed.TransactionID = model.GenerateUUIDWithSuffix("txn")
+				}
+				tc.change(changed)
+				result, err := b.ProcessQueuedTransaction(ctx, changed, false)
+				require.Error(t, err)
+				require.Nil(t, result)
+			})
+		}
+	}
+	replayed, err := b.ProcessQueuedTransaction(ctx, payload, false)
+	require.NoError(t, err)
+	require.Equal(t, queued.TransactionID, replayed.TransactionID)
+	rest, err := b.VoidInflightTransaction(ctx, hold.TransactionID)
+	require.NoError(t, err)
+	require.Equal(t, "4000", rest.PreciseAmount.String())
+	for _, id := range []string{source.BalanceID, destination.BalanceID} {
+		balance, err := ds.GetBalanceByIDLite(id)
+		require.NoError(t, err)
+		require.Zero(t, balance.InflightDebitBalance.Sign())
+		require.Zero(t, balance.InflightCreditBalance.Sign())
+	}
+	require.Equal(t, "-2000", balanceOf(t, ds, source.BalanceID))
+	require.Equal(t, "2000", balanceOf(t, ds, destination.BalanceID))
+}
