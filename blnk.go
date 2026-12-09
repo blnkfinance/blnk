@@ -64,6 +64,7 @@ type Blnk struct {
 	queuedSaveSem    *semaphore.Weighted
 	queuedSaves      *queuedSaveBatcher
 	indicatorCreates *indicatorCreateBatcher
+	referenceLookups *referenceLookupBatcher
 	acceptBalances   acceptBalanceCache
 }
 

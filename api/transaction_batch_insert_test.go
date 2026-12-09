@@ -134,3 +134,24 @@ func TestCreateIndicatorBalancesIfAbsent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, first[existing].BalanceID, again.BalanceID)
 }
+
+type referenceBatchLookup interface {
+	TransactionIDsByReference(ctx context.Context, references []string) (map[string]string, error)
+}
+
+func TestTransactionIDsByReference(t *testing.T) {
+	_, b, err := setupRouter()
+	require.NoError(t, err)
+	src, dst := newDryRunFixture(t, b)
+	recorder := b.GetDataSource().(transactionBatchRecorder)
+	lookup, ok := b.GetDataSource().(referenceBatchLookup)
+	require.True(t, ok)
+
+	row := queuedRow(model.GenerateUUIDWithSuffix("lookup-known"), src, dst)
+	require.NoError(t, recorder.RecordTransactions(t.Context(), []*model.Transaction{row})[0])
+	missing := model.GenerateUUIDWithSuffix("lookup-missing")
+
+	ids, err := lookup.TransactionIDsByReference(t.Context(), []string{row.Reference, missing})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{row.Reference: row.TransactionID}, ids)
+}

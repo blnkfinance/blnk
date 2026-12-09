@@ -181,12 +181,22 @@ func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transac
 		return err
 	}
 
+	// The save slot covers the database work only. The enqueue below runs
+	// after the row is committed and does not hold a slot, so a slow Redis
+	// round trip does not keep other requests from saving.
 	saveSlots := l.queuedSaveSemaphore()
 	if err := saveSlots.Acquire(ctx, 1); err != nil {
 		span.RecordError(err)
 		return err
 	}
-	defer saveSlots.Release(1)
+	slotHeld := true
+	releaseSlot := func() {
+		if slotHeld {
+			slotHeld = false
+			saveSlots.Release(1)
+		}
+	}
+	defer releaseSlot()
 
 	// A client disconnect must not cancel the enqueue once the row is saved.
 	ctx = context.WithoutCancel(ctx)
@@ -208,6 +218,8 @@ func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transac
 			logrus.WithError(err).Error("failed to register queued atomic batch item")
 		}
 	}
+
+	releaseSlot()
 
 	if _, ok := queuedAtomicBatchID(queued); ok && batch != nil && queued.ScheduledFor.IsZero() {
 		batch.Transactions = append(batch.Transactions, queueTransactions...)

@@ -71,7 +71,7 @@ func TestQueuedSaveBatcherGroupsConcurrentSaves(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[0] = b.save(rec, &model.Transaction{Reference: "ref-0"})
+		errs[0] = b.save(context.Background(), rec, &model.Transaction{Reference: "ref-0"})
 	}()
 	require.Eventually(t, func() bool {
 		rec.mu.Lock()
@@ -84,7 +84,7 @@ func TestQueuedSaveBatcherGroupsConcurrentSaves(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = b.save(rec, &model.Transaction{Reference: fmt.Sprintf("ref-%d", i)})
+			errs[i] = b.save(context.Background(), rec, &model.Transaction{Reference: fmt.Sprintf("ref-%d", i)})
 		}(i)
 	}
 	require.Eventually(t, func() bool {
@@ -118,7 +118,7 @@ func TestQueuedSaveBatcherCapsBatchSize(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			assert.NoError(t, b.save(rec, &model.Transaction{Reference: fmt.Sprintf("r%d", i)}))
+			assert.NoError(t, b.save(context.Background(), rec, &model.Transaction{Reference: fmt.Sprintf("r%d", i)}))
 		}(i)
 	}
 	require.Eventually(t, func() bool {
@@ -222,7 +222,7 @@ func TestIndicatorCreateBatcherGroupsAndIsolatesFailures(t *testing.T) {
 	}
 	first := make(chan result, 1)
 	go func() {
-		c, err := b.create(creator, []database.IndicatorKey{{Indicator: "@first", Currency: "USD"}})
+		c, err := b.create(context.Background(), creator, []database.IndicatorKey{{Indicator: "@first", Currency: "USD"}})
 		first <- result{c, err}
 	}()
 	require.Eventually(t, func() bool {
@@ -238,7 +238,7 @@ func TestIndicatorCreateBatcherGroupsAndIsolatesFailures(t *testing.T) {
 		wg.Add(1)
 		go func(i int, name string) {
 			defer wg.Done()
-			c, err := b.create(creator, []database.IndicatorKey{{Indicator: name, Currency: "USD"}, {Indicator: name + "-dst", Currency: "USD"}})
+			c, err := b.create(context.Background(), creator, []database.IndicatorKey{{Indicator: name, Currency: "USD"}, {Indicator: name + "-dst", Currency: "USD"}})
 			results[i] = result{c, err}
 		}(i, name)
 	}
@@ -267,4 +267,237 @@ func TestIndicatorCreateBatcherGroupsAndIsolatesFailures(t *testing.T) {
 	// it (which fails on @bad), then one call each for the retry.
 	require.Len(t, creator.calls, 2+len(names))
 	assert.Len(t, creator.calls[1], 2*len(names))
+}
+
+type fakeReferenceLookup struct {
+	mu      sync.Mutex
+	calls   [][]string
+	release chan struct{}
+	known   map[string]string
+}
+
+func (f *fakeReferenceLookup) TransactionIDsByReference(_ context.Context, refs []string) (map[string]string, error) {
+	f.mu.Lock()
+	first := len(f.calls) == 0
+	f.calls = append(f.calls, refs)
+	f.mu.Unlock()
+	if first && f.release != nil {
+		<-f.release
+	}
+	out := map[string]string{}
+	for _, r := range refs {
+		if id, ok := f.known[r]; ok {
+			out[r] = id
+		}
+	}
+	return out, nil
+}
+
+// Lookups that wait behind a running one share the next query, and a
+// reference asked twice in that batch is looked up once.
+func TestReferenceLookupBatcherGroupsAndDedupes(t *testing.T) {
+	src := &fakeReferenceLookup{release: make(chan struct{}), known: map[string]string{"ref-known": "txn_1"}}
+	b := &referenceLookupBatcher{maxBatch: 50, maxFlushers: 1}
+	firstDone := make(chan struct{})
+	go func() {
+		_, _, _ = b.lookup(context.Background(), src, "ref-first")
+		close(firstDone)
+	}()
+	require.Eventually(t, func() bool {
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		return len(src.calls) == 1
+	}, time.Second, time.Millisecond)
+
+	refs := []string{"ref-known", "ref-new", "ref-known"}
+	type res struct {
+		id    string
+		found bool
+	}
+	got := make([]res, len(refs))
+	var wg sync.WaitGroup
+	for i, r := range refs {
+		wg.Add(1)
+		go func(i int, r string) {
+			defer wg.Done()
+			id, found, err := b.lookup(context.Background(), src, r)
+			require.NoError(t, err)
+			got[i] = res{id, found}
+		}(i, r)
+	}
+	require.Eventually(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.pending) == len(refs)
+	}, time.Second, time.Millisecond)
+	close(src.release)
+	wg.Wait()
+	<-firstDone
+
+	assert.Equal(t, res{"txn_1", true}, got[0])
+	assert.Equal(t, res{"", false}, got[1])
+	assert.Equal(t, res{"txn_1", true}, got[2])
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	require.Len(t, src.calls, 2)
+	assert.ElementsMatch(t, []string{"ref-known", "ref-new"}, src.calls[1])
+}
+
+// One entry backs both maps; forgetting a balance drops every indicator key
+// that points at it and leaves other balances alone.
+func TestAcceptBalanceCacheForgetUsesReverseIndex(t *testing.T) {
+	var c acceptBalanceCache
+	c.put("@alice", &model.Balance{BalanceID: "bln_1", Indicator: "@alice", Currency: "USD"})
+	c.put("bln_1", &model.Balance{BalanceID: "bln_1", Indicator: "@alice", Currency: "USD"})
+	c.put("@bob", &model.Balance{BalanceID: "bln_2", Indicator: "@bob", Currency: "USD"})
+	assert.Same(t, c.byID["bln_1"], c.byIndicator[acceptIndicatorKey("@alice", "USD")])
+	assert.Len(t, c.byID["bln_1"].indicatorKeys, 1)
+
+	// The indicator now points at a new balance: the old entry lets go of it.
+	c.put("@alice", &model.Balance{BalanceID: "bln_3", Indicator: "@alice", Currency: "USD"})
+	assert.Empty(t, c.byID["bln_1"].indicatorKeys)
+	c.forget("bln_1")
+	got, ok := c.get("@alice", "USD")
+	require.True(t, ok)
+	assert.Equal(t, "bln_3", got.BalanceID)
+
+	c.forget("bln_3")
+	_, ok = c.get("@alice", "USD")
+	assert.False(t, ok)
+	_, ok = c.get("@bob", "USD")
+	assert.True(t, ok)
+}
+
+// A save whose ctx ends while its row still waits in pending is withdrawn:
+// it gets ctx's error and the row is never written.
+func TestQueuedSaveBatcherCancelBeforePickWithdrawsRow(t *testing.T) {
+	rec := &fakeBatchRecorder{release: make(chan struct{})}
+	b := &queuedSaveBatcher{maxBatch: 50, maxFlushers: 1}
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- b.save(context.Background(), rec, &model.Transaction{Reference: "ref-first"}) }()
+	require.Eventually(t, func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return len(rec.batches) == 1
+	}, time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.save(ctx, rec, &model.Transaction{Reference: "ref-cancelled"}) }()
+	require.Eventually(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.pending) == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled save did not return")
+	}
+	b.mu.Lock()
+	assert.Empty(t, b.pending, "the cancelled row is taken out of pending")
+	b.mu.Unlock()
+
+	close(rec.release)
+	require.NoError(t, <-firstDone)
+	time.Sleep(20 * time.Millisecond)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.Equal(t, [][]string{{"ref-first"}}, rec.batches, "the withdrawn row is never written")
+}
+
+// A save whose ctx ends after a flush took its row waits for that flush and
+// reports its outcome: the row may commit, so the caller must not be told it
+// failed.
+func TestQueuedSaveBatcherCancelAfterPickWaitsForOutcome(t *testing.T) {
+	rec := &fakeBatchRecorder{release: make(chan struct{})}
+	b := &queuedSaveBatcher{maxBatch: 50, maxFlushers: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.save(ctx, rec, &model.Transaction{Reference: "ref-inflight"}) }()
+	require.Eventually(t, func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return len(rec.batches) == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("save returned %v before its flush finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(rec.release)
+	select {
+	case err := <-done:
+		assert.NoError(t, err, "the committed row is reported as saved")
+	case <-time.After(time.Second):
+		t.Fatal("save did not return after its flush")
+	}
+}
+
+func TestIndicatorCreateBatcherHonoursCtx(t *testing.T) {
+	t.Run("withdrawn before pick", func(t *testing.T) {
+		creator := &fakeIndicatorCreator{release: make(chan struct{})}
+		b := &indicatorCreateBatcher{maxBatch: 50, maxFlushers: 1}
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := b.create(context.Background(), creator, []database.IndicatorKey{{Indicator: "@first", Currency: "USD"}})
+			firstDone <- err
+		}()
+		require.Eventually(t, func() bool {
+			creator.mu.Lock()
+			defer creator.mu.Unlock()
+			return len(creator.calls) == 1
+		}, time.Second, time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.create(ctx, creator, []database.IndicatorKey{{Indicator: "@cancelled", Currency: "USD"}})
+			done <- err
+		}()
+		require.Eventually(t, func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return len(b.pending) == 1
+		}, time.Second, time.Millisecond)
+		cancel()
+		assert.ErrorIs(t, <-done, context.Canceled)
+		close(creator.release)
+		require.NoError(t, <-firstDone)
+		time.Sleep(20 * time.Millisecond)
+		creator.mu.Lock()
+		defer creator.mu.Unlock()
+		assert.Len(t, creator.calls, 1, "the withdrawn keys are never created")
+	})
+	t.Run("in flight waits", func(t *testing.T) {
+		creator := &fakeIndicatorCreator{release: make(chan struct{})}
+		b := &indicatorCreateBatcher{maxBatch: 50, maxFlushers: 1}
+		ctx, cancel := context.WithCancel(context.Background())
+		type out struct {
+			created map[database.IndicatorKey]*model.Balance
+			err     error
+		}
+		done := make(chan out, 1)
+		go func() {
+			c, err := b.create(ctx, creator, []database.IndicatorKey{{Indicator: "@inflight", Currency: "USD"}})
+			done <- out{c, err}
+		}()
+		require.Eventually(t, func() bool {
+			creator.mu.Lock()
+			defer creator.mu.Unlock()
+			return len(creator.calls) == 1
+		}, time.Second, time.Millisecond)
+		cancel()
+		select {
+		case o := <-done:
+			t.Fatalf("create returned %v before its flush finished", o.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(creator.release)
+		o := <-done
+		require.NoError(t, o.err)
+		assert.Contains(t, o.created, database.IndicatorKey{Indicator: "@inflight", Currency: "USD"})
+	})
 }

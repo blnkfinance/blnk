@@ -398,6 +398,25 @@ func referenceOwnerDifference(parent string, meta map[string]interface{}, inBulk
 
 // storedTransactionByRef returns the full stored transaction for reference.
 func (l *Blnk) storedTransactionByRef(ctx context.Context, reference string) (*model.Transaction, bool, error) {
+	// Concurrent lookups share one query. Most references are new, so this is
+	// usually the only read.
+	id, found, ok, err := l.batchedReferenceLookup(ctx, reference)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok {
+		if !found {
+			return nil, false, nil
+		}
+		stored, err := l.datasource.GetTransaction(ctx, id)
+		if err == nil {
+			return stored, true, nil
+		}
+		if !isTransactionLookupNotFound(err, "") {
+			return nil, false, err
+		}
+		// The row went away between the two reads; look it up again below.
+	}
 	byRef, err := l.datasource.GetTransactionByRef(ctx, reference)
 	if err != nil {
 		if isTransactionLookupNotFound(err, "") {
