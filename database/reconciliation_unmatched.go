@@ -3,14 +3,16 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
 )
 
-// ListUnmatchedExternal reads a page and validates the run in the same snapshot.
-// The run's persisted classification stays independent of later ledger changes.
+const reconciliationUploadLockKey = "hashtextextended('blnk.reconciliation.upload:' || $1, 0)"
+
+// ListUnmatchedExternal reads the validation marker and page in the same snapshot.
 func (d Datasource) ListUnmatchedExternal(ctx context.Context, id string, after int64, limit int) ([]model.UnmatchedExternalTransaction, error) {
 	tx, err := d.Conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
@@ -21,11 +23,10 @@ func (d Datasource) ListUnmatchedExternal(ctx context.Context, id string, after 
 	var uploadID, status string
 	var strategy, validation sql.NullString
 	var dryRun sql.NullBool
-	var matched, unmatched int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT upload_id, status, strategy, is_dry_run, matched_transactions, unmatched_transactions, result_validation
+		SELECT upload_id, status, strategy, is_dry_run, result_validation
 		FROM blnk.reconciliations WHERE reconciliation_id = $1`, id).
-		Scan(&uploadID, &status, &strategy, &dryRun, &matched, &unmatched, &validation)
+		Scan(&uploadID, &status, &strategy, &dryRun, &validation)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, apierror.NewAPIError(apierror.ErrReconNotFound, "Reconciliation not found", nil)
@@ -41,21 +42,14 @@ func (d Datasource) ListUnmatchedExternal(ctx context.Context, id string, after 
 		return nil, apierror.NewAPIError(apierror.ErrReconNotCompleted, "Reconciliation did not complete successfully", nil)
 	}
 
-	// Runs completed before the validation marker was added keep their original
-	// read-time audit. Newly completed runs publish an immutable result.
-	if !validation.Valid {
-		var err error
-		validation.String, err = validateReconciliationResults(ctx, tx, id, uploadID, matched, unmatched)
-		if err != nil {
-			return nil, err
-		}
-	}
 	switch validation.String {
 	case "valid":
 	case "empty":
 		return nil, apierror.NewAPIError(apierror.ErrReconDetailsUnavailable, "No stored input records for this reconciliation upload", nil)
+	case "inconsistent":
+		return nil, apierror.NewAPIError(apierror.ErrReconResultsInconsistent, "Stored results do not agree with the reconciliation upload. Start a new reconciliation to regenerate the results", nil)
 	default:
-		return nil, apierror.NewAPIError(apierror.ErrReconResultsInconsistent, "Stored results do not agree with the reconciliation upload", nil)
+		return nil, apierror.NewAPIError(apierror.ErrReconDetailsUnavailable, "Result details have not been validated for this reconciliation", nil)
 	}
 	if after != 0 {
 		var exists bool
@@ -88,13 +82,53 @@ func (d Datasource) ListUnmatchedExternal(ctx context.Context, id string, after 
 		if err := rows.Scan(&item.RowID, &id, &reference, &amount, &currency); err != nil {
 			return nil, err
 		}
-		if !id.Valid {
-			return nil, apierror.NewAPIError(apierror.ErrReconResultsInconsistent, "Stored results do not agree with the reconciliation upload", nil)
+		if !id.Valid || !amount.Valid || !json.Valid([]byte(amount.String)) {
+			return nil, apierror.NewAPIError(apierror.ErrReconResultsInconsistent, "Stored results cannot be read. Start a new reconciliation to regenerate the results", nil)
 		}
-		item.ID, item.Reference, item.Amount, item.Currency = id.String, reference.String, amount.String, currency.String
+		item.ID, item.Reference, item.Amount, item.Currency = id.String, reference.String, json.Number(amount.String), currency.String
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+// checkReconciliationResultWrite holds the same run rows that finalization locks
+// exclusively. Check and write must use the same transaction.
+func checkReconciliationResultWrite(ctx context.Context, tx *sql.Tx, id string) error {
+	var finalized bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(bool_or(result_validation = 'valid'), false)
+		FROM (
+			SELECT result_validation FROM blnk.reconciliations
+			WHERE reconciliation_id = $1 ORDER BY id FOR SHARE
+		) AS runs`, id).Scan(&finalized)
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check reconciliation result state", err)
+	}
+	if finalized {
+		return apierror.NewAPIError(apierror.ErrGenConflict, "Cannot change validated reconciliation results", nil)
+	}
+	return nil
+}
+
+// checkReconciliationUploadWrite serializes upload writes with finalization.
+// Read the marker in a separate statement so it sees the finalizer's commit
+// even when acquiring the shared lock had to wait.
+func checkReconciliationUploadWrite(ctx context.Context, tx *sql.Tx, uploadID string) error {
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared("+reconciliationUploadLockKey+")", uploadID); err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to lock reconciliation upload", err)
+	}
+	var finalized bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM blnk.reconciliations WHERE upload_id = $1 AND result_validation = 'valid'
+		)`, uploadID).Scan(&finalized)
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check reconciliation upload state", err)
+	}
+	if finalized {
+		return apierror.NewAPIError(apierror.ErrGenConflict, "Cannot change an upload with validated reconciliation results", nil)
+	}
+	return nil
 }
 
 // CompleteReconciliationResults atomically publishes the summary and the audit.
@@ -111,7 +145,7 @@ func (d Datasource) CompleteReconciliationResults(ctx context.Context, id string
 	if err := tx.QueryRowContext(ctx, `SELECT upload_id FROM blnk.reconciliations WHERE reconciliation_id = $1`, id).Scan(&uploadID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('blnk.reconciliation.upload:' || $1, 0))`, uploadID); err != nil {
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock("+reconciliationUploadLockKey+")", uploadID); err != nil {
 		return err
 	}
 	var rowID int64

@@ -238,6 +238,7 @@ func TestRecordMatches_Success(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 
 	for _, match := range matches {
 		mock.ExpectExec("INSERT INTO blnk.matches").
@@ -249,6 +250,7 @@ func TestRecordMatches_Success(t *testing.T) {
 
 	err = ds.RecordMatches(ctx, "rec123", matches)
 	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordMatches_Fail(t *testing.T) {
@@ -270,6 +272,7 @@ func TestRecordMatches_Fail(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.matches").
 		WithArgs(matches[0].ExternalTransactionID, matches[0].InternalTransactionID, matches[0].ReconciliationID, matches[0].Amount, matches[0].Date).
 		WillReturnError(fmt.Errorf("failed to insert match"))
@@ -278,6 +281,7 @@ func TestRecordMatches_Fail(t *testing.T) {
 	err = ds.RecordMatches(ctx, "rec123", matches)
 	assert.Error(t, err)
 	assert.Equal(t, apierror.ErrInternalServer, err.(apierror.APIError).Code)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestGetReconciliationsByUploadID_Success(t *testing.T) {
@@ -352,6 +356,7 @@ func TestRecordUnmatched_Success(t *testing.T) {
 	externalIDs := []string{"ext1", "ext2", "ext3"}
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 	for _, extID := range externalIDs {
 		mock.ExpectExec("INSERT INTO blnk.unmatched").
 			WithArgs(extID, "rec123", sqlmock.AnyArg()).
@@ -361,6 +366,7 @@ func TestRecordUnmatched_Success(t *testing.T) {
 
 	err = ds.RecordUnmatched(ctx, "rec123", externalIDs)
 	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordUnmatched_Error(t *testing.T) {
@@ -372,6 +378,7 @@ func TestRecordUnmatched_Error(t *testing.T) {
 	ctx := context.TODO()
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.unmatched").
 		WithArgs("ext1", "rec123", sqlmock.AnyArg()).
 		WillReturnError(fmt.Errorf("insert error"))
@@ -380,6 +387,7 @@ func TestRecordUnmatched_Error(t *testing.T) {
 	err = ds.RecordUnmatched(ctx, "rec123", []string{"ext1"})
 	assert.Error(t, err)
 	assert.Equal(t, apierror.ErrInternalServer, err.(apierror.APIError).Code)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordMatch_Success(t *testing.T) {
@@ -398,12 +406,17 @@ func TestRecordMatch_Success(t *testing.T) {
 		Date:                  time.Now(),
 	}
 
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.matches").
 		WithArgs(match.ExternalTransactionID, match.InternalTransactionID, match.ReconciliationID, match.Amount, match.Date).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
+	mock.ExpectCommit()
+
 	err = ds.RecordMatch(ctx, match)
 	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordMatch_Error(t *testing.T) {
@@ -422,13 +435,18 @@ func TestRecordMatch_Error(t *testing.T) {
 		Date:                  time.Now(),
 	}
 
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("rec123").WillReturnRows(sqlmock.NewRows([]string{"finalized"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.matches").
 		WithArgs(match.ExternalTransactionID, match.InternalTransactionID, match.ReconciliationID, match.Amount, match.Date).
 		WillReturnError(fmt.Errorf("insert error"))
 
+	mock.ExpectRollback()
+
 	err = ds.RecordMatch(ctx, match)
 	assert.Error(t, err)
 	assert.Equal(t, apierror.ErrInternalServer, err.(apierror.APIError).Code)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestGetMatchesByReconciliationID_Success(t *testing.T) {
@@ -490,12 +508,18 @@ func TestRecordExternalTransaction_Success(t *testing.T) {
 	}
 	uploadID := "upl123"
 
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock_shared").WithArgs(uploadID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(uploadID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.external_transactions").
 		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date, extTxn.Source, uploadID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
+	mock.ExpectCommit()
+
 	err = ds.RecordExternalTransaction(ctx, extTxn, uploadID)
 	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordExternalTransaction_Error(t *testing.T) {
@@ -517,13 +541,19 @@ func TestRecordExternalTransaction_Error(t *testing.T) {
 	}
 	uploadID := "upl123"
 
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock_shared").WithArgs(uploadID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(uploadID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.external_transactions").
 		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date, extTxn.Source, uploadID).
 		WillReturnError(fmt.Errorf("insert error"))
 
+	mock.ExpectRollback()
+
 	err = ds.RecordExternalTransaction(ctx, extTxn, uploadID)
 	assert.Error(t, err)
 	assert.Equal(t, apierror.ErrInternalServer, err.(apierror.APIError).Code)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRecordMatchingRule_Success(t *testing.T) {

@@ -231,7 +231,7 @@ var statusByCode = map[ErrorCode]int{
 	ErrReconDryRun:                 http.StatusConflict,
 	ErrReconUnsupportedStrategy:    http.StatusConflict,
 	ErrReconNotCompleted:           http.StatusConflict,
-	ErrReconResultsInconsistent:    http.StatusInternalServerError,
+	ErrReconResultsInconsistent:    http.StatusConflict,
 
 	ErrMetaEntityNotFound:    http.StatusNotFound,
 	ErrMetaUnsupportedEntity: http.StatusBadRequest,

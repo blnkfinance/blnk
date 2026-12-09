@@ -30,8 +30,12 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	})
 	cfg, err := config.Fetch()
 	require.NoError(t, err)
-	ds, err := database.NewDataSource(cfg)
+	// Other API tests may already have initialized the process-wide datasource
+	// with a different DSN. This integration test owns its connection pool.
+	db, err := database.ConnectDB(cfg.DataSource)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ds := &database.Datasource{Conn: db}
 	core, err := blnk.NewBlnk(ds)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = core.Close() })
@@ -73,25 +77,42 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 		}))
 		return "/reconciliation/" + id
 	}
-	path := addRun("one_to_one", "completed", false, 0, 2)
-	require.NoError(t, ds.RecordUnmatched(ctx, path[len("/reconciliation/"):], ids))
+	// Seed an exact NUMERIC value that cannot round-trip through a float64.
+	const exactAmount = "1234567890123456.123456789"
+	_, err = db.ExecContext(ctx, "UPDATE blnk.external_transactions SET amount = $2 WHERE id = $1", ids[0], exactAmount)
+	require.NoError(t, err)
+
+	path := addRun("one_to_one", "in_progress", false, 0, 0)
+	runID := path[len("/reconciliation/"):]
+	require.NoError(t, ds.RecordUnmatched(ctx, runID, ids))
+	require.NoError(t, ds.CompleteReconciliationResults(ctx, runID, 0, 2))
 	get(path+"/unmatched", "", http.StatusUnauthorized)
 	get(path+"/unmatched", wrongKey.Key, http.StatusForbidden)
-	get(path+"/unmatched?limit=101", readKey.Key, http.StatusBadRequest)
+	for _, limit := range []string{"0", "abc", "101"} {
+		t.Run("limit="+limit, func(t *testing.T) {
+			res := get(path+"/unmatched?limit="+limit, readKey.Key, http.StatusBadRequest)
+			require.Contains(t, res.Body.String(), "GEN_VALIDATION")
+		})
+	}
 	get("/reconciliation/recon_missing/unmatched", readKey.Key, http.StatusNotFound)
 	var page struct {
-		Items      []model.UnmatchedExternalTransaction
-		NextCursor string `json:"next_cursor"`
+		Items []struct {
+			ID     string          `json:"id"`
+			Amount json.RawMessage `json:"amount"`
+		}
+		NextCursor *string `json:"next_cursor"`
 	}
 	require.NoError(t, json.Unmarshal(get(path+"/unmatched?limit=1", readKey.Key, http.StatusOK).Body.Bytes(), &page))
 	require.Len(t, page.Items, 1)
 	require.Equal(t, ids[0], page.Items[0].ID)
-	require.Equal(t, "19.75", page.Items[0].Amount)
-	require.NotEmpty(t, page.NextCursor)
-	cursor := page.NextCursor
+	require.Equal(t, exactAmount, string(page.Items[0].Amount))
+	require.NotNil(t, page.NextCursor)
+	require.NotEmpty(t, *page.NextCursor)
+	cursor := *page.NextCursor
 	require.NoError(t, json.Unmarshal(get(path+"/unmatched?limit=1&cursor="+cursor, readKey.Key, http.StatusOK).Body.Bytes(), &page))
 	require.Len(t, page.Items, 1)
 	require.Equal(t, ids[1], page.Items[0].ID)
+	require.Nil(t, page.NextCursor)
 
 	clean := addRun("one_to_one", "in_progress", false, 2, 0)
 	duplicate := addRun("one_to_one", "in_progress", false, 2, 0)
@@ -120,8 +141,9 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	require.Zero(t, inconsistentSummary.UnmatchedTransactions)
 	require.NotNil(t, inconsistentSummary.CompletedAt)
 
-	invalidDetails := get(duplicate+"/unmatched", readKey.Key, http.StatusInternalServerError)
+	invalidDetails := get(duplicate+"/unmatched", readKey.Key, http.StatusConflict)
 	require.Contains(t, invalidDetails.Body.String(), "RECON_RESULTS_INCONSISTENT")
+	require.Contains(t, invalidDetails.Body.String(), "Start a new reconciliation")
 	require.NotContains(t, invalidDetails.Body.String(), `"items"`)
 
 	partial := addRun("one_to_one", "in_progress", false, 0, 0)
@@ -137,7 +159,10 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	t.Logf("finalized inconsistent details HTTP %d: %s", invalidDetails.Code, invalidDetails.Body.String())
 	t.Logf("partial details HTTP %d: %s", partialDetails.Code, partialDetails.Body.String())
 	t.Logf("verified zero details HTTP %d: %s", zeroDetails.Code, zeroDetails.Body.String())
-	get(clean+"/unmatched?cursor="+cursor, readKey.Key, http.StatusBadRequest)
+	t.Run("cursor from another run", func(t *testing.T) {
+		res := get(clean+"/unmatched?cursor="+cursor, readKey.Key, http.StatusBadRequest)
+		require.Contains(t, res.Body.String(), "Invalid reconciliation cursor")
+	})
 	historical := addRun("", "completed", false, 0, 0)
 	require.Contains(t, get(historical+"/unmatched", readKey.Key, http.StatusConflict).Body.String(), "RECON_DETAILS_UNAVAILABLE")
 	dry := addRun("one_to_one", "completed", true, 2, 0)

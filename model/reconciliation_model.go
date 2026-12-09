@@ -15,7 +15,10 @@ limitations under the License.
 */
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type Match struct {
 	ExternalTransactionID string
@@ -54,11 +57,11 @@ type ReconciliationProgress struct {
 }
 
 type UnmatchedExternalTransaction struct {
-	RowID     int64  `json:"-"`
-	ID        string `json:"id"`
-	Reference string `json:"reference"`
-	Amount    string `json:"amount"`
-	Currency  string `json:"currency"`
+	RowID     int64       `json:"-"`
+	ID        string      `json:"id"`
+	Reference string      `json:"reference"`
+	Amount    json.Number `json:"amount"`
+	Currency  string      `json:"currency"`
 }
 
 type ReconciliationResults struct {
