@@ -204,6 +204,16 @@ type TransactionConfig struct {
 	// request. Zero scales it with the batch size (30s plus 25ms per item).
 	AtomicRollbackTimeout time.Duration   `json:"atomic_rollback_timeout" envconfig:"BLNK_TRANSACTION_ATOMIC_ROLLBACK_TIMEOUT"`
 	HashChain             HashChainConfig `json:"hash_chain"`
+
+	// QueuedSaveConcurrency caps how many queued transactions are being saved
+	// at once before the API answers. Zero means 100.
+	QueuedSaveConcurrency int `json:"queued_save_concurrency" envconfig:"BLNK_TRANSACTION_QUEUED_SAVE_CONCURRENCY"`
+	// QueuedSaveBatchSize caps how many queued transactions are saved with
+	// one INSERT. Zero means 200; 1 saves each on its own.
+	QueuedSaveBatchSize int `json:"queued_save_batch_size" envconfig:"BLNK_TRANSACTION_QUEUED_SAVE_BATCH_SIZE"`
+	// QueuedSaveFlushers caps how many of those INSERTs run at once. Zero
+	// means 4.
+	QueuedSaveFlushers int `json:"queued_save_flushers" envconfig:"BLNK_TRANSACTION_QUEUED_SAVE_FLUSHERS"`
 }
 
 type ReconciliationConfig struct {
