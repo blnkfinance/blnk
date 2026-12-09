@@ -429,11 +429,10 @@ func serverCommands(b *blnkInstance) *cobra.Command {
 			lineageProcessor.Start(ctx)
 			defer lineageProcessor.Stop()
 
-			// Start the hash-chain processor when enabled. It seals transactions
-			// into a tamper-evident chain off the hot path.
-			if cfg.Transaction.HashChain.Enabled {
-				chainProcessor := blnk.NewChainProcessor(b.blnk)
-				chainProcessor.Start(ctx)
+			// Start the hash-chain processor. It is on by default and seals
+			// transactions into a tamper-evident chain off the hot path. Every
+			// instance may run it; they take turns on a database lock.
+			if chainProcessor := blnk.StartHashChainIfEnabled(ctx, b.blnk); chainProcessor != nil {
 				defer chainProcessor.Stop()
 			}
 
