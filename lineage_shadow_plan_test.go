@@ -45,8 +45,8 @@ func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 			cause := errors.New("plan write unavailable")
 			work := settlementShadowWork("hold", &model.Transaction{TransactionID: "commit", PreciseAmount: big.NewInt(40)}, model.LineageTypeShadowCommit, nil)
 			work.ID = 1
-			var entry *model.LineageOutbox = work
-			var pending []model.LineageOutbox = []model.LineageOutbox{*work}
+			entry := work
+			pending := []model.LineageOutbox{*work}
 			if legacy {
 				entry = nil
 				pending = nil

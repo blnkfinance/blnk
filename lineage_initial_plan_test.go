@@ -86,9 +86,10 @@ func TestInitialLineagePlanRetryPreservesExactMovements(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, shadows)
 			ref := releaseReference(hold.Reference, "p")
-			if kind == "credit" {
+			switch kind {
+			case "credit":
 				ref = fmt.Sprintf("%s_shadow_p", hold.Reference)
-			} else if kind == "transfer" {
+			case "transfer":
 				ref = receiveReference(hold.Reference, "p")
 			}
 			fault.reference.Store(ref)

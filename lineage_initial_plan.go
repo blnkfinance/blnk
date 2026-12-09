@@ -135,9 +135,10 @@ func (l *Blnk) prepareInitialLineagePlan(ctx context.Context, entry model.Lineag
 	}()
 	makeHold := func(kind, provider, from, to, amount, allocation string, mapping model.LineageMapping) initialLineageHold {
 		ref := releaseReference(txn.Reference, provider)
-		if kind == "credit" {
+		switch kind {
+		case "credit":
 			ref = fmt.Sprintf("%s_shadow_%s", txn.Reference, provider)
-		} else if kind == "receive" {
+		case "receive":
 			ref = receiveReference(txn.Reference, provider)
 		}
 		return initialLineageHold{shadowHoldRecord: shadowHoldRecord{Reference: ref, Source: from, Destination: to,
@@ -321,11 +322,12 @@ func (l *Blnk) executeInitialLineageHold(ctx context.Context, parent *model.Tran
 	amount, _ := new(big.Int).SetString(hold.Amount, 10)
 	metadata := map[string]interface{}{"_shadow_for": parent.TransactionID, "_provider": hold.Provider,
 		"_lineage_type": hold.Kind, "_main_balance": hold.Mapping.BalanceID}
-	if hold.Kind == "credit" {
+	switch hold.Kind {
+	case "credit":
 		metadata["_identity_id"] = hold.Mapping.IdentityID
-	} else if hold.Kind == "release" {
+	case "release":
 		metadata["_allocation"] = hold.Allocation
-	} else {
+	default:
 		metadata["_from_balance"] = parent.Source
 	}
 	shadow := &model.Transaction{Source: hold.Source, Destination: hold.Destination, PreciseAmount: amount,

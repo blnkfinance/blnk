@@ -102,7 +102,7 @@ func queuedWorkerChildIDs(t *testing.T, ds *database.Datasource, original *model
 	t.Helper()
 	rows, err := ds.Conn.QueryContext(context.Background(), "SELECT transaction_id FROM blnk.transactions WHERE parent_transaction = $1 ORDER BY transaction_id", original.TransactionID)
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { require.NoError(t, rows.Close()) }()
 	var ids []string
 	for rows.Next() {
 		var id string

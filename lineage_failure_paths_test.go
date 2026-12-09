@@ -125,15 +125,13 @@ func TestLineageOutboxShadowFailuresRemainRetryable(t *testing.T) {
 				}
 				err := b.ProcessLineageFromOutbox(context.Background(), entry)
 				require.Error(t, err)
-				if stage == "initial pending" {
+				switch stage {
+				case "initial pending":
 					require.ErrorContains(t, err, "pending")
-				} else if stage == "commit write" {
+				case "commit write", "void write":
 					require.ErrorContains(t, err, "shadow")
 					require.ErrorIs(t, err, cause)
-				} else if stage == "void write" {
-					require.ErrorContains(t, err, "shadow")
-					require.ErrorIs(t, err, cause)
-				} else {
+				default:
 					require.ErrorIs(t, err, cause)
 				}
 				ds.AssertExpectations(t)
