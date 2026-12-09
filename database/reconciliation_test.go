@@ -884,7 +884,7 @@ func TestGetExternalTransactionsPaginated_Success(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, amount, reference, currency, description, date, source
 		FROM blnk.external_transactions
 		WHERE upload_id = $1
-		ORDER BY date DESC
+		ORDER BY date DESC, id
 		LIMIT $2 OFFSET $3`)).
 		WithArgs(uploadID, 10, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "reference", "currency", "description", "date", "source"}).
@@ -911,7 +911,7 @@ func TestGetExternalTransactionsPaginated_QueryError(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, amount, reference, currency, description, date, source
 		FROM blnk.external_transactions
 		WHERE upload_id = $1
-		ORDER BY date DESC
+		ORDER BY date DESC, id
 		LIMIT $2 OFFSET $3`)).
 		WithArgs(uploadID, 10, int64(0)).
 		WillReturnError(sql.ErrConnDone)
@@ -938,7 +938,7 @@ func TestGetExternalTransactionsPaginated_EmptyResults(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, amount, reference, currency, description, date, source
 		FROM blnk.external_transactions
 		WHERE upload_id = $1
-		ORDER BY date DESC
+		ORDER BY date DESC, id
 		LIMIT $2 OFFSET $3`)).
 		WithArgs(uploadID, 10, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "reference", "currency", "description", "date", "source"}))

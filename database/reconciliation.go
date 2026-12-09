@@ -613,8 +613,8 @@ func (d Datasource) GetExternalTransactionsPaginated(ctx context.Context, upload
 	ctx, span := otel.Tracer("reconciliation.database").Start(ctx, "Fetching external transactions with pagination")
 	defer span.End()
 
-	// Create a cache key based on the pagination parameters
-	cacheKey := fmt.Sprintf("transactions:external:paginated:%d:%d", batchSize, offset)
+	// The key must include the upload, or one upload's page is served to another.
+	cacheKey := fmt.Sprintf("transactions:external:paginated:%s:%d:%d", uploadID, batchSize, offset)
 	var transactions []*model.ExternalTransaction
 
 	// Check if the data exists in the cache
@@ -628,7 +628,7 @@ func (d Datasource) GetExternalTransactionsPaginated(ctx context.Context, upload
 		SELECT id, amount, reference, currency, description, date, source
 		FROM blnk.external_transactions
 		WHERE upload_id = $1
-		ORDER BY date DESC
+		ORDER BY date DESC, id
 		LIMIT $2 OFFSET $3
 	`, uploadID, batchSize, offset)
 	if err != nil {

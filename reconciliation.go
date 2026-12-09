@@ -1104,13 +1104,16 @@ func (s *Blnk) findMatchingInternalTransactionWithClaims(ctx context.Context, ex
 			}
 		},
 	)
-	if err != nil && !errors.Is(err, context.Canceled) {
-		return err
-	}
-
 	matchMu.Lock()
 	matched := matchFound
 	matchMu.Unlock()
+
+	// Once a match is found we cancel the search, so the batch reader can return a
+	// wrapped cancellation error. That is not a failure: the external transaction
+	// matched, and it must not also be reported as unmatched.
+	if err != nil && !matched && !errors.Is(err, context.Canceled) {
+		return err
+	}
 
 	if !matched {
 		select {
