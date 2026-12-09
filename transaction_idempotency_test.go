@@ -150,7 +150,7 @@ func TestIdempotentReplay_SameTransfer(t *testing.T) {
 			ctx := context.Background()
 			reference := model.GenerateUUIDWithSuffix("idem")
 
-			first, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, skipQueue))
+			first, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, skipQueue), FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.False(t, replayed)
 			assert.Equal(t, wantStatus, first.Status)
@@ -160,7 +160,7 @@ func TestIdempotentReplay_SameTransfer(t *testing.T) {
 			retry := f.transfer(reference, skipQueue)
 			retry.Description = "retried"
 			retry.MetaData = map[string]interface{}{"note": "second"}
-			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, retry)
+			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, retry, FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.True(t, replayed)
 			assert.Equal(t, first.TransactionID, second.TransactionID)
@@ -180,10 +180,10 @@ func TestIdempotentReplay_SkipQueueRetryOfQueuedTransaction(t *testing.T) {
 	ctx := context.Background()
 	reference := model.GenerateUUIDWithSuffix("idem")
 
-	first, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, false))
+	first, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, false), FullIdempotencyAccess)
 	require.NoError(t, err)
 
-	second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true))
+	second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true), FullIdempotencyAccess)
 	require.NoError(t, err)
 	assert.True(t, replayed, "skip_queue is not part of the money movement")
 	assert.Equal(t, first.TransactionID, second.TransactionID)
@@ -202,17 +202,17 @@ func TestIdempotentReplay_IndicatorMatchesResolvedBalance(t *testing.T) {
 		txn.AllowOverdraft = true
 		return txn
 	}
-	first, _, err := f.blnk.QueueTransactionIdempotent(ctx, request())
+	first, _, err := f.blnk.QueueTransactionIdempotent(ctx, request(), FullIdempotencyAccess)
 	require.NoError(t, err)
 
-	second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, request())
+	second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, request(), FullIdempotencyAccess)
 	require.NoError(t, err)
 	assert.True(t, replayed)
 	assert.Equal(t, first.TransactionID, second.TransactionID)
 
 	other := request()
 	other.Source = "@idem_other_" + model.GenerateUUIDWithSuffix("ind")
-	_, _, err = f.blnk.QueueTransactionIdempotent(ctx, other)
+	_, _, err = f.blnk.QueueTransactionIdempotent(ctx, other, FullIdempotencyAccess)
 	requireIdempotencyConflict(t, err, "source")
 }
 
@@ -220,7 +220,7 @@ func TestIdempotencyConflict_DifferentMoneyMovement(t *testing.T) {
 	f := newIdempotencyFixture(t, nil)
 	ctx := context.Background()
 	reference := model.GenerateUUIDWithSuffix("idem")
-	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true))
+	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true), FullIdempotencyAccess)
 	require.NoError(t, err)
 	before := f.balance(t, f.dst.BalanceID)
 
@@ -246,7 +246,7 @@ func TestIdempotencyConflict_DifferentMoneyMovement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			retry := f.transfer(reference, true)
 			tc.change(retry)
-			_, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, retry)
+			_, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, retry, FullIdempotencyAccess)
 			assert.False(t, replayed)
 			requireIdempotencyConflict(t, err, tc.field)
 		})
@@ -258,7 +258,7 @@ func TestIdempotencyConflict_EngineDerivedReference(t *testing.T) {
 	f := newIdempotencyFixture(t, nil)
 	ctx := context.Background()
 	reference := model.GenerateUUIDWithSuffix("idem")
-	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, false))
+	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, false), FullIdempotencyAccess)
 	require.NoError(t, err)
 
 	// The queue copy takes <ref>_q once the worker books it. A client request
@@ -274,7 +274,7 @@ func TestIdempotencyConflict_EngineDerivedReference(t *testing.T) {
 	_, err = f.ds.RecordTransaction(ctx, child)
 	require.NoError(t, err)
 
-	_, _, err = f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference+"_q", true))
+	_, _, err = f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference+"_q", true), FullIdempotencyAccess)
 	requireIdempotencyConflict(t, err, "reference")
 }
 
@@ -301,7 +301,7 @@ func TestIdempotentReplay_ConcurrentDuplicates(t *testing.T) {
 				go func(i int) {
 					defer wg.Done()
 					<-start
-					txn, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, skipQueue))
+					txn, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, skipQueue), FullIdempotencyAccess)
 					errs[i], replays[i] = err, replayed
 					if txn != nil {
 						ids[i] = txn.TransactionID
@@ -345,11 +345,11 @@ func TestIdempotentReplay_InflightThenCommitAndVoidRetries(t *testing.T) {
 	for _, action := range []string{InflightActionCommit, InflightActionVoid} {
 		t.Run(action, func(t *testing.T) {
 			reference := model.GenerateUUIDWithSuffix("idem_hold")
-			first, _, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference))
+			first, _, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference), FullIdempotencyAccess)
 			require.NoError(t, err)
 			require.Equal(t, StatusInflight, first.Status)
 
-			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference))
+			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference), FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.True(t, replayed)
 			assert.Equal(t, first.TransactionID, second.TransactionID)
@@ -371,7 +371,7 @@ func TestIdempotentReplay_InflightThenCommitAndVoidRetries(t *testing.T) {
 
 			// Retrying the create after the hold is settled still replays the
 			// hold; it does not open a new one.
-			third, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference))
+			third, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, hold(reference), FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.True(t, replayed)
 			assert.Equal(t, first.TransactionID, third.TransactionID)
@@ -407,12 +407,12 @@ func TestIdempotentReplay_SplitTransaction(t *testing.T) {
 			require.NoError(t, err)
 			reference := model.GenerateUUIDWithSuffix("idem_split")
 
-			first, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.split(reference, skipQueue, other.BalanceID))
+			first, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.split(reference, skipQueue, other.BalanceID), FullIdempotencyAccess)
 			require.NoError(t, err)
 			require.False(t, replayed)
 			after := f.balance(t, f.dst.BalanceID)
 
-			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.split(reference, skipQueue, other.BalanceID))
+			second, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.split(reference, skipQueue, other.BalanceID), FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.True(t, replayed)
 			assert.Equal(t, first.TransactionID, second.TransactionID)
@@ -425,11 +425,11 @@ func TestIdempotentReplay_SplitTransaction(t *testing.T) {
 
 			changed := f.split(reference, skipQueue, other.BalanceID)
 			changed.Destinations[0].Distribution = "50%"
-			_, _, err = f.blnk.QueueTransactionIdempotent(ctx, changed)
+			_, _, err = f.blnk.QueueTransactionIdempotent(ctx, changed, FullIdempotencyAccess)
 			requireIdempotencyConflict(t, err, "legs[0].precise_amount", "legs[1].precise_amount")
 
 			plain := f.transfer(reference, skipQueue)
-			_, _, err = f.blnk.QueueTransactionIdempotent(ctx, plain)
+			_, _, err = f.blnk.QueueTransactionIdempotent(ctx, plain, FullIdempotencyAccess)
 			// The plain reference itself is unused, so a plain transfer is a
 			// new transaction, exactly as before.
 			require.NoError(t, err)
@@ -463,12 +463,12 @@ func TestIdempotentReplay_BulkRetry(t *testing.T) {
 			ctx := context.Background()
 			prefix := model.GenerateUUIDWithSuffix("idem_bulk")
 
-			first, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, skipQueue, false))
+			first, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, skipQueue, false), FullIdempotencyAccess)
 			require.NoError(t, err)
 			require.False(t, replayed)
 			after := f.balance(t, f.dst.BalanceID)
 
-			second, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, skipQueue, false))
+			second, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, skipQueue, false), FullIdempotencyAccess)
 			require.NoError(t, err)
 			assert.True(t, replayed)
 			assert.Equal(t, first.BatchID, second.BatchID)
@@ -478,13 +478,13 @@ func TestIdempotentReplay_BulkRetry(t *testing.T) {
 
 			changed := f.bulk(prefix, skipQueue, false)
 			changed.Transactions[1].Amount = 20
-			_, _, err = f.blnk.CreateBulkTransactionsIdempotent(ctx, changed)
+			_, _, err = f.blnk.CreateBulkTransactionsIdempotent(ctx, changed, FullIdempotencyAccess)
 			requireIdempotencyConflict(t, err, "transactions[1].precise_amount")
 
 			// A request that shares only some references is not a retry.
 			partial := f.bulk(prefix, skipQueue, false)
 			partial.Transactions[2].Reference = model.GenerateUUIDWithSuffix("idem_bulk_new")
-			_, _, err = f.blnk.CreateBulkTransactionsIdempotent(ctx, partial)
+			_, _, err = f.blnk.CreateBulkTransactionsIdempotent(ctx, partial, FullIdempotencyAccess)
 			requireIdempotencyConflict(t, err)
 		})
 	}
@@ -495,13 +495,13 @@ func TestIdempotentReplay_BulkAsyncRetry(t *testing.T) {
 	ctx := context.Background()
 	prefix := model.GenerateUUIDWithSuffix("idem_bulk_async")
 
-	first, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, true))
+	first, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, true), FullIdempotencyAccess)
 	require.NoError(t, err)
 	require.False(t, replayed)
 	assert.Equal(t, "processing", first.Status)
 
 	// Straight away: the claim points the retry at the running batch.
-	second, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, true))
+	second, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, true), FullIdempotencyAccess)
 	require.NoError(t, err)
 	assert.True(t, replayed)
 	assert.Equal(t, first.BatchID, second.BatchID)
@@ -511,7 +511,7 @@ func TestIdempotentReplay_BulkAsyncRetry(t *testing.T) {
 		_, err := f.ds.GetTransactionByRef(ctx, prefix+"_c")
 		return err == nil
 	}, 10*time.Second, 50*time.Millisecond)
-	third, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false))
+	third, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false), FullIdempotencyAccess)
 	require.NoError(t, err)
 	assert.True(t, replayed)
 	assert.Equal(t, first.BatchID, third.BatchID)
@@ -534,7 +534,7 @@ func TestIdempotentReplay_ConcurrentBulk(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			result, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false))
+			result, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false), FullIdempotencyAccess)
 			errs[i], replays[i] = err, replayed
 			if result != nil {
 				batches[i] = result.BatchID
@@ -564,9 +564,9 @@ func TestIdempotentReplay_Disabled(t *testing.T) {
 	ctx := context.Background()
 	reference := model.GenerateUUIDWithSuffix("idem_off")
 
-	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true))
+	_, _, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true), FullIdempotencyAccess)
 	require.NoError(t, err)
-	_, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true))
+	_, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, f.transfer(reference, true), FullIdempotencyAccess)
 	assert.False(t, replayed)
 	require.Error(t, err)
 	assert.True(t, IsDuplicateReferenceError(err), err.Error())
@@ -582,4 +582,63 @@ func TestIdempotentReplay_InternalCallersStayStrict(t *testing.T) {
 	_, err = f.blnk.QueueTransaction(ctx, f.transfer(reference, true))
 	require.Error(t, err)
 	assert.True(t, IsDuplicateReferenceError(err), "QueueTransaction itself keeps refusing a used reference")
+}
+
+func TestIdempotentReplay_OnlyForCallersThatMayReadTheOriginal(t *testing.T) {
+	f := newIdempotencyFixture(t, nil)
+	ctx := context.Background()
+	reference := model.GenerateUUIDWithSuffix("idem_owner")
+
+	owned := func() *model.Transaction {
+		txn := f.transfer(reference, true)
+		txn.MetaData[idempotencyOwnerKey] = "api_key_a"
+		return txn
+	}
+	first, _, err := f.blnk.QueueTransactionIdempotent(ctx, owned(), IdempotencyAccess{Owner: "api_key_a"})
+	require.NoError(t, err)
+
+	// The key that created it gets it back.
+	replay, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, owned(), IdempotencyAccess{Owner: "api_key_a"})
+	require.NoError(t, err)
+	assert.True(t, replayed)
+	assert.Equal(t, first.TransactionID, replay.TransactionID)
+
+	// Another key without read access learns only that the reference is used,
+	// for the same payload and for a different one.
+	other := owned()
+	other.MetaData[idempotencyOwnerKey] = "api_key_b"
+	for _, amount := range []float64{10, 99} {
+		other.Amount = amount
+		txn, replayed, err := f.blnk.QueueTransactionIdempotent(ctx, cloneIdempotencyRequest(other), IdempotencyAccess{Owner: "api_key_b"})
+		assert.Nil(t, txn)
+		assert.False(t, replayed)
+		var apiErr apierror.APIError
+		require.True(t, errors.As(err, &apiErr), "want an APIError, got %v", err)
+		assert.Equal(t, apierror.ErrTxnDuplicateReference, apiErr.Code)
+		assert.Nil(t, apiErr.Details, "nothing about the stored transaction is disclosed")
+	}
+
+	// A key that may read every transaction gets the replay.
+	other.Amount = 10
+	replay, replayed, err = f.blnk.QueueTransactionIdempotent(ctx, other, IdempotencyAccess{Owner: "api_key_b", ReadAll: true})
+	require.NoError(t, err)
+	assert.True(t, replayed)
+	assert.Equal(t, first.TransactionID, replay.TransactionID)
+}
+
+func TestIdempotentReplay_BulkNeedsReadAccess(t *testing.T) {
+	f := newIdempotencyFixture(t, nil)
+	ctx := context.Background()
+	prefix := model.GenerateUUIDWithSuffix("idem_bulk_owner")
+
+	_, _, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false), IdempotencyAccess{Owner: "api_key_a"})
+	require.NoError(t, err)
+
+	result, replayed, err := f.blnk.CreateBulkTransactionsIdempotent(ctx, f.bulk(prefix, true, false), IdempotencyAccess{Owner: "api_key_a"})
+	require.Error(t, err)
+	assert.False(t, replayed)
+	assert.True(t, IsDuplicateReferenceError(err), err.Error())
+	if result != nil {
+		assert.Equal(t, "failed", result.Status)
+	}
 }

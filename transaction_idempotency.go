@@ -88,6 +88,41 @@ type IdempotencyDifference struct {
 	Requested string `json:"requested"`
 }
 
+// IdempotencyAccess says what a caller may learn about a recorded transaction
+// when its request repeats that transaction's reference. A replay hands back
+// the recorded transaction and a conflict names its stored values, so either
+// is only given to a caller that could read the transaction anyway: one that
+// may read every transaction, or the API key that created it. Anyone else
+// gets the plain duplicate-reference error, exactly as before.
+type IdempotencyAccess struct {
+	// Owner is the calling API key's id. A transaction it created carries the
+	// same id in meta_data.BLNK_GENERATED_BY.
+	Owner string
+	// ReadAll is true for a caller that may read every transaction: the
+	// master key, a key with transactions:read, or a server without auth.
+	ReadAll bool
+}
+
+// FullIdempotencyAccess is the access of a caller that may read every
+// transaction.
+var FullIdempotencyAccess = IdempotencyAccess{ReadAll: true}
+
+// idempotencyOwnerKey is the metadata key the API stores the creating API
+// key's id under.
+const idempotencyOwnerKey = "BLNK_GENERATED_BY"
+
+// mixedIdempotencyOwner marks split legs created by different API keys. No
+// API key id equals it.
+const mixedIdempotencyOwner = "mixed owners"
+
+func (a IdempotencyAccess) allows(owner string) bool {
+	return a.ReadAll || (a.Owner != "" && owner == a.Owner)
+}
+
+func newDuplicateReferenceError(reference string) error {
+	return apierror.NewAPIError(apierror.ErrTxnDuplicateReference, fmt.Sprintf("reference %s has already been used", reference), nil)
+}
+
 // referenceMatch is what the stored rows say about a request's reference.
 type referenceMatch struct {
 	// found is true when the reference (or a split leg derived from it) is
@@ -101,6 +136,8 @@ type referenceMatch struct {
 	replay *model.Transaction
 	// batchID is the bulk batch the stored transaction belongs to, if known.
 	batchID string
+	// owner is the API key that created the stored transaction, if recorded.
+	owner string
 }
 
 func (l *Blnk) idempotentReplayEnabled() bool {
@@ -115,7 +152,10 @@ func (l *Blnk) idempotentReplayEnabled() bool {
 //
 // Concurrent identical requests produce one transaction: the request that
 // loses the race on the unique reference index replays the winner.
-func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *model.Transaction) (*model.Transaction, bool, error) {
+//
+// access decides whether this caller may be given the recorded transaction;
+// see IdempotencyAccess.
+func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *model.Transaction, access IdempotencyAccess) (*model.Transaction, bool, error) {
 	ctx, span := tracer.Start(ctx, "QueueTransactionIdempotent")
 	defer span.End()
 
@@ -141,7 +181,7 @@ func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *mode
 		return nil, false, err
 	}
 	if match.found {
-		return resolveReferenceMatch(request.Reference, match)
+		return resolveReferenceMatch(request.Reference, match, access)
 	}
 
 	queued, err := l.QueueTransaction(ctx, transaction)
@@ -158,7 +198,7 @@ func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *mode
 		}
 		return nil, false, err
 	}
-	return resolveReferenceMatch(request.Reference, match)
+	return resolveReferenceMatch(request.Reference, match, access)
 }
 
 // awaitRaceWinner looks up the request that won a race on the reference. A
@@ -191,7 +231,10 @@ func isIdempotencyRaceError(err error) bool {
 	return IsDuplicateReferenceError(err) || errors.Is(err, redlock.ErrLockHeld) || errors.Is(err, redlock.ErrLockWaitTimeout)
 }
 
-func resolveReferenceMatch(reference string, match referenceMatch) (*model.Transaction, bool, error) {
+func resolveReferenceMatch(reference string, match referenceMatch, access IdempotencyAccess) (*model.Transaction, bool, error) {
+	if !access.allows(match.owner) {
+		return nil, false, newDuplicateReferenceError(reference)
+	}
 	if len(match.diffs) > 0 {
 		return nil, false, newIdempotencyConflictError(reference, match.diffs)
 	}
@@ -256,6 +299,7 @@ func (l *Blnk) matchReference(ctx context.Context, request *model.Transaction, i
 	}
 
 	match := referenceMatch{found: true}
+	match.owner, _ = stored.MetaData[idempotencyOwnerKey].(string)
 	if diff, ok := referenceOwnerDifference(stored.ParentTransaction, stored.MetaData, inBulk, false); !ok {
 		match.diffs = []IdempotencyDifference{diff}
 		return match, nil
@@ -327,10 +371,11 @@ func (l *Blnk) storedTransactionByRef(ctx context.Context, reference string) (*m
 // split the original, and each leg is compared with the stored leg.
 func (l *Blnk) matchSplitReference(ctx context.Context, request, want *model.Transaction, inBulk bool) (referenceMatch, error) {
 	reference := want.Reference
-	if _, found, err := l.storedTransactionByRef(ctx, reference); err != nil {
+	if stored, found, err := l.storedTransactionByRef(ctx, reference); err != nil {
 		return referenceMatch{}, err
 	} else if found {
-		return referenceMatch{found: true, diffs: []IdempotencyDifference{{
+		owner, _ := stored.MetaData[idempotencyOwnerKey].(string)
+		return referenceMatch{found: true, owner: owner, diffs: []IdempotencyDifference{{
 			Field: "sources/destinations", Stored: "not a split transaction", Requested: "a split transaction",
 		}}}, nil
 	}
@@ -413,6 +458,13 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 		}
 		recorded++
 		storedLegs[i] = stored
+		if owner, _ := stored.MetaData[idempotencyOwnerKey].(string); match.owner == "" {
+			match.owner = owner
+		} else if owner != match.owner {
+			// Legs of one split share one creator; mixed creators mean the
+			// references are not one split. Show nothing to a key-bound caller.
+			match.owner = mixedIdempotencyOwner
+		}
 
 		prefix := "legs[" + strconv.Itoa(i) + "]."
 		if stored.ParentTransaction == "" {
@@ -685,11 +737,15 @@ type bulkMatch struct {
 // but a retry whose items are already recorded with the same money movement in
 // one batch returns that batch and replayed=true. A retry whose items differ
 // fails with TXN_IDEMPOTENCY_CONFLICT.
-func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.BulkTransactionRequest) (*model.BulkTransactionResult, bool, error) {
+//
+// Bulk items do not record the API key that created them, so only a caller
+// that may read every transaction gets a bulk replay or conflict detail.
+// Others get the plain duplicate-reference error.
+func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.BulkTransactionRequest, access IdempotencyAccess) (*model.BulkTransactionResult, bool, error) {
 	ctx, span := tracer.Start(ctx, "Blnk.CreateBulkTransactionsIdempotent")
 	defer span.End()
 
-	if req == nil || !l.idempotentReplayEnabled() || !bulkItemsHaveReferences(req) {
+	if req == nil || !access.ReadAll || !l.idempotentReplayEnabled() || !bulkItemsHaveReferences(req) {
 		result, err := l.CreateBulkTransactions(ctx, req)
 		return result, false, err
 	}

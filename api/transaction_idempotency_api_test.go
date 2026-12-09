@@ -19,11 +19,14 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	blnk "github.com/blnkfinance/blnk"
 	model2 "github.com/blnkfinance/blnk/api/model"
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -173,4 +176,31 @@ func TestInflightRetryThenCommitRetry(t *testing.T) {
 	require.NoError(t, json.Unmarshal(c1.Body.Bytes(), &a))
 	require.NoError(t, json.Unmarshal(c2.Body.Bytes(), &r))
 	assert.Equal(t, a.TransactionID, r.TransactionID, "a retried commit returns the original commit")
+}
+
+func TestIdempotencyAccessFromCaller(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	newCtx := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		return c
+	}
+
+	noAuth := newCtx()
+	assert.Equal(t, blnk.FullIdempotencyAccess, idempotencyAccess(noAuth))
+
+	master := newCtx()
+	master.Set("isMasterKey", true)
+	assert.Equal(t, blnk.FullIdempotencyAccess, idempotencyAccess(master))
+
+	writeOnly := newCtx()
+	writeOnly.Set("apiKey", &model.APIKey{APIKeyID: "api_key_w", Scopes: []string{"transactions:write"}})
+	assert.Equal(t, blnk.IdempotencyAccess{Owner: "api_key_w"}, idempotencyAccess(writeOnly))
+
+	reader := newCtx()
+	reader.Set("apiKey", &model.APIKey{APIKeyID: "api_key_r", Scopes: []string{"transactions:write", "transactions:read"}})
+	assert.Equal(t, blnk.IdempotencyAccess{Owner: "api_key_r", ReadAll: true}, idempotencyAccess(reader))
+
+	broken := newCtx()
+	broken.Set("apiKey", "not a key")
+	assert.Equal(t, blnk.IdempotencyAccess{}, idempotencyAccess(broken))
 }
