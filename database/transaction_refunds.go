@@ -29,6 +29,18 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// isRefundReferenceSQL is the SQL form of model.IsRefundReference for a parent
+// id expression and a reference expression: the canonical refund reference, or
+// one numbered by model.RefundAttemptReference. It is false, not NULL, when
+// either is NULL.
+func isRefundReferenceSQL(parent, reference string) string {
+	return fmt.Sprintf(`COALESCE(
+				%[2]s = %[1]s || '%[3]s'
+				OR (starts_with(%[2]s, %[1]s || '%[3]s_')
+					AND substr(%[2]s, length(%[1]s || '%[3]s_') + 1) ~ '^[0-9]+$'), FALSE)`,
+		parent, reference, model.RefundReferenceSuffix)
+}
+
 func refundableTransactionsByParentIDSQL() string {
 	return fmt.Sprintf(`
 		SELECT 
@@ -41,12 +53,12 @@ func refundableTransactionsByParentIDSQL() string {
 			-- Case 1: The transaction is the parent itself and is APPLIED or VOID
 			(t.transaction_id = $1 AND t.status IN ('APPLIED', 'VOID'))
 			
-			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.RefundReferenceSuffix).
+			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.IsRefundReference).
 			-- Split legs stay refundable; refund rows are excluded by reference, not parentage.
 			-- A VOID child is refunded by reopening the hold it released.
 			OR (t.parent_transaction = $1
 				AND t.status IN ('APPLIED', 'VOID')
-				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')
+				AND NOT %[2]s)
 
 			-- Case 3: APPLIED/VOID rows linked via QUEUED_PARENT_TRANSACTION, same refund exclusion.
 			-- A refund copies the metadata of what it refunds, so the refund of a
@@ -54,13 +66,15 @@ func refundableTransactionsByParentIDSQL() string {
 			-- own parent, as in Case 2.
 			OR (t.status IN ('APPLIED', 'VOID')
 				AND t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1
-				AND t.reference IS DISTINCT FROM t.meta_data->>'QUEUED_PARENT_TRANSACTION' || '%[1]s'
-				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')
+				AND NOT %[3]s
+				AND NOT %[2]s)
 
 		ORDER BY 
 			t.created_at DESC
 		LIMIT $2 OFFSET $3
-	`, model.RefundReferenceSuffix)
+	`, model.RefundReferenceSuffix,
+		isRefundReferenceSQL("t.parent_transaction", "t.reference"),
+		isRefundReferenceSQL("(t.meta_data->>'QUEUED_PARENT_TRANSACTION')", "t.reference"))
 }
 
 func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, parentTransactionID string, batchSize int, offset int64) ([]*model.Transaction, error) {
