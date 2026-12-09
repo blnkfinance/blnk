@@ -196,6 +196,10 @@ type TransactionConfig struct {
 	EnableCoalescing           bool          `json:"enable_coalescing"             envconfig:"BLNK_TRANSACTION_ENABLE_COALESCING"`
 	EnableQueuedChecks         bool          `json:"enable_queued_checks"          envconfig:"BLNK_TRANSACTION_ENABLE_QUEUED_CHECKS"`
 	DisableBatchReferenceCheck bool          `json:"disable_batch_reference_check" envconfig:"BLNK_TRANSACTION_DISABLE_BATCH_REFERENCE_CHECK"`
+	// DisableIdempotentReplay restores the old answer to a create that repeats
+	// a recorded reference: a duplicate-reference error, even when the payload
+	// is the same. By default such a retry gets the recorded transaction back.
+	DisableIdempotentReplay bool `json:"disable_idempotent_replay" envconfig:"BLNK_TRANSACTION_DISABLE_IDEMPOTENT_REPLAY"`
 	// AtomicRollbackTimeout bounds compensation of a failed atomic bulk
 	// request. Zero scales it with the batch size (30s plus 25ms per item).
 	AtomicRollbackTimeout time.Duration   `json:"atomic_rollback_timeout" envconfig:"BLNK_TRANSACTION_ATOMIC_ROLLBACK_TIMEOUT"`

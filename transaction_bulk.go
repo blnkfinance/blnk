@@ -693,11 +693,23 @@ func (l *Blnk) rollBackQueuedAtomicBatch(ctx context.Context, batchID string, is
 // If atomic is false: Failures will stop processing but previous transactions remain unaffected.
 // If run_async is true: Processing happens in background with webhook notifications.
 func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransactionRequest) (*model.BulkTransactionResult, error) {
+	// Generate batch ID (parent transaction ID)
+	return l.createBulkTransactions(ctx, req, model.GenerateUUIDWithSuffix("bulk"), nil)
+}
+
+// createBulkTransactions runs a batch under batchID. onFailure, when set, is
+// called once if the batch fails, including a failure in the background run
+// of an async batch.
+func (l *Blnk) createBulkTransactions(ctx context.Context, req *model.BulkTransactionRequest, batchID string, onFailure func()) (*model.BulkTransactionResult, error) {
 	ctx, span := tracer.Start(ctx, "Blnk.CreateBulkTransactions")
 	defer span.End()
 
-	// Generate batch ID (parent transaction ID)
-	batchID := model.GenerateUUIDWithSuffix("bulk")
+	failed := func() {
+		if onFailure != nil {
+			onFailure()
+		}
+	}
+
 	span.SetAttributes(attribute.String("batch.id", batchID))
 
 	if req.Atomic && !req.SkipQueue {
@@ -711,6 +723,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 	if req.Atomic {
 		if err := l.validateTransactionCurrencies(ctx, req.Transactions...); err != nil {
 			span.RecordError(err)
+			failed()
 			return nil, err
 		}
 	}
@@ -718,6 +731,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 	// Check if this should be run asynchronously
 	if req.RunAsync {
 		if !asyncBulkSemaphore.TryAcquire(1) {
+			failed()
 			return nil, apierror.NewAPIError(
 				apierror.ErrRateLimited,
 				"too many async bulk operations in progress, try again later",
@@ -748,6 +762,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 			if queuedAtomic {
 				if err := l.trackQueuedAtomicBatch(bgCtx, batchID, len(asyncTxns)); err != nil {
 					l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, atomic, inflight, queuedAtomic)
+					failed()
 					return
 				}
 			}
@@ -761,6 +776,7 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 				// marked failed, so the worker rejects them.
 				l.handleAsyncBulkTransactionFailure(bgCtx, err, batchID, atomic, inflight, queuedAtomic)
 				l.enqueueQueuedAtomicBatch(bgCtx, pending)
+				failed()
 			} else if queuedAtomic {
 				logrus.Infof("Queued async bulk transaction batch %s", batchID)
 			} else {
@@ -800,6 +816,8 @@ func (l *Blnk) CreateBulkTransactions(ctx context.Context, req *model.BulkTransa
 		} else {
 			responseError = fmt.Sprintf("%s. Previous transactions were not rolled back.", err.Error())
 		}
+
+		failed()
 
 		// Return error result for synchronous failure. The returned error
 		// carries the same text as result.Error but keeps the failing item's
