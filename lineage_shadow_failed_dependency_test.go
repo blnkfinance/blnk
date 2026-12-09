@@ -69,3 +69,18 @@ func TestLineageWorkerFailedPriorShadowCommitUsesAttempts(t *testing.T) {
 	ds.AssertNotCalled(t, "MarkOutboxCompleted", mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
 }
+
+// Losing the settlement lock to another worker is not a failure of the work, so
+// it must not use up one of the entry's attempts.
+func TestLineageWorkerBusySettlementDoesNotUseAttempts(t *testing.T) {
+	ds := new(mocks.MockDataSource)
+	entry := model.LineageOutbox{ID: 73, TransactionID: "parent_shadow_void", Attempts: 4, MaxAttempts: 5,
+		LineageType: model.LineageTypeShadowVoid, Payload: []byte(`{"parent_transaction_id":"parent"}`)}
+	ds.On("ClaimPendingOutboxEntries", mock.Anything, 100, 30*time.Second).Return([]model.LineageOutbox{entry}, nil).Once()
+	ds.On("GetOutboxByTransactionID", mock.Anything, "parent").
+		Return((*model.LineageOutbox)(nil), fmt.Errorf("failed to void shadow transactions: %w", errShadowSettlementBusy)).Once()
+	NewLineageOutboxProcessor(&Blnk{datasource: ds}).processBatch(context.Background())
+	ds.AssertNotCalled(t, "MarkOutboxFailed", mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "MarkOutboxCompleted", mock.Anything, mock.Anything)
+	ds.AssertExpectations(t)
+}

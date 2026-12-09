@@ -18,7 +18,9 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
@@ -28,6 +30,18 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// isRefundReferenceSQL is the SQL form of model.IsRefundReference for a parent
+// id expression and a reference expression: the canonical refund reference, or
+// one numbered by model.RefundAttemptReference. It is false, not NULL, when
+// either is NULL.
+func isRefundReferenceSQL(parent, reference string) string {
+	return fmt.Sprintf(`COALESCE(
+				%[2]s = %[1]s || '%[3]s'
+				OR (starts_with(%[2]s, %[1]s || '%[3]s_')
+					AND substr(%[2]s, length(%[1]s || '%[3]s_') + 1) ~ '^[0-9]+$'), FALSE)`,
+		parent, reference, model.RefundReferenceSuffix)
+}
 
 func refundableTransactionsByParentIDSQL() string {
 	return fmt.Sprintf(`
@@ -41,12 +55,12 @@ func refundableTransactionsByParentIDSQL() string {
 			-- Case 1: The transaction is the parent itself and is APPLIED or VOID
 			(t.transaction_id = $1 AND t.status IN ('APPLIED', 'VOID'))
 			
-			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.RefundReferenceSuffix).
+			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.IsRefundReference).
 			-- Split legs stay refundable; refund rows are excluded by reference, not parentage.
 			-- A VOID child is refunded by reopening the hold it released.
 			OR (t.parent_transaction = $1
 				AND t.status IN ('APPLIED', 'VOID')
-				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')
+				AND NOT %[2]s)
 
 			-- Case 3: APPLIED/VOID rows linked via QUEUED_PARENT_TRANSACTION, same refund exclusion.
 			-- A refund copies the metadata of what it refunds, so the refund of a
@@ -54,13 +68,15 @@ func refundableTransactionsByParentIDSQL() string {
 			-- own parent, as in Case 2.
 			OR (t.status IN ('APPLIED', 'VOID')
 				AND t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1
-				AND t.reference IS DISTINCT FROM t.meta_data->>'QUEUED_PARENT_TRANSACTION' || '%[1]s'
-				AND t.reference IS DISTINCT FROM t.parent_transaction || '%[1]s')
+				AND NOT %[3]s
+				AND NOT %[2]s)
 
 		ORDER BY 
 			t.created_at DESC
 		LIMIT $2 OFFSET $3
-	`, model.RefundReferenceSuffix)
+	`, model.RefundReferenceSuffix,
+		isRefundReferenceSQL("t.parent_transaction", "t.reference"),
+		isRefundReferenceSQL("(t.meta_data->>'QUEUED_PARENT_TRANSACTION')", "t.reference"))
 }
 
 func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, parentTransactionID string, batchSize int, offset int64) ([]*model.Transaction, error) {
@@ -141,3 +157,37 @@ func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, par
 // - balanceID: The ID of the balance to retrieve queued amounts for.
 // Returns:
 // - The total debit and credit amounts as big.Int values, or an error if the retrieval fails.
+
+// RefundAttemptOutcome reports whether a refund attempt reference (see
+// model.RefundAttemptReference) is taken, and whether the attempt that took it
+// was rejected. An attempt is rejected when its row is REJECTED, or when it is
+// a QUEUED placeholder whose queue copy was rejected and which has no other
+// outcome. Rejection is final: a queue copy's reference is unique, so a
+// rejected copy is never replaced by one that went through.
+func (d Datasource) RefundAttemptOutcome(ctx context.Context, reference string) (bool, bool, error) {
+	ctx, span := otel.Tracer("transaction.database").Start(ctx, "RefundAttemptOutcome")
+	defer span.End()
+
+	var rejected bool
+	err := d.Conn.QueryRowContext(ctx, `
+		SELECT t.status = 'REJECTED' OR (
+			t.status = 'QUEUED'
+			AND EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = t.transaction_id AND c.status = 'REJECTED')
+			AND NOT EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = t.transaction_id AND c.status <> 'REJECTED')
+		)
+		FROM blnk.transactions t
+		WHERE t.reference = $1
+	`, reference).Scan(&rejected)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		span.RecordError(err)
+		return false, false, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check refund attempt", err)
+	}
+	span.AddEvent("Refund attempt checked", trace.WithAttributes(
+		attribute.String("reference", reference),
+		attribute.Bool("rejected", rejected),
+	))
+	return true, rejected, nil
+}

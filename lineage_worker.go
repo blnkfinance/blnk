@@ -193,7 +193,7 @@ func (p *LineageOutboxProcessor) processBatch(ctx context.Context) {
 			return
 		}
 		if err := p.processEntry(ctx, entry); err != nil {
-			if errors.Is(err, errInitialLineagePending) || errors.Is(err, errPriorShadowCommitPending) {
+			if errors.Is(err, errInitialLineagePending) || errors.Is(err, errPriorShadowCommitPending) || errors.Is(err, errShadowSettlementBusy) {
 				// Waiting for another worker is not a failed attempt. Retain the
 				// claim lease as backoff and retry after it expires, without using
 				// up the settlement's failure budget.

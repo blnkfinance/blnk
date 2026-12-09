@@ -264,7 +264,9 @@ type Configuration struct {
 
 // HashChainConfig controls the background hash-chainer that seals transaction
 // history into a tamper-evident chain. It lives under transaction config and is
-// disabled by default.
+// enabled by default; set enabled to false (or BLNK_TRANSACTION_HASHCHAIN_ENABLED=false)
+// to turn it off. Chaining is safe to run on every instance: instances take
+// turns on a database lock, so a transaction is sealed exactly once.
 type HashChainConfig struct {
 	Enabled       bool          `json:"enabled"        envconfig:"BLNK_TRANSACTION_HASHCHAIN_ENABLED"`
 	PollInterval  time.Duration `json:"poll_interval"  envconfig:"BLNK_TRANSACTION_HASHCHAIN_POLL_INTERVAL"`
@@ -279,8 +281,18 @@ func (cnf *Configuration) RemoteMonitoringDSN() string {
 	return ""
 }
 
-func loadConfigFromFile(file string) error {
+// newConfigurationWithDefaults returns the empty configuration that the JSON
+// file and the environment are layered on top of. Settings that are on unless
+// switched off are seeded here, because a plain bool cannot tell "not set" from
+// "set to false" once the file has been read.
+func newConfigurationWithDefaults() Configuration {
 	var cnf Configuration
+	cnf.Transaction.HashChain.Enabled = true
+	return cnf
+}
+
+func loadConfigFromFile(file string) error {
+	cnf := newConfigurationWithDefaults()
 	_, err := os.Stat(file)
 	if err == nil {
 		f, err := os.Open(file)
@@ -442,7 +454,8 @@ func (cnf *Configuration) setDefaultValues() {
 }
 
 func (cnf *Configuration) setHashChainDefaults() {
-	// Enabled stays false unless explicitly turned on.
+	// Enabled is seeded to true before the file and environment are read (see
+	// newConfigurationWithDefaults), so only the tuning values need defaults here.
 	if cnf.Transaction.HashChain.PollInterval <= 0 {
 		cnf.Transaction.HashChain.PollInterval = 5 * time.Second
 	}

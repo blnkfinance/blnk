@@ -43,6 +43,12 @@ func verifyChainCommands(b *blnkInstance) *cobra.Command {
 			}
 			logrus.Infof("chain verified: %d transactions sealed, head %s at seq %d",
 				result.LastSeq, result.HeadHash, result.LastSeq)
+			// Rows that are not sealed yet are not part of the chain, so they never
+			// fail verification. Say so, so a young or still-filling chain is not
+			// mistaken for a complete one.
+			if pending, err := b.blnk.ChainBacklog(context.Background()); err == nil && pending > 0 {
+				logrus.Infof("%d older transactions are not sealed yet; the chainer is still working through them", pending)
+			}
 			return nil
 		},
 	}
