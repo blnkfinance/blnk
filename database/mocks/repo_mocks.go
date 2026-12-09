@@ -98,6 +98,11 @@ func (m *MockDataSource) TransactionExistsByRef(ctx context.Context, reference s
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockDataSource) RefundAttemptOutcome(ctx context.Context, reference string) (bool, bool, error) {
+	args := m.Called(ctx, reference)
+	return args.Bool(0), args.Bool(1), args.Error(2)
+}
+
 func (m *MockDataSource) GetExistingTransactionReferences(ctx context.Context, references []string) (map[string]struct{}, error) {
 	args := m.Called(ctx, references)
 	if args.Get(0) == nil {

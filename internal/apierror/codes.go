@@ -58,13 +58,16 @@ const (
 	ErrAPIKeyInvalid       ErrorCode = "APIKEY_INVALID"
 
 	// TXN — transactions
-	ErrTxnNotFound             ErrorCode = "TXN_NOT_FOUND"
-	ErrTxnInsufficientFunds    ErrorCode = "TXN_INSUFFICIENT_FUNDS"
-	ErrTxnInvalidAmount        ErrorCode = "TXN_INVALID_AMOUNT"
-	ErrTxnCurrencyMismatch     ErrorCode = "TXN_CURRENCY_MISMATCH"
-	ErrTxnPrecisionNotInteger  ErrorCode = "TXN_PRECISION_NOT_INTEGER"
-	ErrTxnInvalidDistribution  ErrorCode = "TXN_INVALID_DISTRIBUTION"
-	ErrTxnDuplicateReference   ErrorCode = "TXN_DUPLICATE_REFERENCE"
+	ErrTxnNotFound            ErrorCode = "TXN_NOT_FOUND"
+	ErrTxnInsufficientFunds   ErrorCode = "TXN_INSUFFICIENT_FUNDS"
+	ErrTxnInvalidAmount       ErrorCode = "TXN_INVALID_AMOUNT"
+	ErrTxnCurrencyMismatch    ErrorCode = "TXN_CURRENCY_MISMATCH"
+	ErrTxnPrecisionNotInteger ErrorCode = "TXN_PRECISION_NOT_INTEGER"
+	ErrTxnInvalidDistribution ErrorCode = "TXN_INVALID_DISTRIBUTION"
+	ErrTxnDuplicateReference  ErrorCode = "TXN_DUPLICATE_REFERENCE"
+	// ErrTxnIdempotencyConflict means the reference is already recorded for a
+	// different money movement, or for a request that is only partly recorded.
+	ErrTxnIdempotencyConflict  ErrorCode = "TXN_IDEMPOTENCY_CONFLICT"
 	ErrTxnNotInflight          ErrorCode = "TXN_NOT_INFLIGHT"
 	ErrTxnAlreadyCommitted     ErrorCode = "TXN_ALREADY_COMMITTED"
 	ErrTxnAlreadyVoided        ErrorCode = "TXN_ALREADY_VOIDED"
@@ -181,6 +184,7 @@ var statusByCode = map[ErrorCode]int{
 	ErrTxnPrecisionNotInteger:  http.StatusBadRequest,
 	ErrTxnInvalidDistribution:  http.StatusBadRequest,
 	ErrTxnDuplicateReference:   http.StatusConflict,
+	ErrTxnIdempotencyConflict:  http.StatusConflict,
 	ErrTxnNotInflight:          http.StatusBadRequest,
 	ErrTxnAlreadyCommitted:     http.StatusConflict,
 	ErrTxnAlreadyVoided:        http.StatusConflict,
