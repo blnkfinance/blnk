@@ -47,7 +47,7 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	wrongKey, err := core.CreateAPIKey(ctx, "ledger-reader", owner, []string{"ledgers:read"}, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 
-	get := func(path, key string, status int) *httptest.ResponseRecorder {
+	get := func(t *testing.T, path, key string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if key != "" {
@@ -86,15 +86,15 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	runID := path[len("/reconciliation/"):]
 	require.NoError(t, ds.RecordUnmatched(ctx, runID, ids))
 	require.NoError(t, ds.CompleteReconciliationResults(ctx, runID, 0, 2))
-	get(path+"/unmatched", "", http.StatusUnauthorized)
-	get(path+"/unmatched", wrongKey.Key, http.StatusForbidden)
+	get(t, path+"/unmatched", "", http.StatusUnauthorized)
+	get(t, path+"/unmatched", wrongKey.Key, http.StatusForbidden)
 	for _, limit := range []string{"0", "abc", "101"} {
 		t.Run("limit="+limit, func(t *testing.T) {
-			res := get(path+"/unmatched?limit="+limit, readKey.Key, http.StatusBadRequest)
+			res := get(t, path+"/unmatched?limit="+limit, readKey.Key, http.StatusBadRequest)
 			require.Contains(t, res.Body.String(), "GEN_VALIDATION")
 		})
 	}
-	get("/reconciliation/recon_missing/unmatched", readKey.Key, http.StatusNotFound)
+	get(t, "/reconciliation/recon_missing/unmatched", readKey.Key, http.StatusNotFound)
 	var page struct {
 		Items []struct {
 			ID     string          `json:"id"`
@@ -102,14 +102,14 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 		}
 		NextCursor *string `json:"next_cursor"`
 	}
-	require.NoError(t, json.Unmarshal(get(path+"/unmatched?limit=1", readKey.Key, http.StatusOK).Body.Bytes(), &page))
+	require.NoError(t, json.Unmarshal(get(t, path+"/unmatched?limit=1", readKey.Key, http.StatusOK).Body.Bytes(), &page))
 	require.Len(t, page.Items, 1)
 	require.Equal(t, ids[0], page.Items[0].ID)
 	require.Equal(t, exactAmount, string(page.Items[0].Amount))
 	require.NotNil(t, page.NextCursor)
 	require.NotEmpty(t, *page.NextCursor)
 	cursor := *page.NextCursor
-	require.NoError(t, json.Unmarshal(get(path+"/unmatched?limit=1&cursor="+cursor, readKey.Key, http.StatusOK).Body.Bytes(), &page))
+	require.NoError(t, json.Unmarshal(get(t, path+"/unmatched?limit=1&cursor="+cursor, readKey.Key, http.StatusOK).Body.Bytes(), &page))
 	require.Len(t, page.Items, 1)
 	require.Equal(t, ids[1], page.Items[0].ID)
 	require.Nil(t, page.NextCursor)
@@ -131,7 +131,7 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 
 	// A completed summary reports processing counters. Detailed results have
 	// their own integrity decision, published by the same finalization call.
-	summaryResponse := get(duplicate, readKey.Key, http.StatusOK)
+	summaryResponse := get(t, duplicate, readKey.Key, http.StatusOK)
 	var inconsistentSummary model.Reconciliation
 	require.NoError(t, json.Unmarshal(summaryResponse.Body.Bytes(), &inconsistentSummary))
 	require.Equal(t, duplicate[len("/reconciliation/"):], inconsistentSummary.ReconciliationID)
@@ -141,35 +141,35 @@ func TestUnmatchedExternalHTTP(t *testing.T) {
 	require.Zero(t, inconsistentSummary.UnmatchedTransactions)
 	require.NotNil(t, inconsistentSummary.CompletedAt)
 
-	invalidDetails := get(duplicate+"/unmatched", readKey.Key, http.StatusConflict)
+	invalidDetails := get(t, duplicate+"/unmatched", readKey.Key, http.StatusConflict)
 	require.Contains(t, invalidDetails.Body.String(), "RECON_RESULTS_INCONSISTENT")
 	require.Contains(t, invalidDetails.Body.String(), "Start a new reconciliation")
 	require.NotContains(t, invalidDetails.Body.String(), `"items"`)
 
 	partial := addRun("one_to_one", "in_progress", false, 0, 0)
-	partialSummary := get(partial, readKey.Key, http.StatusOK)
+	partialSummary := get(t, partial, readKey.Key, http.StatusOK)
 	require.Contains(t, partialSummary.Body.String(), `"status":"in_progress"`)
-	partialDetails := get(partial+"/unmatched", readKey.Key, http.StatusConflict)
+	partialDetails := get(t, partial+"/unmatched", readKey.Key, http.StatusConflict)
 	require.Contains(t, partialDetails.Body.String(), "RECON_NOT_COMPLETED")
 	require.NotContains(t, partialDetails.Body.String(), `"items"`)
 
-	zeroDetails := get(clean+"/unmatched", readKey.Key, http.StatusOK)
+	zeroDetails := get(t, clean+"/unmatched", readKey.Key, http.StatusOK)
 	require.JSONEq(t, `{"items":[],"next_cursor":null}`, zeroDetails.Body.String())
 	t.Logf("finalized inconsistent summary HTTP %d: %s", summaryResponse.Code, summaryResponse.Body.String())
 	t.Logf("finalized inconsistent details HTTP %d: %s", invalidDetails.Code, invalidDetails.Body.String())
 	t.Logf("partial details HTTP %d: %s", partialDetails.Code, partialDetails.Body.String())
 	t.Logf("verified zero details HTTP %d: %s", zeroDetails.Code, zeroDetails.Body.String())
 	t.Run("cursor from another run", func(t *testing.T) {
-		res := get(clean+"/unmatched?cursor="+cursor, readKey.Key, http.StatusBadRequest)
+		res := get(t, clean+"/unmatched?cursor="+cursor, readKey.Key, http.StatusBadRequest)
 		require.Contains(t, res.Body.String(), "Invalid reconciliation cursor")
 	})
 	historical := addRun("", "completed", false, 0, 0)
-	require.Contains(t, get(historical+"/unmatched", readKey.Key, http.StatusConflict).Body.String(), "RECON_DETAILS_UNAVAILABLE")
+	require.Contains(t, get(t, historical+"/unmatched", readKey.Key, http.StatusConflict).Body.String(), "RECON_DETAILS_UNAVAILABLE")
 	dry := addRun("one_to_one", "completed", true, 2, 0)
-	require.Contains(t, get(dry+"/unmatched", readKey.Key, http.StatusConflict).Body.String(), "RECON_DRY_RUN")
+	require.Contains(t, get(t, dry+"/unmatched", readKey.Key, http.StatusConflict).Body.String(), "RECON_DRY_RUN")
 	for _, summaryPath := range []string{dry, historical, path} {
 		var summary map[string]any
-		require.NoError(t, json.Unmarshal(get(summaryPath, readKey.Key, http.StatusOK).Body.Bytes(), &summary))
+		require.NoError(t, json.Unmarshal(get(t, summaryPath, readKey.Key, http.StatusOK).Body.Bytes(), &summary))
 		require.Len(t, summary, 8)
 		require.Equal(t, false, summary["is_dry_run"], "preserve the legacy summary contract")
 		require.Equal(t, upload, summary["upload_id"])
