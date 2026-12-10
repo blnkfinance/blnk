@@ -20,6 +20,7 @@ import (
 	"embed"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/blnkfinance/blnk/model"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/semaphore"
 )
 
 // Blnk represents the main struct for the Blnk application.
@@ -56,6 +58,14 @@ type Blnk struct {
 	// queuedBatches tracks coalesced batches in flight and recently committed in this
 	// process. Nil disables the in-process shortcut; every check then goes to the database.
 	queuedBatches *queuedBatchTracker
+
+	// Accept path for queued transactions; see transaction_accept.go.
+	acceptInit       sync.Once
+	queuedSaveSem    *semaphore.Weighted
+	queuedSaves      *queuedSaveBatcher
+	indicatorCreates *indicatorCreateBatcher
+	referenceLookups *referenceLookupBatcher
+	acceptBalances   acceptBalanceCache
 }
 
 const (

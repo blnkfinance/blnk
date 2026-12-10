@@ -38,7 +38,7 @@ func (l *Blnk) prepareTransactionForQueue(ctx context.Context, transaction *mode
 	setTransactionMetadata(transaction)
 
 	// Get and update source/destination
-	sourceBalance, destinationBalance, err := l.getSourceAndDestination(ctx, transaction)
+	sourceBalance, destinationBalance, err := l.resolveQueuedSourceAndDestination(ctx, transaction)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to get source/destination balances: %w", err)
@@ -181,11 +181,22 @@ func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transac
 		return err
 	}
 
-	if err := queuedSaveSemaphore.Acquire(ctx, 1); err != nil {
+	// The save slot covers the database work only. The enqueue below runs
+	// after the row is committed and does not hold a slot, so a slow Redis
+	// round trip does not keep other requests from saving.
+	saveSlots := l.queuedSaveSemaphore()
+	if err := saveSlots.Acquire(ctx, 1); err != nil {
 		span.RecordError(err)
 		return err
 	}
-	defer queuedSaveSemaphore.Release(1)
+	slotHeld := true
+	releaseSlot := func() {
+		if slotHeld {
+			slotHeld = false
+			saveSlots.Release(1)
+		}
+	}
+	defer releaseSlot()
 
 	// A client disconnect must not cancel the enqueue once the row is saved.
 	ctx = context.WithoutCancel(ctx)
@@ -207,6 +218,8 @@ func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transac
 			logrus.WithError(err).Error("failed to register queued atomic batch item")
 		}
 	}
+
+	releaseSlot()
 
 	if _, ok := queuedAtomicBatchID(queued); ok && batch != nil && queued.ScheduledFor.IsZero() {
 		batch.Transactions = append(batch.Transactions, queueTransactions...)
@@ -325,15 +338,13 @@ func (l *Blnk) processTxns(ctx context.Context, originalTxn *model.Transaction, 
 // - []*model.Transaction: A slice containing the processed transaction ready for queueing.
 // - error: An error if the transaction processing fails.
 func (l *Blnk) processSingleTransaction(ctx context.Context, transaction *model.Transaction, originalRef string) ([]*model.Transaction, error) {
+	var persistedTxn *model.Transaction
+	var err error
 	if len(transaction.Sources) == 0 && len(transaction.Destinations) == 0 {
-		preparedTxn, err := l.prepareTransactionForQueue(ctx, transaction)
-		if err != nil {
-			return nil, err
-		}
-		transaction = preparedTxn
+		persistedTxn, err = l.saveQueuedTransaction(ctx, transaction)
+	} else {
+		persistedTxn, err = l.recordQueuedTransaction(ctx, transaction)
 	}
-
-	persistedTxn, err := l.datasource.RecordTransaction(ctx, transaction)
 	if err != nil {
 		return nil, fmt.Errorf("failed to persist original transaction: %w", err)
 	}
@@ -359,13 +370,7 @@ func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*mod
 	updateSplitTransactions(transactions, originalTxnID, originalRef)
 
 	for i, splitTxn := range transactions {
-		preparedSplitTxn, err := l.prepareTransactionForQueue(ctx, splitTxn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
-		}
-
-		// Persist the original transaction
-		persistedTxn, err := l.datasource.RecordTransaction(ctx, preparedSplitTxn)
+		persistedTxn, err := l.saveQueuedTransaction(ctx, splitTxn)
 		if err != nil {
 			return nil, fmt.Errorf("failed to persist original transaction: %w", err)
 		}

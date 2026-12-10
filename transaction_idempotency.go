@@ -175,6 +175,10 @@ func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *mode
 		return nil, false, err
 	}
 
+	if l.canLookUpReferenceAfterCreate(transaction) {
+		return l.queueTransactionThenLookUpReference(ctx, transaction, request, access)
+	}
+
 	match, err := l.awaitReferenceMatch(ctx, request, false, idempotencyWaitTimeout)
 	if err != nil {
 		span.RecordError(err)
@@ -192,6 +196,50 @@ func (l *Blnk) QueueTransactionIdempotent(ctx context.Context, transaction *mode
 	// Another request with this reference may have won the race. Answer with
 	// what it recorded, or with the original error when nothing is there.
 	match, matchErr := l.awaitRaceWinner(ctx, request, err)
+	if matchErr != nil || !match.found {
+		if matchErr != nil {
+			logrus.WithError(matchErr).WithField("reference", request.Reference).Warn("idempotency lookup after a reference race failed")
+		}
+		return nil, false, err
+	}
+	return resolveReferenceMatch(request.Reference, match, access)
+}
+
+// canLookUpReferenceAfterCreate reports whether a create can skip the
+// reference lookup it normally makes first. That holds for a plain queued
+// transaction whose balances the accept path has already cached: saving it
+// reads nothing and creates no balance, so trying the insert first has no
+// side effect, and the unique reference index refuses a repeated reference.
+func (l *Blnk) canLookUpReferenceAfterCreate(transaction *model.Transaction) bool {
+	return !transaction.SkipQueue &&
+		len(transaction.Sources) == 0 && len(transaction.Destinations) == 0 &&
+		!strings.HasPrefix(transaction.ParentTransaction, "bulk") &&
+		l.acceptCacheCovers(transaction)
+}
+
+// queueTransactionThenLookUpReference creates the transaction first and only
+// looks its reference up when the create fails. A create can only succeed
+// when the reference was unused, so the answers are the same as looking up
+// first: a recorded reference is replayed, refused as a conflict or refused
+// as a duplicate, exactly as resolveReferenceMatch decides.
+func (l *Blnk) queueTransactionThenLookUpReference(ctx context.Context, transaction, request *model.Transaction, access IdempotencyAccess) (*model.Transaction, bool, error) {
+	queued, err := l.QueueTransaction(ctx, transaction)
+	if err == nil {
+		return queued, false, nil
+	}
+
+	match, matchErr := l.awaitReferenceMatch(ctx, request, false, idempotencyWaitTimeout)
+	if matchErr != nil {
+		logrus.WithError(matchErr).WithField("reference", request.Reference).Warn("idempotency lookup after a failed create failed")
+		return nil, false, err
+	}
+	if match.found {
+		return resolveReferenceMatch(request.Reference, match, access)
+	}
+	if !isIdempotencyRaceError(err) {
+		return nil, false, err
+	}
+	match, matchErr = l.awaitRaceWinner(ctx, request, err)
 	if matchErr != nil || !match.found {
 		if matchErr != nil {
 			logrus.WithError(matchErr).WithField("reference", request.Reference).Warn("idempotency lookup after a reference race failed")
@@ -350,6 +398,25 @@ func referenceOwnerDifference(parent string, meta map[string]interface{}, inBulk
 
 // storedTransactionByRef returns the full stored transaction for reference.
 func (l *Blnk) storedTransactionByRef(ctx context.Context, reference string) (*model.Transaction, bool, error) {
+	// Concurrent lookups share one query. Most references are new, so this is
+	// usually the only read.
+	id, found, ok, err := l.batchedReferenceLookup(ctx, reference)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok {
+		if !found {
+			return nil, false, nil
+		}
+		stored, err := l.datasource.GetTransaction(ctx, id)
+		if err == nil {
+			return stored, true, nil
+		}
+		if !isTransactionLookupNotFound(err, "") {
+			return nil, false, err
+		}
+		// The row went away between the two reads; look it up again below.
+	}
 	byRef, err := l.datasource.GetTransactionByRef(ctx, reference)
 	if err != nil {
 		if isTransactionLookupNotFound(err, "") {
