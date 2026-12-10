@@ -217,12 +217,9 @@ func (d Datasource) GetTransactionsByParent(ctx context.Context, parentID string
 }
 
 // IsTransactionRefunded checks if a transaction has already been refunded by looking for
-// a transaction that has the inverse source/destination and references the original
-// transaction as its parent.
-//
-// A rejected attempt does not count, so the refund can be tried again. The
-// attempt is either a REJECTED row, or a refund still marked QUEUED whose
-// queue copy was rejected and which has no other outcome.
+// a child that reverses its full movement. Older refunds have generated
+// references, so the check also works without a canonical refund reference.
+// A rejected attempt leaves the original eligible for another refund.
 // Parameters:
 // - ctx: Context for managing request and tracing.
 // - transaction: The original transaction to check for refunds.
@@ -242,16 +239,28 @@ func (d Datasource) IsTransactionRefunded(ctx context.Context, transaction *mode
 	}
 	err := d.Conn.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT 1 
-			FROM blnk.transactions 
-			WHERE parent_transaction = $1 
-			AND source = $2 
-			AND destination = $3
-			AND status <> 'REJECTED'
+			SELECT 1
+			FROM blnk.transactions original
+			JOIN blnk.transactions child ON child.parent_transaction = original.transaction_id
+			WHERE original.transaction_id = $1
+			AND (
+				(child.source = $2 AND child.destination = $3)
+				-- Older VOID refunds booked a hold in the opposite direction.
+				-- Recognize both generations of their references on replay.
+				OR (original.status = 'VOID' AND child.source = $3 AND child.destination = $2
+					AND (child.status = 'INFLIGHT' OR (child.status IN ('QUEUED', 'SCHEDULED')
+						AND child.meta_data->>'inflight' = 'true'))
+					AND (child.reference = original.transaction_id || '`+model.RefundReferenceSuffix+`'
+						OR child.reference ~ '^ref_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))
+			)
+			AND child.currency = original.currency
+			AND child.precision = original.precision
+			AND child.precise_amount = original.precise_amount
+			AND child.status <> 'REJECTED'
 			AND NOT (
-				status = 'QUEUED'
-				AND EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = blnk.transactions.transaction_id AND c.status = 'REJECTED')
-				AND NOT EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = blnk.transactions.transaction_id AND c.status <> 'REJECTED')
+				child.status = 'QUEUED'
+				AND EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = child.transaction_id AND c.status = 'REJECTED')
+				AND NOT EXISTS (SELECT 1 FROM blnk.transactions c WHERE c.parent_transaction = child.transaction_id AND c.status <> 'REJECTED')
 			)
 		)
 	`, transaction.TransactionID, source, destination).Scan(&exists)

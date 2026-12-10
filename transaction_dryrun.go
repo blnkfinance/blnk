@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"strings"
 
+	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -246,57 +247,38 @@ func (l *Blnk) previewSingleTransaction(ctx context.Context, transaction *model.
 	ctx, span := tracer.Start(ctx, "PreviewSingleTransaction")
 	defer span.End()
 
-	source, destination, err := l.resolveBalancesForPreview(ctx, transaction)
+	source, destination, locker, err := l.readLockedPreviewBalances(ctx, transaction)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
-	}
-
-	// Hold the same locks a real post would, so both balances are read as of a
-	// single consistent moment rather than torn across two reads. Acquired
-	// directly rather than through executeWithLock: a preview must not record
-	// hot-pair contention and steer hot-lane routing for real traffic.
-	locker, err := l.acquireLock(ctx, source.balance.BalanceID, destination.balance.BalanceID)
-	if err != nil {
-		span.RecordError(err)
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
 	}
 	defer l.releaseLock(ctx, locker)
 
 	preview := newPreviewFor(transaction)
-	if err := l.notePreviewCaveats(ctx, preview, transaction, source, destination); err != nil {
+	if err := l.notePreviewCaveats(ctx, preview, transaction); err != nil {
 		return nil, err
 	}
 
-	// Snapshot before applying: processBalances mutates what it is given.
-	sourceBefore, destinationBefore := source.balance.Clone(), destination.balance.Clone()
-
-	applyErr := l.processBalances(ctx, transaction, source.balance, destination.balance)
-	if applyErr != nil {
-		preview.WouldApply = false
-		preview.Rejection = previewRejection(applyErr)
-	} else if preview.Rejection == nil {
-		// A caveat recorded above (e.g. a duplicate reference) already
-		// rejected this preview; balances applying cleanly on top of that
-		// doesn't undo it.
-		preview.WouldApply = true
-	}
-
-	// On rejection the balances hold whatever partial state the apply path left
-	// behind — or, for a caveat-triggered rejection like a duplicate
-	// reference, balances applied cleanly even though the preview as a whole
-	// didn't — neither is a meaningful projection. Report the unchanged
-	// snapshot as the outcome instead.
+	// Posting checks the reference before balance arithmetic. Keep that error
+	// if present, and publish working copies only after both sides succeed.
 	sourceAfter, destinationAfter := source.balance, destination.balance
-	if !preview.WouldApply {
-		sourceAfter, destinationAfter = sourceBefore, destinationBefore
+	if preview.Rejection == nil {
+		sourceCopy, destinationCopy := source.balance.Clone(), destination.balance.Clone()
+		if err := l.processBalances(ctx, transaction, sourceCopy, destinationCopy); err != nil {
+			preview.Rejection = previewRejection(err)
+		} else if err := sameBalanceErr(source, destination); err != nil {
+			preview.Rejection = previewRejection(err)
+		} else {
+			preview.WouldApply = true
+			sourceAfter, destinationAfter = sourceCopy, destinationCopy
+		}
 	}
 
 	preview.PreciseAmount = preciseString(transaction.PreciseAmount)
 	preview.Amount = transaction.Amount
 	preview.Balances = []model.BalanceProjection{
-		balanceProjection(model.PreviewRoleSource, sourceBefore, sourceAfter, source.virtual),
-		balanceProjection(model.PreviewRoleDestination, destinationBefore, destinationAfter, destination.virtual),
+		balanceProjection(model.PreviewRoleSource, source.balance, sourceAfter, source.virtual),
+		balanceProjection(model.PreviewRoleDestination, destination.balance, destinationAfter, destination.virtual),
 	}
 
 	span.AddEvent("Transaction projected", trace.WithAttributes(
@@ -428,24 +410,55 @@ type previewBalance struct {
 	role    string
 }
 
-// resolveBalancesForPreview loads the source and destination balances without
-// creating anything.
-//
-// A real post resolves @indicators through getOrCreateBalanceByIndicator, which
-// creates the balance when it is missing. A preview must not, so an unknown
-// indicator is projected against a zeroed stand-in and reported as virtual.
-func (l *Blnk) resolveBalancesForPreview(ctx context.Context, transaction *model.Transaction) (*previewBalance, *previewBalance, error) {
-	source, err := l.resolveBalanceForPreview(ctx, transaction.Source, transaction.Currency, model.PreviewRoleSource)
-	if err != nil {
-		return nil, nil, err
+// readLockedPreviewBalances resolves identifiers without creating accounts and
+// reads the balances under the same physical ID locks as a real posting.
+func (l *Blnk) readLockedPreviewBalances(ctx context.Context, transaction *model.Transaction) (*previewBalance, *previewBalance, *redlock.MultiLocker, error) {
+	keys := [2]string{transaction.Source, transaction.Destination}
+	for i, key := range keys {
+		if strings.HasPrefix(key, "@") {
+			balance, err := l.previewIndicator(key, transaction.Currency)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if balance != nil {
+				keys[i] = balance.BalanceID
+			}
+		}
 	}
 
-	destination, err := l.resolveBalanceForPreview(ctx, transaction.Destination, transaction.Currency, model.PreviewRoleDestination)
-	if err != nil {
-		return nil, nil, err
+	for {
+		locker, err := l.acquireLock(ctx, keys[0], keys[1])
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to acquire lock: %w", err)
+		}
+		source, err := l.resolveBalanceForPreview(ctx, keys[0], transaction.Currency, model.PreviewRoleSource)
+		if err != nil {
+			l.releaseLock(ctx, locker)
+			return nil, nil, nil, err
+		}
+		destination, err := l.resolveBalanceForPreview(ctx, keys[1], transaction.Currency, model.PreviewRoleDestination)
+		if err != nil {
+			l.releaseLock(ctx, locker)
+			return nil, nil, nil, err
+		}
+		resolved := [2]string{source.balance.BalanceID, destination.balance.BalanceID}
+		if keys == resolved {
+			return source, destination, locker, nil
+		}
+		// A missing indicator acquired a physical ID before the locked read.
+		// Release the alias locks and reread under that ID. Each alias can
+		// become physical once.
+		l.releaseLock(ctx, locker)
+		keys = resolved
 	}
+}
 
-	return source, destination, nil
+func (l *Blnk) previewIndicator(identifier, currency string) (*model.Balance, error) {
+	balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
+	if err != nil && isBalanceIndicatorNotFound(err, identifier) {
+		return nil, nil
+	}
+	return balance, err
 }
 
 func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currency, role string) (*previewBalance, error) {
@@ -457,11 +470,11 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 	}
 
 	if strings.HasPrefix(identifier, "@") {
-		balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
+		balance, err := l.previewIndicator(identifier, currency)
 		if err != nil {
-			if !isBalanceIndicatorNotFound(err, identifier) {
-				return nil, err
-			}
+			return nil, err
+		}
+		if balance == nil {
 			// The indicator has no balance yet. A real post would create one
 			// and start it at zero, so project against that rather than
 			// creating it here.
@@ -476,7 +489,12 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 				role:    role,
 			}, nil
 		}
-		return &previewBalance{balance: balance, role: role}, nil
+		if l.config == nil || !l.config.Transaction.EnableQueuedChecks {
+			return &previewBalance{balance: balance, role: role}, nil
+		}
+		// Indicator lookups omit queued reservations. Posting reads them by
+		// balance ID once the indicator resolves.
+		identifier = balance.BalanceID
 	}
 
 	balance, err := l.fetchBalanceForPreview(identifier)
@@ -525,13 +543,18 @@ func (l *Blnk) fetchBalanceForPreview(balanceID string) (*model.Balance, error) 
 // kind of answer a caller is getting, only its precision within a window they
 // were told not to rely on.
 type previewBalanceSet struct {
-	blnk  *Blnk
-	order []string
-	byID  map[string]*previewBalance
+	blnk    *Blnk
+	order   []*previewBalance
+	entries map[previewBalanceKey]*previewBalance
+}
+
+type previewBalanceKey struct {
+	identifier string
+	currency   string // Only indicators are scoped to a currency.
 }
 
 func newPreviewBalanceSet(l *Blnk) *previewBalanceSet {
-	return &previewBalanceSet{blnk: l, byID: make(map[string]*previewBalance)}
+	return &previewBalanceSet{blnk: l, entries: make(map[previewBalanceKey]*previewBalance)}
 }
 
 func (s *previewBalanceSet) resolvePair(ctx context.Context, transaction *model.Transaction) (*previewBalance, *previewBalance, error) {
@@ -547,7 +570,11 @@ func (s *previewBalanceSet) resolvePair(ctx context.Context, transaction *model.
 }
 
 func (s *previewBalanceSet) resolve(ctx context.Context, identifier, currency, role string) (*previewBalance, error) {
-	if existing, ok := s.byID[identifier]; ok {
+	key := previewBalanceKey{identifier: identifier}
+	if strings.HasPrefix(identifier, "@") {
+		key.currency = currency
+	}
+	if existing := s.entries[key]; existing != nil {
 		return existing, nil
 	}
 
@@ -555,17 +582,28 @@ func (s *previewBalanceSet) resolve(ctx context.Context, identifier, currency, r
 	if err != nil {
 		return nil, err
 	}
-	resolved.before = resolved.balance.Clone()
-
-	s.byID[identifier] = resolved
-	s.order = append(s.order, identifier)
+	if !resolved.virtual {
+		balance := resolved.balance
+		idKey := previewBalanceKey{identifier: balance.BalanceID}
+		if existing := s.entries[idKey]; existing != nil {
+			s.entries[key] = existing
+			return existing, nil
+		}
+		s.entries[idKey] = resolved
+		if balance.Indicator != "" {
+			s.entries[previewBalanceKey{identifier: balance.Indicator, currency: balance.Currency}] = resolved
+		}
+	}
+	resolved.before = resolved.balance
+	resolved.balance = resolved.before.Clone()
+	s.entries[key] = resolved
+	s.order = append(s.order, resolved)
 	return resolved, nil
 }
 
 func (s *previewBalanceSet) projections() []model.BalanceProjection {
 	projections := make([]model.BalanceProjection, 0, len(s.order))
-	for _, id := range s.order {
-		entry := s.byID[id]
+	for _, entry := range s.order {
 		projections = append(projections, balanceProjection(entry.role, entry.before, entry.balance, entry.virtual))
 	}
 	return projections
@@ -609,12 +647,7 @@ func sameBalanceErr(source, destination *previewBalance) error {
 }
 
 // notePreviewCaveats checks reference eligibility and records advisory notes.
-func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.TransactionPreview, transaction *model.Transaction, source, destination *previewBalance) error {
-	if err := sameBalanceErr(source, destination); err != nil {
-		preview.WouldApply = false
-		preview.Rejection = previewRejection(err)
-	}
-
+func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.TransactionPreview, transaction *model.Transaction) error {
 	if !transaction.ScheduledFor.IsZero() {
 		preview.AddNote("scheduled_for is ignored in a dry run; the projection shows the effect as if applied now")
 	}

@@ -262,7 +262,7 @@ func (l *Blnk) commitInflightTransaction(ctx context.Context, transactionID stri
 	}
 	defer l.releaseSingleLock(ctx, locker)
 
-	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionCommit, amount, reference); err != nil || existing != nil {
+	if existing, err := l.findInflightActionByRef(ctx, transaction, InflightActionCommit, amount, reference); err != nil || existing != nil {
 		if err == nil {
 			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowCommit); shadowErr != nil {
 				return existing, shadowErr
@@ -351,7 +351,7 @@ func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *mode
 	}
 	defer l.releaseSingleLock(ctx, locker)
 
-	committed, err := l.findInflightActionByRef(ctx, hold.TransactionID, InflightActionCommit, transaction.PreciseAmount, transaction.Reference)
+	committed, err := l.findInflightActionByRef(ctx, hold, InflightActionCommit, transaction.PreciseAmount, transaction.Reference)
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +595,7 @@ func (l *Blnk) voidInflightTransaction(ctx context.Context, transactionID string
 	}
 	defer l.releaseSingleLock(ctx, locker)
 
-	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionVoid, nil, reference); err != nil || existing != nil {
+	if existing, err := l.findInflightActionByRef(ctx, transaction, InflightActionVoid, nil, reference); err != nil || existing != nil {
 		if err == nil {
 			if shadowErr := l.queueShadowWork(ctx, transactionID, existing, model.LineageTypeShadowVoid); shadowErr != nil {
 				return existing, shadowErr
@@ -757,7 +757,7 @@ func (l *Blnk) validateInflightTransaction(ctx context.Context, transaction *mod
 // - transaction *model.Transaction: The transaction for which to calculate the remaining amount.
 //
 // Returns:
-// - int64: The remaining amount for the transaction.
+// - *big.Int: The nonnegative amount of the hold still available to settle.
 // - error: An error if the committed amount could not be fetched.
 func (l *Blnk) calculateRemainingAmount(ctx context.Context, transaction *model.Transaction) (*big.Int, error) {
 	ctx, span := tracer.Start(ctx, "CalculateRemainingAmount")
@@ -770,6 +770,11 @@ func (l *Blnk) calculateRemainingAmount(ctx context.Context, transaction *model.
 	}
 
 	remainingAmount := new(big.Int).Sub(transaction.PreciseAmount, committedAmount)
+	// An overcommitted hold has nothing left to settle. A negative amount
+	// would reverse the direction of a commit or increase the hold on void.
+	if remainingAmount.Sign() < 0 {
+		remainingAmount.SetInt64(0)
+	}
 
 	span.AddEvent("Remaining amount calculated", trace.WithAttributes(attribute.Int64("amount.remaining", remainingAmount.Int64())))
 	return remainingAmount, nil
@@ -858,7 +863,7 @@ func (l *Blnk) collectInflightLegs(ctx context.Context, parentTransactionID stri
 // Reusing the reference for another transaction, action or amount is a
 // duplicate-reference error. A zero or nil amount means "the full remaining
 // amount" and matches any earlier commit.
-func (l *Blnk) findInflightActionByRef(ctx context.Context, transactionID, action string, amount *big.Int, reference string) (*model.Transaction, error) {
+func (l *Blnk) findInflightActionByRef(ctx context.Context, hold *model.Transaction, action string, amount *big.Int, reference string) (*model.Transaction, error) {
 	if reference == "" {
 		return nil, nil
 	}
@@ -875,11 +880,19 @@ func (l *Blnk) findInflightActionByRef(ctx context.Context, transactionID, actio
 	if action == InflightActionVoid {
 		status = StatusVoid
 	}
-	sameAmount := action == InflightActionVoid || amount == nil || amount.Sign() == 0 || amount.Cmp(byRef.PreciseAmount) == 0
-	if byRef.ParentTransaction != transactionID || byRef.Status != status || !sameAmount {
+	// The reference projection omits precision. Verify the persisted child
+	// against the hold before treating an existing payment as a replay.
+	child, err := l.datasource.GetTransaction(ctx, byRef.TransactionID)
+	if err != nil {
+		return nil, err
+	}
+	if child == nil || child.ParentTransaction != hold.TransactionID || child.Reference != reference || child.Status != status ||
+		child.Source != hold.Source || child.Destination != hold.Destination || child.Currency != hold.Currency || child.Precision != hold.Precision ||
+		child.PreciseAmount == nil || child.PreciseAmount.Sign() <= 0 ||
+		(action == InflightActionCommit && amount != nil && amount.Sign() != 0 && amount.Cmp(child.PreciseAmount) != 0) {
 		return nil, fmt.Errorf("reference %s has already been used", reference)
 	}
-	return l.datasource.GetTransaction(ctx, byRef.TransactionID)
+	return child, nil
 }
 
 // applyInflightActionToLeg commits or voids a single inflight leg using the
@@ -913,7 +926,7 @@ func (l *Blnk) replayInflightAction(ctx context.Context, transactionID, action s
 	var first *model.Transaction
 	for _, leg := range legs {
 		ref := inflightActionReference(leg.TransactionID, action, actionID)
-		txn, err := l.findInflightActionByRef(ctx, leg.TransactionID, action, amount, ref)
+		txn, err := l.findInflightActionByRef(ctx, leg, action, amount, ref)
 		if err != nil || txn == nil {
 			return nil, err
 		}

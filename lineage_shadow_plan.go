@@ -176,7 +176,14 @@ func (l *Blnk) requireShadowCommitsLanded(ctx context.Context, parentID string) 
 			if amount.Sign() == 0 {
 				continue
 			}
-			prior, err := l.findInflightActionByRef(ctx, shadowID, InflightActionCommit, amount, shadowCommitReference(payload.CommitID, shadowID))
+			hold, err := l.datasource.GetTransaction(ctx, shadowID)
+			if err != nil {
+				return err
+			}
+			if hold == nil || hold.TransactionID != shadowID || hold.Status != StatusInflight {
+				return fmt.Errorf("invalid shadow hold %s", shadowID)
+			}
+			prior, err := l.findInflightActionByRef(ctx, hold, InflightActionCommit, amount, shadowCommitReference(payload.CommitID, shadowID))
 			if err != nil {
 				return err
 			}

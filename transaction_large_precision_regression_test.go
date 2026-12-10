@@ -76,3 +76,69 @@ func TestLargeOverdraftBoundaryPersistsAndRejectsNextUnit(t *testing.T) {
 		})
 	}
 }
+
+func TestPostingCannotRoundUpOverdraftCeiling(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	source, destination := newBalancePair(t, ds)
+	ctx := context.Background()
+	post := func(units int64, inflight bool) (*model.Transaction, error) {
+		return b.QueueTransaction(ctx, &model.Transaction{
+			Source: source.BalanceID, Destination: destination.BalanceID, Currency: "USD",
+			Reference: model.GenerateUUIDWithSuffix("fractional_limit"), PreciseAmount: big.NewInt(units), Precision: 100,
+			AllowOverdraft: true, OverdraftLimit: 1.239, Inflight: inflight, SkipQueue: true,
+		})
+	}
+	_, err := post(123, true)
+	require.NoError(t, err)
+	_, err = post(1, false)
+	require.ErrorIs(t, err, model.ErrOverdraftLimitExceeded)
+	for _, id := range []string{source.BalanceID, destination.BalanceID} {
+		balance, err := ds.GetBalanceByIDLite(id)
+		require.NoError(t, err)
+		require.Zero(t, balance.Balance.Sign())
+		if id == source.BalanceID {
+			require.Equal(t, "123", balance.InflightDebitBalance.String())
+		} else {
+			require.Equal(t, "123", balance.InflightCreditBalance.String())
+		}
+	}
+}
+
+func TestRecoveredPostingPreservesDirectOverdraftDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allow     bool
+		limit     float64
+		wantDebit int64
+	}{
+		{"bounded overdraft without unlimited permission", false, 5, 300},
+		{"negative limit cannot become unlimited", true, -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b, ds := newCoreTestBlnk(t)
+			for _, recoverFromDB := range []bool{false, true} {
+				source, destination := newBalancePair(t, ds)
+				draft := &model.Transaction{
+					Source: source.BalanceID, Destination: destination.BalanceID, Currency: "USD",
+					Reference: model.GenerateUUIDWithSuffix("overdraft_decision"), Amount: 3, Precision: 100,
+					SkipQueue: !recoverFromDB, AllowOverdraft: tc.allow, OverdraftLimit: tc.limit,
+				}
+				posted, err := b.QueueTransaction(ctx, draft)
+				if recoverFromDB {
+					require.NoError(t, err)
+					stored, readErr := ds.GetTransaction(ctx, posted.TransactionID)
+					require.NoError(t, readErr)
+					err = NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, stored)
+				}
+				if tc.wantDebit == 0 {
+					require.ErrorContains(t, err, "insufficient funds")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, big.NewInt(-tc.wantDebit).String(), balanceOf(t, ds, source.BalanceID))
+				require.Equal(t, big.NewInt(tc.wantDebit).String(), balanceOf(t, ds, destination.BalanceID))
+			}
+		})
+	}
+}

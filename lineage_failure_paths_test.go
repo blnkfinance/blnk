@@ -15,7 +15,7 @@ import (
 )
 
 func TestLineageCreditPreparationFailureDoesNotPost(t *testing.T) {
-	for _, stage := range []string{"identity missing", "identity read", "shadow creation", "aggregate creation", "lock canceled", "reference read", "prior credit read"} {
+	for _, stage := range []string{"identity missing", "mapping read", "identity read", "shadow creation", "aggregate creation", "lock canceled", "reference read", "prior credit read"} {
 		t.Run(stage, func(t *testing.T) {
 			b, ds, txn, destination := newLineageCreditMock(t)
 			ctx := context.Background()
@@ -23,9 +23,13 @@ func TestLineageCreditPreparationFailureDoesNotPost(t *testing.T) {
 			switch stage {
 			case "identity missing":
 				destination.IdentityID = ""
+			case "mapping read":
+				ds.On("GetLineageMappings", mock.Anything, "main").Return([]model.LineageMapping(nil), cause)
 			case "identity read":
+				ds.On("GetLineageMappings", mock.Anything, "main").Return([]model.LineageMapping(nil), nil)
 				ds.On("GetIdentityByID", "identity").Return((*model.Identity)(nil), cause)
 			case "shadow creation", "aggregate creation":
+				ds.On("GetLineageMappings", mock.Anything, "main").Return([]model.LineageMapping(nil), nil)
 				ds.On("GetIdentityByID", "identity").Return(&model.Identity{IdentityID: "identity"}, nil)
 				indicator := "@provider_identity_lineage"
 				if stage == "aggregate creation" {

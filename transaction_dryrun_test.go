@@ -237,9 +237,11 @@ func TestPreviewTransactionVirtualIndicatorIsNotCreated(t *testing.T) {
 	dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)`)).
 		WithArgs("preview_ref_1").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version`)).
-		WithArgs("@NewRevenue", "USD").
-		WillReturnError(sql.ErrNoRows)
+	for i := 0; i < 2; i++ {
+		dbMock.ExpectQuery(regexp.QuoteMeta(`SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version`)).
+			WithArgs("@NewRevenue", "USD").
+			WillReturnError(sql.ErrNoRows)
+	}
 	expectBalanceLite(dbMock, previewDestinationID, "USD", 0, 0, 0, 0)
 	allowLockRoundTrip(redisMock)
 

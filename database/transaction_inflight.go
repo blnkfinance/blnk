@@ -33,12 +33,16 @@ func (d Datasource) GetTotalCommittedTransactions(ctx context.Context, parentID 
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetTotalCommittedTransactions")
 	defer span.End()
 
-	// SQL query to calculate the total precise amount for the given parent transaction
+	// A parent link also groups ordinary payments. Only a movement between
+	// the held accounts in the same currency can consume the reservation.
 	query := `
-		SELECT SUM(precise_amount) AS total_amount
-		FROM blnk.transactions
-		WHERE parent_transaction = $1 AND status = 'APPLIED'
-		GROUP BY parent_transaction;
+		SELECT SUM(child.precise_amount)
+		FROM blnk.transactions hold
+		JOIN blnk.transactions child ON child.parent_transaction = hold.transaction_id
+		WHERE hold.transaction_id = $1 AND child.status = 'APPLIED'
+		  AND child.source = hold.source AND child.destination = hold.destination
+		  AND child.currency = hold.currency AND child.precision = hold.precision
+		GROUP BY child.parent_transaction
 	`
 
 	// Initialize the variable to store the total amount

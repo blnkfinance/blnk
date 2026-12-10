@@ -194,8 +194,10 @@ func canProcessTransaction(transaction *Transaction, sourceBalance *Balance) err
 		// products (0.29*100 -> 28), rejecting transactions exactly at the
 		// configured limit. Keep the result as a big.Int too: a valid limit
 		// at a large precision can exceed int64 even for small major amounts.
+		// BigInt truncates a positive fractional minor unit so the ledger
+		// never grants more overdraft than the configured ceiling.
 		overdraftLimitBigInt := decimal.NewFromFloat(transaction.OverdraftLimit).
-			Mul(decimal.NewFromFloat(transaction.Precision)).Round(0).BigInt()
+			Mul(decimal.NewFromFloat(transaction.Precision)).BigInt()
 
 		// Negative of overdraft limit (as balance will be negative)
 		negativeOverdraftLimit := new(big.Int).Neg(overdraftLimitBigInt)

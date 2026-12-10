@@ -525,6 +525,12 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 		SELECT hold.* FROM all_inflight_transactions hold
 		LEFT JOIN blnk.transactions original
 			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		WHERE hold.transaction_id = $1 OR hold.parent_transaction = $1 OR NOT EXISTS (
+			SELECT 1 FROM blnk.transactions voided
+			WHERE voided.transaction_id = hold.parent_transaction
+			AND voided.status = 'VOID'
+			AND hold.reference = voided.transaction_id || $4
+		)
 		-- Keep a logical leg in the same position when its worker books the hold.
 		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
 			COALESCE(original.transaction_id, hold.transaction_id) DESC
@@ -532,7 +538,7 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnRows(mockRows)
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)
@@ -593,6 +599,12 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 		SELECT hold.* FROM all_inflight_transactions hold
 		LEFT JOIN blnk.transactions original
 			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		WHERE hold.transaction_id = $1 OR hold.parent_transaction = $1 OR NOT EXISTS (
+			SELECT 1 FROM blnk.transactions voided
+			WHERE voided.transaction_id = hold.parent_transaction
+			AND voided.status = 'VOID'
+			AND hold.reference = voided.transaction_id || $4
+		)
 		-- Keep a logical leg in the same position when its worker books the hold.
 		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
 			COALESCE(original.transaction_id, hold.transaction_id) DESC
@@ -600,7 +612,7 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnRows(sqlmock.NewRows([]string{}))
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)
@@ -656,6 +668,12 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 		SELECT hold.* FROM all_inflight_transactions hold
 		LEFT JOIN blnk.transactions original
 			ON original.transaction_id = hold.parent_transaction AND original.status = 'QUEUED'
+		WHERE hold.transaction_id = $1 OR hold.parent_transaction = $1 OR NOT EXISTS (
+			SELECT 1 FROM blnk.transactions voided
+			WHERE voided.transaction_id = hold.parent_transaction
+			AND voided.status = 'VOID'
+			AND hold.reference = voided.transaction_id || $4
+		)
 		-- Keep a logical leg in the same position when its worker books the hold.
 		ORDER BY COALESCE(original.created_at, hold.created_at) DESC,
 			COALESCE(original.transaction_id, hold.transaction_id) DESC
@@ -663,7 +681,7 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 	`
 	// Use regexp.QuoteMeta to escape regex special characters for sqlmock
 	mock.ExpectQuery(regexp.QuoteMeta(expectedQuery)).
-		WithArgs(parentID, 10, int64(0)). // Add all three expected arguments
+		WithArgs(parentID, 10, int64(0), model.RefundReferenceSuffix).
 		WillReturnError(errors.New("database error"))
 
 	transactions, err := ds.GetInflightTransactionsByParentID(ctx, parentID, 10, 0)
@@ -688,7 +706,7 @@ func TestGetTotalCommittedTransactions_Success(t *testing.T) {
 	parentID := "parent123"
 	expectedTotal := big.NewInt(2000)
 
-	mock.ExpectQuery("SELECT SUM\\(precise_amount\\) AS total_amount FROM blnk.transactions WHERE parent_transaction = \\$1 AND status = 'APPLIED' GROUP BY parent_transaction").
+	mock.ExpectQuery("SELECT SUM\\(child.precise_amount\\).*child.status = 'APPLIED'").
 		WithArgs(parentID).
 		WillReturnRows(sqlmock.NewRows([]string{"total_amount"}).AddRow(expectedTotal.String()))
 
@@ -710,7 +728,7 @@ func TestGetTotalCommittedTransactions_NoRows(t *testing.T) {
 
 	parentID := "parent123"
 
-	mock.ExpectQuery("SELECT SUM\\(precise_amount\\) AS total_amount FROM blnk.transactions WHERE parent_transaction = \\$1 AND status = 'APPLIED' GROUP BY parent_transaction").
+	mock.ExpectQuery("SELECT SUM\\(child.precise_amount\\).*child.status = 'APPLIED'").
 		WithArgs(parentID).
 		WillReturnError(sql.ErrNoRows)
 
@@ -732,8 +750,7 @@ func TestGetTotalCommittedTransactions_Error(t *testing.T) {
 
 	parentID := "parent123"
 
-	// Updated the regex to match the actual query which includes the status filter
-	mock.ExpectQuery("SELECT SUM\\(precise_amount\\) AS total_amount FROM blnk.transactions WHERE parent_transaction = \\$1 AND status = 'APPLIED' GROUP BY parent_transaction").
+	mock.ExpectQuery("SELECT SUM\\(child.precise_amount\\).*child.status = 'APPLIED'").
 		WithArgs(parentID).
 		WillReturnError(errors.New("database error"))
 
@@ -1408,13 +1425,15 @@ func TestGetRefundableTransactionsByParentID_Success(t *testing.T) {
 			"precision", "currency", "destination", "description", "status", "created_at",
 			"meta_data", "scheduled_for", "hash",
 		}).
-			AddRow("txn_1", "parent_txn_123", "bln_src", "ref_1", 1000.0, "100000", 100, "USD", "bln_dest", "Desc 1", "APPLIED", time.Now(), metaDataJSON, time.Now(), "hash1").
+			AddRow("parent_txn_123", nil, "bln_src", "ref_1", 1000.0, "100000", 100, "USD", "bln_dest", "Desc 1", "APPLIED", time.Now(), metaDataJSON, nil, "hash1").
 			AddRow("txn_2", "parent_txn_123", "bln_src", "ref_2", 500.0, "50000", 100, "USD", "bln_dest", "Desc 2", "VOID", time.Now(), metaDataJSON, time.Now(), "hash2"))
 
 	transactions, err := ds.GetRefundableTransactionsByParentID(ctx, "parent_txn_123", 100, 0)
-	assert.NoError(t, err)
-	assert.Len(t, transactions, 2)
-	assert.Equal(t, "txn_1", transactions[0].TransactionID)
+	require.NoError(t, err)
+	require.Len(t, transactions, 2)
+	assert.Equal(t, "parent_txn_123", transactions[0].TransactionID)
+	assert.Empty(t, transactions[0].ParentTransaction)
+	assert.True(t, transactions[0].ScheduledFor.IsZero())
 	assert.Equal(t, "APPLIED", transactions[0].Status)
 	assert.Equal(t, "txn_2", transactions[1].TransactionID)
 	assert.Equal(t, "VOID", transactions[1].Status)

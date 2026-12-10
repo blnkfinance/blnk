@@ -87,12 +87,17 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 			span.RecordError(err)
 			return nil, err
 		}
-		if itemPreview == nil {
-			itemPreview, err = l.previewBulkItem(ctx, item, working, request.SkipQueue)
-			if err != nil {
-				span.RecordError(err)
-				return nil, err
-			}
+		if itemPreview != nil {
+			// Queue admission persists the original before dispatching the
+			// next item. A duplicate stops the batch even with async workers.
+			preview.WouldApply = false
+			preview.Results = append(preview.Results, *itemPreview)
+			break
+		}
+		itemPreview, err = l.previewBulkItem(ctx, item, working, request.SkipQueue)
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
 		}
 
 		if !itemPreview.WouldApply {

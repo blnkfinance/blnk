@@ -72,7 +72,7 @@ func refundableTransactionsByParentIDSQL() string {
 				AND NOT %[2]s)
 
 		ORDER BY 
-			t.created_at DESC
+			t.created_at DESC, t.transaction_id
 		LIMIT $2 OFFSET $3
 	`, model.RefundReferenceSuffix,
 		isRefundReferenceSQL("t.parent_transaction", "t.reference"),
@@ -101,9 +101,11 @@ func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, par
 		transaction := model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parent sql.NullString
+		var scheduled sql.NullTime
 		err = rows.Scan(
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parent,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -115,13 +117,16 @@ func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, par
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduled,
 			&transaction.Hash,
 		)
 		if err != nil {
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+
+		transaction.ParentTransaction = parent.String
+		transaction.ScheduledFor = scheduled.Time
 
 		err = json.Unmarshal(metaDataJSON, &transaction.MetaData)
 		if err != nil {

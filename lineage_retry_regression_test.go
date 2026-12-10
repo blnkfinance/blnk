@@ -165,6 +165,7 @@ func TestLineageDebitPreparationFailuresRemainRetryable(t *testing.T) {
 	t.Run("destination preparation", func(t *testing.T) {
 		ds := new(mocks.MockDataSource)
 		ds.On("GetLineageMappings", mock.Anything, source.BalanceID).Return([]model.LineageMapping{{Provider: "provider"}}, nil)
+		ds.On("GetLineageMappings", mock.Anything, destination.BalanceID).Return([]model.LineageMapping(nil), nil)
 		ds.On("GetIdentityByID", destination.IdentityID).Return((*model.Identity)(nil), assert.AnError)
 		b := &Blnk{datasource: ds}
 		require.ErrorIs(t, b.processLineageDebit(ctx, txn, source, destination), assert.AnError)
@@ -216,7 +217,7 @@ func TestLineageAllocationsRetryWhenReleaseChanged(t *testing.T) {
 	b := &Blnk{datasource: ds}
 	err := b.processAllocations(context.Background(), &model.Transaction{Reference: "debit"},
 		[]Allocation{{BalanceID: "shadow", Amount: big.NewInt(40)}},
-		[]model.LineageMapping{{Provider: "provider", ShadowBalanceID: "shadow"}}, nil, nil, nil, nil)
+		[]model.LineageMapping{{Provider: "provider", ShadowBalanceID: "shadow"}}, nil, nil, nil)
 	require.ErrorContains(t, err, "retry lineage debit")
 	ds.AssertExpectations(t)
 }

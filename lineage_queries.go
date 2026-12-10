@@ -48,21 +48,10 @@ func (l *Blnk) GetBalanceLineage(ctx context.Context, balanceID string) (*Balanc
 		TotalWithLineage: big.NewInt(0),
 	}
 
-	l.populateLineageProviders(lineage, mappings)
-
-	return lineage, nil
-}
-
-// populateLineageProviders populates the provider breakdown in a balance lineage.
-//
-// Parameters:
-// - lineage *BalanceLineage: The lineage to populate.
-// - mappings []model.LineageMapping: The lineage mappings.
-func (l *Blnk) populateLineageProviders(lineage *BalanceLineage, mappings []model.LineageMapping) {
 	for _, mapping := range mappings {
 		breakdown, err := l.calculateProviderBreakdown(mapping)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("failed to read lineage balance %s for provider %s: %w", mapping.ShadowBalanceID, mapping.Provider, err)
 		}
 
 		lineage.Providers = append(lineage.Providers, *breakdown)
@@ -72,6 +61,7 @@ func (l *Blnk) populateLineageProviders(lineage *BalanceLineage, mappings []mode
 			lineage.AggregateBalanceID = mapping.AggregateBalanceID
 		}
 	}
+	return lineage, nil
 }
 
 // calculateProviderBreakdown calculates the fund breakdown for a provider.
@@ -98,12 +88,10 @@ func (l *Blnk) calculateProviderBreakdown(mapping model.LineageMapping) (*Provid
 		credit = new(big.Int).Set(shadowBalance.CreditBalance)
 	}
 
-	available := new(big.Int).Sub(debit, credit)
-
 	return &ProviderBreakdown{
 		Provider:  mapping.Provider,
 		Amount:    debit,
-		Available: available,
+		Available: availableLineageFunds(shadowBalance),
 		Spent:     credit,
 		BalanceID: mapping.ShadowBalanceID,
 	}, nil
@@ -140,18 +128,16 @@ func (l *Blnk) GetTransactionLineage(ctx context.Context, transactionID string) 
 		return nil, fmt.Errorf("failed to get transaction: %w", err)
 	}
 
-	lineage := &TransactionLineage{
+	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, transactionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read shadow transactions for %s: %w", transactionID, err)
+	}
+
+	return &TransactionLineage{
 		TransactionID:      transactionID,
 		FundAllocation:     l.extractFundAllocation(txn.MetaData),
-		ShadowTransactions: make([]model.Transaction, 0),
-	}
-
-	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, transactionID)
-	if err == nil {
-		lineage.ShadowTransactions = shadowTxns
-	}
-
-	return lineage, nil
+		ShadowTransactions: shadowTxns,
+	}, nil
 }
 
 // extractFundAllocation extracts fund allocation data from transaction metadata.

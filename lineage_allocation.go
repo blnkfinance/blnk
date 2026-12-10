@@ -46,24 +46,35 @@ func (l *Blnk) getLineageSources(ctx context.Context, mappings []model.LineageMa
 	// Build sources from the fetched balances
 	var sources []LineageSource
 	for _, mapping := range mappings {
-		balance, exists := balances[mapping.ShadowBalanceID]
-		if !exists {
+		available := availableLineageFunds(balances[mapping.ShadowBalanceID])
+		if available.Sign() == 0 {
 			continue
 		}
-
-		if balance.DebitBalance != nil && balance.CreditBalance != nil && balance.DebitBalance.Cmp(big.NewInt(0)) > 0 {
-			available := new(big.Int).Sub(balance.DebitBalance, balance.CreditBalance)
-			if available.Cmp(big.NewInt(0)) > 0 {
-				sources = append(sources, LineageSource{
-					BalanceID: mapping.ShadowBalanceID,
-					Balance:   available,
-					CreatedAt: mapping.CreatedAt,
-				})
-			}
-		}
+		sources = append(sources, LineageSource{
+			BalanceID: mapping.ShadowBalanceID,
+			Balance:   available,
+			CreatedAt: mapping.CreatedAt,
+		})
 	}
 
 	return sources, nil
+}
+
+// availableLineageFunds excludes pending deposits and reserves settled funds
+// for release holds until those holds are committed or voided.
+func availableLineageFunds(shadow *model.Balance) *big.Int {
+	available := new(big.Int)
+	if shadow == nil || shadow.DebitBalance == nil || shadow.CreditBalance == nil || shadow.DebitBalance.Sign() <= 0 {
+		return available
+	}
+	available.Sub(shadow.DebitBalance, shadow.CreditBalance)
+	if shadow.InflightCreditBalance != nil {
+		available.Sub(available, shadow.InflightCreditBalance)
+	}
+	if available.Sign() < 0 {
+		available.SetInt64(0)
+	}
+	return available
 }
 
 // calculateAllocation calculates fund allocations based on the specified strategy.

@@ -123,3 +123,78 @@ func TestPrepareRefundKeepsSkipQueueBehaviour(t *testing.T) {
 	assert.True(t, prepareRefundTransaction(original, RefundOptions{SkipQueue: true}).SkipQueue)
 	assert.False(t, prepareRefundTransaction(original, RefundOptions{SkipQueue: false}).SkipQueue)
 }
+
+func TestPrepareRefundWithoutStoredMetadataPreservesAccountingFlags(t *testing.T) {
+	for _, tc := range []struct {
+		status   string
+		wantHold bool
+	}{
+		{StatusApplied, false},
+		{StatusVoid, true},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			original := originalForRefund()
+			original.Status = tc.status
+			original.MetaData = nil
+			opts := RefundOptions{MetaData: map[string]interface{}{
+				"reason":          "duplicate payment",
+				"inflight":        !tc.wantHold,
+				"allow_overdraft": false,
+				"atomic":          true,
+			}}
+			refund := prepareRefundTransaction(original, opts)
+			setTransactionMetadata(refund)
+
+			// Queue recovery rebuilds these flags from the stored metadata.
+			reloaded := &model.Transaction{MetaData: refund.MetaData}
+			restoreTransactionFlagsFromMetadata(reloaded)
+			require.Equal(t, tc.wantHold, reloaded.Inflight)
+			require.Equal(t, !tc.wantHold, reloaded.AllowOverdraft)
+			require.False(t, reloaded.Atomic)
+			require.Equal(t, "duplicate payment", reloaded.MetaData["reason"])
+			require.Nil(t, original.MetaData)
+			require.Equal(t, !tc.wantHold, opts.MetaData["inflight"])
+			require.Equal(t, false, opts.MetaData["allow_overdraft"])
+			require.Equal(t, true, opts.MetaData["atomic"])
+		})
+	}
+}
+
+func TestPrepareRefundRetryKeepsReferenceBoundToOriginal(t *testing.T) {
+	original := originalForRefund()
+	original.ParentTransaction = "batch"
+	first := prepareRefundTransaction(original, RefundOptions{})
+	retry := prepareRefundTransaction(original, RefundOptions{SkipQueue: true, Description: "retry"})
+	require.NotEqual(t, first.TransactionID, retry.TransactionID)
+	require.Equal(t, model.RefundReference(original.TransactionID), first.Reference)
+	require.Equal(t, first.Reference, retry.Reference)
+	require.Equal(t, original.TransactionID, retry.ParentTransaction)
+
+	// Sibling legs under one parent must remain independently refundable.
+	sibling := original.Clone()
+	sibling.TransactionID = "txn_sibling"
+	siblingRefund := prepareRefundTransaction(sibling, RefundOptions{})
+	require.Equal(t, sibling.TransactionID, siblingRefund.ParentTransaction)
+	require.NotEqual(t, retry.Reference, siblingRefund.Reference)
+}
+
+func TestRefundGroupingOnlyChangesForReopenedVoid(t *testing.T) {
+	for _, status := range []string{StatusApplied, StatusVoid} {
+		t.Run(status, func(t *testing.T) {
+			original := originalForRefund()
+			original.Status = status
+			original.MetaData["QUEUED_PARENT_TRANSACTION"] = "original_group"
+			refund := prepareRefundTransaction(original, RefundOptions{
+				MetaData: map[string]interface{}{"QUEUED_PARENT_TRANSACTION": "override_group", LineageFundAllocation: "stale", "reason": "requested"},
+			})
+			require.Equal(t, "original_group", original.MetaData["QUEUED_PARENT_TRANSACTION"])
+			require.Equal(t, "requested", refund.MetaData["reason"])
+			if status == StatusVoid {
+				require.NotContains(t, refund.MetaData, "QUEUED_PARENT_TRANSACTION")
+				require.NotContains(t, refund.MetaData, LineageFundAllocation)
+			} else {
+				require.Equal(t, "override_group", refund.MetaData["QUEUED_PARENT_TRANSACTION"])
+			}
+		})
+	}
+}
