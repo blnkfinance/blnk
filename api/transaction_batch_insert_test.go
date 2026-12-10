@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/blnkfinance/blnk"
+	"github.com/blnkfinance/blnk/database"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -104,35 +105,37 @@ func TestRecordTransactionsIsolatesFailedRows(t *testing.T) {
 }
 
 type indicatorBalancesCreator interface {
-	CreateIndicatorBalancesIfAbsent(ctx context.Context, indicators []string, currency, ledgerID string) (map[string]*model.Balance, error)
+	CreateIndicatorBalancesForKeys(ctx context.Context, keys []database.IndicatorKey, ledgerID string) (map[database.IndicatorKey]*model.Balance, error)
 }
 
 // Both new indicators of a transfer are created by one statement; an
 // indicator that already has a balance is left alone and reported as not
 // created, so the caller reads the existing row.
-func TestCreateIndicatorBalancesIfAbsent(t *testing.T) {
+func TestCreateIndicatorBalancesForKeys(t *testing.T) {
 	_, b, err := setupRouter()
 	require.NoError(t, err)
 	creator, ok := b.GetDataSource().(indicatorBalancesCreator)
 	require.True(t, ok)
 
 	existing := "@ind-existing-" + model.GenerateUUIDWithSuffix("x")
-	first, err := creator.CreateIndicatorBalancesIfAbsent(t.Context(), []string{existing}, "USD", "general_ledger_id")
+	existingKey := database.IndicatorKey{Indicator: existing, Currency: "USD"}
+	first, err := creator.CreateIndicatorBalancesForKeys(t.Context(), []database.IndicatorKey{existingKey}, "general_ledger_id")
 	require.NoError(t, err)
-	require.Contains(t, first, existing)
+	require.Contains(t, first, existingKey)
 
 	fresh := "@ind-fresh-" + model.GenerateUUIDWithSuffix("x")
-	created, err := creator.CreateIndicatorBalancesIfAbsent(t.Context(), []string{fresh, existing, fresh}, "USD", "general_ledger_id")
+	freshKey := database.IndicatorKey{Indicator: fresh, Currency: "USD"}
+	created, err := creator.CreateIndicatorBalancesForKeys(t.Context(), []database.IndicatorKey{freshKey, existingKey, freshKey}, "general_ledger_id")
 	require.NoError(t, err)
-	assert.Contains(t, created, fresh)
-	assert.NotContains(t, created, existing)
+	assert.Contains(t, created, freshKey)
+	assert.NotContains(t, created, existingKey)
 
 	got, err := b.GetDataSource().GetBalanceByIndicator(fresh, "USD")
 	require.NoError(t, err)
-	assert.Equal(t, created[fresh].BalanceID, got.BalanceID)
+	assert.Equal(t, created[freshKey].BalanceID, got.BalanceID)
 	again, err := b.GetDataSource().GetBalanceByIndicator(existing, "USD")
 	require.NoError(t, err)
-	assert.Equal(t, first[existing].BalanceID, again.BalanceID)
+	assert.Equal(t, first[existingKey].BalanceID, again.BalanceID)
 }
 
 type referenceBatchLookup interface {

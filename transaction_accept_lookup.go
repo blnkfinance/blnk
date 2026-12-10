@@ -18,7 +18,6 @@ package blnk
 
 import (
 	"context"
-	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -29,23 +28,13 @@ type transactionReferenceBatchLookup interface {
 	TransactionIDsByReference(ctx context.Context, references []string) (map[string]string, error)
 }
 
-// referenceLookupBatcher shares the reference lookup of concurrent requests:
-// the references waiting while a lookup runs are looked up together with one
-// WHERE reference = ANY($1) query. Like the other accept-path batchers it has
-// no timer, so a lone request is looked up at once. The same reference asked
-// twice in one batch is looked up once and both callers get the answer.
+// referenceLookupBatcher shares the reference lookup of concurrent requests
+// (see batcher): the references waiting while a lookup runs are looked up
+// together with one WHERE reference = ANY($1) query. The same reference asked
+// twice in one batch is looked up once and both callers get the answer. A
+// lookup only reads, so a caller whose ctx ends leaves at once.
 type referenceLookupBatcher struct {
-	maxBatch    int
-	maxFlushers int
-
-	mu       sync.Mutex
-	pending  []referenceLookupRequest
-	flushers int
-}
-
-type referenceLookupRequest struct {
-	reference string
-	done      chan referenceLookupResult
+	batcher[string, referenceLookupResult]
 }
 
 type referenceLookupResult struct {
@@ -54,64 +43,37 @@ type referenceLookupResult struct {
 	err   error
 }
 
-func (b *referenceLookupBatcher) lookup(ctx context.Context, source transactionReferenceBatchLookup, reference string) (string, bool, error) {
-	req := referenceLookupRequest{reference: reference, done: make(chan referenceLookupResult, 1)}
-	b.mu.Lock()
-	b.pending = append(b.pending, req)
-	startFlusher := b.flushers < b.maxFlushers
-	if startFlusher {
-		b.flushers++
-	}
-	b.mu.Unlock()
-	if startFlusher {
-		go b.flush(source)
-	}
-	// A lookup only reads, so a caller whose ctx ends can leave; the flusher
-	// writes into the buffered channel and nobody reads it.
-	select {
-	case res := <-req.done:
-		return res.id, res.found, res.err
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	}
+func newReferenceLookupBatcher(maxBatch, maxFlushers int) *referenceLookupBatcher {
+	b := &referenceLookupBatcher{}
+	b.maxBatch, b.maxFlushers, b.leaveOnCancel = maxBatch, maxFlushers, true
+	return b
 }
 
-func (b *referenceLookupBatcher) flush(source transactionReferenceBatchLookup) {
-	for {
-		b.mu.Lock()
-		if len(b.pending) == 0 {
-			b.flushers--
-			b.mu.Unlock()
-			return
-		}
-		n := len(b.pending)
-		if n > b.maxBatch {
-			n = b.maxBatch
-		}
-		batch := make([]referenceLookupRequest, n)
-		copy(batch, b.pending)
-		b.pending = append(b.pending[:0], b.pending[n:]...)
-		b.mu.Unlock()
-
-		seen := make(map[string]bool, n)
-		references := make([]string, 0, n)
-		for _, req := range batch {
-			if !seen[req.reference] {
-				seen[req.reference] = true
-				references = append(references, req.reference)
+func (b *referenceLookupBatcher) lookup(ctx context.Context, source transactionReferenceBatchLookup, reference string) (string, bool, error) {
+	res, ctxErr := b.do(ctx, reference, func(ctx context.Context, refs []string) []referenceLookupResult {
+		seen := make(map[string]bool, len(refs))
+		unique := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			if !seen[ref] {
+				seen[ref] = true
+				unique = append(unique, ref)
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), queuedSaveFlushTimeout)
 		ctx, span := tracer.Start(ctx, "LookUpReferenceBatch")
-		span.SetAttributes(attribute.Int("batch.size", len(references)))
-		ids, err := source.TransactionIDsByReference(ctx, references)
+		span.SetAttributes(attribute.Int("batch.size", len(unique)))
+		ids, err := source.TransactionIDsByReference(ctx, unique)
 		span.End()
-		cancel()
-		for _, req := range batch {
-			id, found := ids[req.reference]
-			req.done <- referenceLookupResult{id: id, found: found, err: err}
+		results := make([]referenceLookupResult, len(refs))
+		for i, ref := range refs {
+			id, found := ids[ref]
+			results[i] = referenceLookupResult{id: id, found: found, err: err}
 		}
+		return results
+	})
+	if ctxErr != nil {
+		return "", false, ctxErr
 	}
+	return res.id, res.found, res.err
 }
 
 // batchedReferenceLookup looks a reference up through referenceLookupBatcher.

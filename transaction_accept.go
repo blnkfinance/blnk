@@ -21,7 +21,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/blnkfinance/blnk/config"
 	"github.com/blnkfinance/blnk/database"
@@ -95,9 +94,9 @@ func (l *Blnk) queuedSaveSemaphore() *semaphore.Weighted {
 func (l *Blnk) initAcceptPath() {
 	concurrency, batchSize, flushers := queuedSaveSettings(l.config)
 	l.queuedSaveSem = semaphore.NewWeighted(int64(concurrency))
-	l.queuedSaves = &queuedSaveBatcher{maxBatch: batchSize, maxFlushers: flushers}
-	l.indicatorCreates = &indicatorCreateBatcher{maxBatch: batchSize, maxFlushers: flushers, onCreated: l.balanceCreatedOnAccept}
-	l.referenceLookups = &referenceLookupBatcher{maxBatch: batchSize, maxFlushers: flushers}
+	l.queuedSaves = newQueuedSaveBatcher(batchSize, flushers)
+	l.indicatorCreates = newIndicatorCreateBatcher(batchSize, flushers, l.balanceCreatedOnAccept)
+	l.referenceLookups = newReferenceLookupBatcher(batchSize, flushers)
 }
 
 // queuedTransactionBatchRecorder is implemented by a datasource that can
@@ -121,109 +120,33 @@ func (l *Blnk) recordQueuedTransaction(ctx context.Context, txn *model.Transacti
 	return txn, nil
 }
 
-// queuedSaveBatcher is a group commit for QUEUED rows. A caller adds its row
-// to pending and waits. Up to maxFlushers goroutines take up to maxBatch
-// pending rows at a time and save them with one statement; a flusher exits
-// when nothing is pending, so an idle server runs none. There is no timer:
-// rows that arrive while a flush is running form the next batch, so a lone
-// request is saved at once and batches grow only with load.
+// queuedSaveBatcher is a group commit for QUEUED rows (see batcher): a row is
+// saved with the others waiting at the same time by one RecordTransactions
+// call, and save returns once that call has committed it. A row whose ctx
+// ends before a flusher takes it is withdrawn and never saved; one already in
+// a flush is waited for, because it may still commit.
 type queuedSaveBatcher struct {
-	maxBatch    int
-	maxFlushers int
-
-	mu       sync.Mutex
-	pending  []*queuedSaveRequest
-	flushers int
+	batcher[*model.Transaction, error]
 }
 
-type queuedSaveRequest struct {
-	txn  *model.Transaction
-	done chan error
-	// picked is set, under mu, once a flusher has taken the request.
-	picked bool
+func newQueuedSaveBatcher(maxBatch, maxFlushers int) *queuedSaveBatcher {
+	b := &queuedSaveBatcher{}
+	b.maxBatch, b.maxFlushers = maxBatch, maxFlushers
+	return b
 }
 
-// queuedSaveFlushTimeout bounds one flush's database call, so a caller that
-// waits for an in-flight row cannot be held forever by a hung database.
-const queuedSaveFlushTimeout = 30 * time.Second
-
-// save adds txn to pending and waits until it is committed or failed.
-//
-// When ctx ends first: a row no flusher has taken yet is removed from pending
-// and ctx's error is returned, so it is never saved. A row already in a flush
-// may still commit, so save waits for that outcome (bounded by
-// queuedSaveFlushTimeout) and reports it; a request is never told it failed
-// for a row that is then saved and processed.
+// save adds txn to the batch and waits until it is committed or failed.
 func (b *queuedSaveBatcher) save(ctx context.Context, recorder queuedTransactionBatchRecorder, txn *model.Transaction) error {
-	req := &queuedSaveRequest{txn: txn, done: make(chan error, 1)}
-	b.mu.Lock()
-	b.pending = append(b.pending, req)
-	startFlusher := b.flushers < b.maxFlushers
-	if startFlusher {
-		b.flushers++
-	}
-	b.mu.Unlock()
-	if startFlusher {
-		go b.flush(recorder)
-	}
-	select {
-	case err := <-req.done:
-		return err
-	case <-ctx.Done():
-	}
-	b.mu.Lock()
-	if !req.picked {
-		for i, p := range b.pending {
-			if p == req {
-				b.pending = append(b.pending[:i], b.pending[i+1:]...)
-				break
-			}
-		}
-		b.mu.Unlock()
-		return ctx.Err()
-	}
-	b.mu.Unlock()
-	return <-req.done
-}
-
-func (b *queuedSaveBatcher) flush(recorder queuedTransactionBatchRecorder) {
-	for {
-		b.mu.Lock()
-		if len(b.pending) == 0 {
-			b.flushers--
-			b.mu.Unlock()
-			return
-		}
-		n := len(b.pending)
-		if n > b.maxBatch {
-			n = b.maxBatch
-		}
-		batch := make([]*queuedSaveRequest, n)
-		copy(batch, b.pending)
-		for _, req := range batch {
-			req.picked = true
-		}
-		b.pending = append(b.pending[:0], b.pending[n:]...)
-		b.mu.Unlock()
-
-		txns := make([]*model.Transaction, n)
-		for i, req := range batch {
-			txns[i] = req.txn
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), queuedSaveFlushTimeout)
+	saveErr, ctxErr := b.do(ctx, txn, func(ctx context.Context, txns []*model.Transaction) []error {
 		ctx, span := tracer.Start(ctx, "SaveQueuedTransactionBatch")
-		span.SetAttributes(attribute.Int("batch.size", n))
-		errs := recorder.RecordTransactions(ctx, txns)
-		span.End()
-		cancel()
-		for i, req := range batch {
-			var err error
-			if i < len(errs) {
-				err = errs[i]
-			}
-			req.done <- err
-		}
+		defer span.End()
+		span.SetAttributes(attribute.Int("batch.size", len(txns)))
+		return recorder.RecordTransactions(ctx, txns)
+	})
+	if ctxErr != nil {
+		return ctxErr
 	}
+	return saveErr
 }
 
 // indicatorBalanceBatchCreator is implemented by a datasource that can create
@@ -233,26 +156,16 @@ type indicatorBalanceBatchCreator interface {
 	CreateIndicatorBalancesForKeys(ctx context.Context, keys []database.IndicatorKey, ledgerID string) (map[database.IndicatorKey]*model.Balance, error)
 }
 
-// indicatorCreateBatcher is a group commit for new @indicator balances, the
-// same way queuedSaveBatcher is for QUEUED rows: concurrent requests that
-// name new indicators share one INSERT ... ON CONFLICT DO NOTHING and one
-// commit, and each caller continues only after that commit.
+// indicatorCreateBatcher is a group commit for new @indicator balances (see
+// batcher): concurrent requests that name new indicators share one INSERT ...
+// ON CONFLICT DO NOTHING and one commit, and each caller continues only after
+// that commit. ctx is handled as in queuedSaveBatcher: a request not yet taken
+// is withdrawn and gets ctx's error; one already in a flush waits for it,
+// because its balances may be created either way.
 type indicatorCreateBatcher struct {
-	maxBatch    int
-	maxFlushers int
+	batcher[[]database.IndicatorKey, indicatorCreateResult]
 	// onCreated runs once for each balance a flush created.
 	onCreated func(*model.Balance)
-
-	mu       sync.Mutex
-	pending  []*indicatorCreateRequest
-	flushers int
-}
-
-type indicatorCreateRequest struct {
-	keys []database.IndicatorKey
-	done chan indicatorCreateResult
-	// picked is set, under mu, once a flusher has taken the request.
-	picked bool
 }
 
 type indicatorCreateResult struct {
@@ -260,94 +173,53 @@ type indicatorCreateResult struct {
 	err     error
 }
 
-// create adds keys to pending and waits for the flush that creates them. ctx
-// is handled the same way as in queuedSaveBatcher.save: a request not yet
-// taken is withdrawn and gets ctx's error; one already in a flush waits for
-// that flush (bounded by queuedSaveFlushTimeout), because its balances may be
-// created either way.
+func newIndicatorCreateBatcher(maxBatch, maxFlushers int, onCreated func(*model.Balance)) *indicatorCreateBatcher {
+	b := &indicatorCreateBatcher{onCreated: onCreated}
+	b.maxBatch, b.maxFlushers = maxBatch, maxFlushers
+	return b
+}
+
+// create adds keys to the batch and waits for the flush that creates them.
 func (b *indicatorCreateBatcher) create(ctx context.Context, creator indicatorBalanceBatchCreator, keys []database.IndicatorKey) (map[database.IndicatorKey]*model.Balance, error) {
-	req := &indicatorCreateRequest{keys: keys, done: make(chan indicatorCreateResult, 1)}
-	b.mu.Lock()
-	b.pending = append(b.pending, req)
-	startFlusher := b.flushers < b.maxFlushers
-	if startFlusher {
-		b.flushers++
+	res, ctxErr := b.do(ctx, keys, func(ctx context.Context, reqs [][]database.IndicatorKey) []indicatorCreateResult {
+		return b.flush(ctx, creator, reqs)
+	})
+	if ctxErr != nil {
+		return nil, ctxErr
 	}
-	b.mu.Unlock()
-	if startFlusher {
-		go b.flush(creator)
-	}
-	select {
-	case res := <-req.done:
-		return res.created, res.err
-	case <-ctx.Done():
-	}
-	b.mu.Lock()
-	if !req.picked {
-		for i, p := range b.pending {
-			if p == req {
-				b.pending = append(b.pending[:i], b.pending[i+1:]...)
-				break
-			}
-		}
-		b.mu.Unlock()
-		return nil, ctx.Err()
-	}
-	b.mu.Unlock()
-	res := <-req.done
 	return res.created, res.err
 }
 
-func (b *indicatorCreateBatcher) flush(creator indicatorBalanceBatchCreator) {
-	for {
-		b.mu.Lock()
-		if len(b.pending) == 0 {
-			b.flushers--
-			b.mu.Unlock()
-			return
-		}
-		n := len(b.pending)
-		if n > b.maxBatch {
-			n = b.maxBatch
-		}
-		batch := make([]*indicatorCreateRequest, n)
-		copy(batch, b.pending)
-		for _, req := range batch {
-			req.picked = true
-		}
-		b.pending = append(b.pending[:0], b.pending[n:]...)
-		b.mu.Unlock()
-
-		var keys []database.IndicatorKey
-		for _, req := range batch {
-			keys = append(keys, req.keys...)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), queuedSaveFlushTimeout)
-		ctx, span := tracer.Start(ctx, "CreateIndicatorBalanceBatch")
-		span.SetAttributes(attribute.Int("batch.size", n))
-		created, err := creator.CreateIndicatorBalancesForKeys(ctx, keys, GeneralLedgerID)
-		span.End()
-		cancel()
-		if err != nil && n > 1 {
-			// Retry each request on its own, so one bad request gets its own
-			// error and the others are not failed with it.
-			for _, req := range batch {
-				ownCtx, ownCancel := context.WithTimeout(context.Background(), queuedSaveFlushTimeout)
-				own, ownErr := creator.CreateIndicatorBalancesForKeys(ownCtx, req.keys, GeneralLedgerID)
-				ownCancel()
-				b.created(own)
-				req.done <- indicatorCreateResult{created: own, err: ownErr}
-			}
-			continue
-		}
-		b.created(created)
-		for _, req := range batch {
-			req.done <- indicatorCreateResult{created: created, err: err}
-		}
+func (b *indicatorCreateBatcher) flush(ctx context.Context, creator indicatorBalanceBatchCreator, reqs [][]database.IndicatorKey) []indicatorCreateResult {
+	var keys []database.IndicatorKey
+	for _, req := range reqs {
+		keys = append(keys, req...)
 	}
+	ctx, span := tracer.Start(ctx, "CreateIndicatorBalanceBatch")
+	span.SetAttributes(attribute.Int("batch.size", len(reqs)))
+	created, err := creator.CreateIndicatorBalancesForKeys(ctx, keys, GeneralLedgerID)
+	span.End()
+	results := make([]indicatorCreateResult, len(reqs))
+	if err != nil && len(reqs) > 1 {
+		// Retry each request on its own, so one bad request gets its own
+		// error and the others are not failed with it.
+		for i, req := range reqs {
+			ownCtx, ownCancel := context.WithTimeout(context.Background(), queuedSaveFlushTimeout)
+			own, ownErr := creator.CreateIndicatorBalancesForKeys(ownCtx, req, GeneralLedgerID)
+			ownCancel()
+			b.notifyCreated(own)
+			results[i] = indicatorCreateResult{created: own, err: ownErr}
+		}
+		return results
+	}
+	b.notifyCreated(created)
+	for i := range results {
+		results[i] = indicatorCreateResult{created: created, err: err}
+	}
+	return results
 }
 
-func (b *indicatorCreateBatcher) created(created map[database.IndicatorKey]*model.Balance) {
+func (b *indicatorCreateBatcher) notifyCreated(created map[database.IndicatorKey]*model.Balance) {
 	if b.onCreated == nil {
 		return
 	}

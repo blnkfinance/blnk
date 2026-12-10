@@ -63,7 +63,7 @@ func (f *fakeBatchRecorder) RecordTransactions(_ context.Context, txns []*model.
 
 func TestQueuedSaveBatcherGroupsConcurrentSaves(t *testing.T) {
 	rec := &fakeBatchRecorder{release: make(chan struct{}), failRef: "ref-7"}
-	b := &queuedSaveBatcher{maxBatch: 50, maxFlushers: 1}
+	b := newQueuedSaveBatcher(50, 1)
 
 	const n = 40
 	errs := make([]error, n)
@@ -111,7 +111,7 @@ func TestQueuedSaveBatcherGroupsConcurrentSaves(t *testing.T) {
 
 func TestQueuedSaveBatcherCapsBatchSize(t *testing.T) {
 	rec := &fakeBatchRecorder{release: make(chan struct{})}
-	b := &queuedSaveBatcher{maxBatch: 3, maxFlushers: 1}
+	b := newQueuedSaveBatcher(3, 1)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
@@ -210,11 +210,11 @@ func TestIndicatorCreateBatcherGroupsAndIsolatesFailures(t *testing.T) {
 	creator := &fakeIndicatorCreator{release: make(chan struct{})}
 	var createdMu sync.Mutex
 	createdCount := map[string]int{}
-	b := &indicatorCreateBatcher{maxBatch: 50, maxFlushers: 1, onCreated: func(bal *model.Balance) {
+	b := newIndicatorCreateBatcher(50, 1, func(bal *model.Balance) {
 		createdMu.Lock()
 		createdCount[bal.Indicator]++
 		createdMu.Unlock()
-	}}
+	})
 
 	type result struct {
 		created map[database.IndicatorKey]*model.Balance
@@ -297,7 +297,7 @@ func (f *fakeReferenceLookup) TransactionIDsByReference(_ context.Context, refs 
 // reference asked twice in that batch is looked up once.
 func TestReferenceLookupBatcherGroupsAndDedupes(t *testing.T) {
 	src := &fakeReferenceLookup{release: make(chan struct{}), known: map[string]string{"ref-known": "txn_1"}}
-	b := &referenceLookupBatcher{maxBatch: 50, maxFlushers: 1}
+	b := newReferenceLookupBatcher(50, 1)
 	firstDone := make(chan struct{})
 	go func() {
 		_, _, _ = b.lookup(context.Background(), src, "ref-first")
@@ -372,7 +372,7 @@ func TestAcceptBalanceCacheForgetUsesReverseIndex(t *testing.T) {
 // it gets ctx's error and the row is never written.
 func TestQueuedSaveBatcherCancelBeforePickWithdrawsRow(t *testing.T) {
 	rec := &fakeBatchRecorder{release: make(chan struct{})}
-	b := &queuedSaveBatcher{maxBatch: 50, maxFlushers: 1}
+	b := newQueuedSaveBatcher(50, 1)
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- b.save(context.Background(), rec, &model.Transaction{Reference: "ref-first"}) }()
 	require.Eventually(t, func() bool {
@@ -413,7 +413,7 @@ func TestQueuedSaveBatcherCancelBeforePickWithdrawsRow(t *testing.T) {
 // failed.
 func TestQueuedSaveBatcherCancelAfterPickWaitsForOutcome(t *testing.T) {
 	rec := &fakeBatchRecorder{release: make(chan struct{})}
-	b := &queuedSaveBatcher{maxBatch: 50, maxFlushers: 1}
+	b := newQueuedSaveBatcher(50, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- b.save(ctx, rec, &model.Transaction{Reference: "ref-inflight"}) }()
@@ -440,7 +440,7 @@ func TestQueuedSaveBatcherCancelAfterPickWaitsForOutcome(t *testing.T) {
 func TestIndicatorCreateBatcherHonoursCtx(t *testing.T) {
 	t.Run("withdrawn before pick", func(t *testing.T) {
 		creator := &fakeIndicatorCreator{release: make(chan struct{})}
-		b := &indicatorCreateBatcher{maxBatch: 50, maxFlushers: 1}
+		b := newIndicatorCreateBatcher(50, 1, nil)
 		firstDone := make(chan error, 1)
 		go func() {
 			_, err := b.create(context.Background(), creator, []database.IndicatorKey{{Indicator: "@first", Currency: "USD"}})
@@ -473,7 +473,7 @@ func TestIndicatorCreateBatcherHonoursCtx(t *testing.T) {
 	})
 	t.Run("in flight waits", func(t *testing.T) {
 		creator := &fakeIndicatorCreator{release: make(chan struct{})}
-		b := &indicatorCreateBatcher{maxBatch: 50, maxFlushers: 1}
+		b := newIndicatorCreateBatcher(50, 1, nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		type out struct {
 			created map[database.IndicatorKey]*model.Balance

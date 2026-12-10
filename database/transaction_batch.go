@@ -141,27 +141,6 @@ type IndicatorKey struct {
 	Currency  string
 }
 
-// CreateIndicatorBalancesIfAbsent creates the balances for one or more
-// @indicators in a currency, skipping any that already exist, in one
-// statement. It returns the balances it created, keyed by indicator; an
-// indicator missing from the result already had a balance (or another
-// request created it first) and the caller reads the existing row.
-func (d Datasource) CreateIndicatorBalancesIfAbsent(ctx context.Context, indicators []string, currency, ledgerID string) (map[string]*model.Balance, error) {
-	keys := make([]IndicatorKey, len(indicators))
-	for i, indicator := range indicators {
-		keys[i] = IndicatorKey{Indicator: indicator, Currency: currency}
-	}
-	created, err := d.CreateIndicatorBalancesForKeys(ctx, keys, ledgerID)
-	if err != nil {
-		return nil, err
-	}
-	byIndicator := make(map[string]*model.Balance, len(created))
-	for key, balance := range created {
-		byIndicator[key.Indicator] = balance
-	}
-	return byIndicator, nil
-}
-
 // CreateIndicatorBalancesForKeys creates the balances for any number of
 // @indicator and currency pairs with one INSERT ... ON CONFLICT DO NOTHING,
 // so the new balances of many requests cost one round trip and one commit.
