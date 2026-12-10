@@ -316,7 +316,7 @@ func (q *Queue) Enqueue(ctx context.Context, transaction *model.Transaction) err
 		return err
 	}
 	task := q.geTask(transaction, payload)
-	_, err = q.Client.EnqueueContext(ctx, task, asynq.MaxRetry(q.config.Queue.MaxRetryAttempts))
+	err = q.enqueueTransactionTask(ctx, task, queuedTaskID(transaction))
 	if err != nil {
 		logrus.WithError(err).WithField("reference", transaction.Reference).Error("failed to enqueue transaction")
 		return err
@@ -409,12 +409,60 @@ func (q *Queue) QueueInflightExpiry(ctx context.Context, transaction *model.Tran
 func (q *Queue) geTask(transaction *model.Transaction, payload []byte) *asynq.Task {
 	queueName := q.transactionQueueName(transaction)
 
-	taskOptions := []asynq.Option{asynq.TaskID(transaction.TransactionID), asynq.Queue(queueName)}
+	taskOptions := []asynq.Option{asynq.TaskID(queuedTaskID(transaction)), asynq.Queue(queueName)}
 	if !transaction.ScheduledFor.IsZero() {
 		taskOptions = append(taskOptions, asynq.ProcessIn(time.Until(transaction.ScheduledFor)))
 	}
 
 	return asynq.NewTask(queueName, payload, taskOptions...)
+}
+
+// queuedTaskID is the asynq task ID of a transaction task. A queue copy of a QUEUED or
+// SCHEDULED row (see createQueueCopy) uses that row's ID, its ParentTransaction: each row is
+// enqueued once (a split leg is its own row), and a coalescing leader that applied the row can
+// work the task ID out again and drop the task (see removeCoalescedMemberTasks). Any other
+// transaction task keeps its own TransactionID; a commit of an inflight transaction, for one,
+// carries the inflight transaction as its parent, and one inflight transaction can be committed
+// in parts.
+func queuedTaskID(transaction *model.Transaction) string {
+	if transaction.ParentTransaction != "" &&
+		(transaction.Status == StatusQueued || transaction.Status == StatusScheduled) {
+		return transaction.ParentTransaction
+	}
+	return transaction.TransactionID
+}
+
+// enqueueTransactionTask enqueues a transaction task. When a task with the same ID already
+// exists, the row is already queued if that task is pending, active, scheduled or waiting for a
+// retry, and the call succeeds. A task that is archived or completed will not run again, so it
+// is deleted and the task enqueued again: a row is never left with no live task.
+func (q *Queue) enqueueTransactionTask(ctx context.Context, task *asynq.Task, taskID string) error {
+	opts := []asynq.Option{asynq.MaxRetry(q.config.Queue.MaxRetryAttempts)}
+	_, err := q.Client.EnqueueContext(ctx, task, opts...)
+	if err == nil || !errors.Is(err, asynq.ErrTaskIDConflict) || q.Inspector == nil {
+		return err
+	}
+	queueName := task.Type()
+	info, infoErr := q.Inspector.GetTaskInfo(queueName, taskID)
+	switch {
+	case infoErr == nil && (info.State == asynq.TaskStateArchived || info.State == asynq.TaskStateCompleted):
+		if delErr := q.Inspector.DeleteTask(queueName, taskID); delErr != nil && !errors.Is(delErr, asynq.ErrTaskNotFound) {
+			return fmt.Errorf("delete finished task %s before re-enqueue: %w", taskID, delErr)
+		}
+	case infoErr == nil:
+		// Pending, active, scheduled, retry or aggregating: the row is already queued.
+		return nil
+	case errors.Is(infoErr, asynq.ErrTaskNotFound) || errors.Is(infoErr, asynq.ErrQueueNotFound):
+		// The task finished and was removed between the two calls; enqueue it again.
+	default:
+		return fmt.Errorf("inspect conflicting task %s: %w", taskID, infoErr)
+	}
+	_, err = q.Client.EnqueueContext(ctx, task, opts...)
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		// Another caller re-enqueued it first.
+		return nil
+	}
+	return err
 }
 
 func (q *Queue) transactionQueueName(transaction *model.Transaction) string {

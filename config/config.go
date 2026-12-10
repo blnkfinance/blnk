@@ -76,7 +76,7 @@ var (
 		IndexQueue:                      "new:index",
 		InflightExpiryQueue:             "new:inflight-expiry",
 		InflightCommitQueue:             "new:inflight-commit",
-		NumberOfQueues:                  20,
+		NumberOfQueues:                  1,
 		EnableHotLane:                   false,
 		HotQueueName:                    "hot_transactions",
 		HotQueueConcurrency:             1,
