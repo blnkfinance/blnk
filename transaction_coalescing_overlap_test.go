@@ -120,7 +120,8 @@ func TestCoalescedBatchWithAppliedLeaderIsAcknowledged(t *testing.T) {
 }
 
 // runConcurrentQueueWorkers processes every task through ProcessQueuedTransaction with the
-// given number of workers taking tasks in queue order, as the queue workers do.
+// given number of workers taking tasks in queue order, as the queue workers do, and fails on
+// any error the queue worker would not acknowledge.
 func runConcurrentQueueWorkers(t *testing.T, b *Blnk, copies []*model.Transaction, workers int) {
 	t.Helper()
 	tasks := make(chan *model.Transaction)
@@ -131,7 +132,10 @@ func runConcurrentQueueWorkers(t *testing.T, b *Blnk, copies []*model.Transactio
 		go func() {
 			defer wg.Done()
 			for txn := range tasks {
-				if _, err := b.ProcessQueuedTransaction(context.Background(), txn, false); err != nil {
+				_, err := b.ProcessQueuedTransaction(context.Background(), txn, false)
+				// The queue worker acknowledges a duplicate reference: the task was applied by
+				// another worker between its checks and its single-transaction attempt.
+				if err != nil && !IsDuplicateReferenceError(err) {
 					errs <- err
 				}
 			}
