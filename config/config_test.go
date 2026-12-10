@@ -89,8 +89,8 @@ func TestValidateAndAddDefaults(t *testing.T) {
 	if cnf.Transaction.LockWaitTimeout != 3*time.Second {
 		t.Errorf("Expected default lock wait timeout %s, got %s", 3*time.Second, cnf.Transaction.LockWaitTimeout)
 	}
-	if !cnf.Transaction.EnableCoalescing {
-		t.Errorf("Expected coalescing to default to enabled")
+	if cnf.Transaction.EnableCoalescing {
+		t.Errorf("validateAndAddDefaults must not turn coalescing back on; the loader seeds the default")
 	}
 }
 

@@ -31,9 +31,9 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 			balances := map[string]*model.Balance{source.BalanceID: source, destination.BalanceID: destination}
 
 			if stage == "leader recheck" {
-				ds.On("QueuedTransactionHasChild", mock.Anything, leader.ParentTransaction).Return(false, failure).Once()
+				ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(nil, failure).Once()
 			} else {
-				ds.On("QueuedTransactionHasChild", mock.Anything, leader.ParentTransaction).Return(false, nil).Once()
+				ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
 				switch stage {
 				case "balance lookup":
 					ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(nil, failure).Once()
@@ -132,7 +132,8 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 	leader, sibling := postingTxn("leader", 30), postingTxn("sibling", 20)
 	source, destination := postingBalance(leader.Source, 100), postingBalance(leader.Destination, 0)
 	source.QueuedDebitBalance, destination.QueuedCreditBalance = big.NewInt(50), big.NewInt(50)
-	ds.On("QueuedTransactionHasChild", mock.Anything, leader.ParentTransaction).Return(false, nil).Twice()
+	ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
+	ds.On("QueuedTransactionHasChild", mock.Anything, leader.ParentTransaction).Return(false, nil).Once()
 	ds.On("GetBalanceByID", source.BalanceID, []string(nil), true).Return(source, nil).Once()
 	ds.On("GetBalanceByID", destination.BalanceID, []string(nil), true).Return(destination, nil).Once()
 	ds.On("GetExistingTransactionReferences", mock.Anything, []string{leader.Reference, sibling.Reference}).Return(map[string]struct{}{}, nil).Once()
@@ -162,7 +163,7 @@ func TestCoalescedCreditCanFundLaterDebitWithOneAtomicWrite(t *testing.T) {
 		"source": postingBalance("source", 100), "middle": postingBalance("middle", 0), "destination": postingBalance("destination", 0),
 	}
 	balances["source"].TrackFundLineage, balances["middle"].TrackFundLineage = true, true
-	ds.On("QueuedTransactionHasChild", mock.Anything, first.ParentTransaction).Return(false, nil).Once()
+	ds.On("GetAppliedQueuedParents", mock.Anything, []string{first.ParentTransaction, second.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
 	ds.On("GetBalancesByIDsLite", mock.Anything, ids).Return(balances, nil).Once()
 	ds.On("GetExistingTransactionReferences", mock.Anything, []string{first.Reference, second.Reference}).Return(map[string]struct{}{}, nil).Once()
 	ds.On("RecordTransactionsWithBalanceSetAndOutboxes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).

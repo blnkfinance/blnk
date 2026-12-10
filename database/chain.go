@@ -19,10 +19,12 @@ package database
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/lib/pq"
 	"go.opentelemetry.io/otel"
 )
 
@@ -74,13 +76,7 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 		return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan unchained transactions", err)
 	}
 
-	type link struct {
-		id       int64
-		seq      int64
-		prevHash string
-		hash     string
-	}
-	var batch []link
+	var batch []chainLink
 	for rows.Next() {
 		var id int64
 		var r model.ChainRow
@@ -93,7 +89,7 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 		prev := head
 		head = model.ComputeChainHash(prev, r)
 		lastSeq++
-		batch = append(batch, link{id: id, seq: lastSeq, prevHash: prev, hash: head})
+		batch = append(batch, chainLink{id: id, seq: lastSeq, prevHash: prev, hash: head})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -110,16 +106,8 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 		return 0, nil
 	}
 
-	stmt, err := tx.PrepareContext(ctx,
-		`UPDATE blnk.transactions SET chain_seq = $1, chain_prev_hash = $2, chain_hash = $3 WHERE id = $4`)
-	if err != nil {
-		return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to prepare chain update", err)
-	}
-	defer func() { _ = stmt.Close() }()
-	for _, l := range batch {
-		if _, err := stmt.ExecContext(ctx, l.seq, l.prevHash, l.hash, l.id); err != nil {
-			return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to write chain link", err)
-		}
+	if err := writeChainLinksInTx(ctx, tx, batch); err != nil {
+		return 0, err
 	}
 
 	if _, err := tx.ExecContext(ctx,
@@ -135,6 +123,55 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 
 	span.AddEvent("Chained transaction batch")
 	return len(batch), nil
+}
+
+// chainLink is the chain position computed for one transaction row.
+type chainLink struct {
+	id       int64
+	seq      int64
+	prevHash string
+	hash     string
+}
+
+// chainLinkUpdateChunkSize bounds how many rows one chain UPDATE carries, so a large
+// batch does not build one very large statement.
+var chainLinkUpdateChunkSize = 1000
+
+const updateChainLinksQuery = `
+		UPDATE blnk.transactions AS t
+		SET chain_seq = v.seq, chain_prev_hash = v.prev_hash, chain_hash = v.hash
+		FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[]) AS v(id, seq, prev_hash, hash)
+		WHERE t.id = v.id`
+
+// writeChainLinksInTx writes the chain columns of a sealed batch with one UPDATE per
+// chunk instead of one per row. The sequence numbers and hashes are computed by the
+// caller exactly as before, so the rows written are the same. Every row in the chunk
+// must be updated; otherwise the batch is rolled back rather than leaving a gap.
+func writeChainLinksInTx(ctx context.Context, tx *sql.Tx, links []chainLink) error {
+	for start := 0; start < len(links); start += chainLinkUpdateChunkSize {
+		end := start + chainLinkUpdateChunkSize
+		if end > len(links) {
+			end = len(links)
+		}
+		chunk := links[start:end]
+		ids := make([]int64, len(chunk))
+		seqs := make([]int64, len(chunk))
+		prevHashes := make([]string, len(chunk))
+		hashes := make([]string, len(chunk))
+		for i, l := range chunk {
+			ids[i], seqs[i], prevHashes[i], hashes[i] = l.id, l.seq, l.prevHash, l.hash
+		}
+		res, err := tx.ExecContext(ctx, updateChainLinksQuery,
+			pq.Array(ids), pq.Array(seqs), pq.Array(prevHashes), pq.Array(hashes))
+		if err != nil {
+			return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to write chain links", err)
+		}
+		if n, err := res.RowsAffected(); err == nil && n != int64(len(chunk)) {
+			return apierror.NewAPIError(apierror.ErrInternalServer,
+				fmt.Sprintf("Failed to write chain links: updated %d of %d rows", n, len(chunk)), nil)
+		}
+	}
+	return nil
 }
 
 // GetChainState returns the global chain bookmark row.

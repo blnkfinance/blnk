@@ -52,6 +52,10 @@ type Blnk struct {
 	config      *config.Configuration
 	cache       cache.Cache
 	hotPairs    *hotpairs.Manager
+
+	// queuedBatches tracks coalesced batches in flight and recently committed in this
+	// process. Nil disables the in-process shortcut; every check then goes to the database.
+	queuedBatches *queuedBatchTracker
 }
 
 const (
@@ -154,6 +158,8 @@ func NewBlnk(db database.IDataSource) (*Blnk, error) {
 		config:      configuration,
 		cache:       newCache,
 		hotPairs:    hotPairManager,
+
+		queuedBatches: newQueuedBatchTracker(),
 	}
 
 	notification.RegisterWebhookSender(func(event string, payload interface{}) error {

@@ -69,6 +69,7 @@ type queuedBatchPostCommitWork struct {
 type queuedBatchPersistResult struct {
 	orderedBalances []*model.Balance
 	postCommitWork  []queuedBatchPostCommitWork
+	committed       []*model.Transaction
 }
 
 type transactionExecutionMode string
