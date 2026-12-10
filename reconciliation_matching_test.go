@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/blnkfinance/blnk/config"
 	"github.com/blnkfinance/blnk/database/mocks"
 	"github.com/blnkfinance/blnk/model"
 )
@@ -782,4 +783,78 @@ func TestRecon_OneToOne_ExternalTransactionMatchedAtMostOnceConcurrently(t *test
 	require.Len(t, matches, 1, "one external transaction must emit at most one match across concurrent workers")
 	assert.Equal(t, "ext_single", matches[0].ExternalTransactionID)
 	assert.Empty(t, unmatched)
+}
+
+func TestRecon_ManyToOne_MultiPageNoDoubleReporting(t *testing.T) {
+	storeReconEngineConfig()
+	cnf, err := config.Fetch()
+	require.NoError(t, err)
+	cnf.Transaction.BatchSize = 1
+
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "amount", Operator: "equals", AllowableDrift: 0.01},
+		{Field: "currency", Operator: "equals"},
+	}}}
+
+	// Page 1 has a non-matching group; page 2 has the matching group.
+	mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload_1", "reference", 1, int64(0)).
+		Return(map[string][]*model.Transaction{
+			"grp-1": {{TransactionID: "ext_p1", Reference: "grp-1", Amount: 50, Currency: "USD", CreatedAt: reconBaseTime}},
+		}, nil).Once()
+	mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload_1", "reference", 1, int64(1)).
+		Return(map[string][]*model.Transaction{
+			"grp-2": {{TransactionID: "ext_p2", Reference: "grp-2", Amount: 100, Currency: "USD", CreatedAt: reconBaseTime}},
+		}, nil).Once()
+
+	internal := []*model.Transaction{
+		{TransactionID: "int_target", Reference: "grp-2", Amount: 100, Currency: "USD", CreatedAt: reconBaseTime},
+	}
+
+	matches, unmatched := b.manyToOneReconciliation(context.Background(), internal, "upload_1", "reference", rules, true)
+	require.Len(t, matches, 1)
+	assert.Equal(t, "int_target", matches[0].InternalTransactionID)
+	assert.Equal(t, "ext_p2", matches[0].ExternalTransactionID)
+	assert.Empty(t, unmatched, "transaction matched on page 2 must not be reported unmatched from page 1")
+	mockDS.AssertExpectations(t)
+}
+
+func TestRecon_OneToMany_MultiPageNoDoubleReporting(t *testing.T) {
+	storeReconEngineConfig()
+	cnf, err := config.Fetch()
+	require.NoError(t, err)
+	cnf.Transaction.BatchSize = 1
+
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "amount", Operator: "equals", AllowableDrift: 0.01},
+		{Field: "currency", Operator: "equals"},
+	}}}
+
+	// Page 1 matches ext_1; page 2 has a non-matching group; ext_2 stays unmatched once.
+	mockDS.On("GroupTransactions", mock.Anything, "reference", 1, int64(0)).
+		Return(map[string][]*model.Transaction{
+			"grp-1": {{TransactionID: "int_p1", Reference: "grp-1", Amount: 100, Currency: "USD", CreatedAt: reconBaseTime}},
+		}, nil).Once()
+	mockDS.On("GroupTransactions", mock.Anything, "reference", 1, int64(1)).
+		Return(map[string][]*model.Transaction{
+			"grp-2": {{TransactionID: "int_p2", Reference: "grp-2", Amount: 50, Currency: "USD", CreatedAt: reconBaseTime}},
+		}, nil).Once()
+	mockDS.On("GroupTransactions", mock.Anything, "reference", 1, int64(2)).
+		Return(map[string][]*model.Transaction{}, nil).Once()
+
+	external := []*model.Transaction{
+		{TransactionID: "ext_hit", Reference: "grp-1", Amount: 100, Currency: "USD", CreatedAt: reconBaseTime},
+		{TransactionID: "ext_miss", Reference: "grp-3", Amount: 999, Currency: "USD", CreatedAt: reconBaseTime},
+	}
+
+	matches, unmatched := b.oneToManyReconciliation(context.Background(), external, "reference", rules, false)
+	require.Len(t, matches, 1)
+	assert.Equal(t, "ext_hit", matches[0].ExternalTransactionID)
+	assert.Equal(t, []string{"ext_miss"}, unmatched, "each unmatched input must be reported once and matched inputs must not appear in unmatched")
+	mockDS.AssertExpectations(t)
 }
