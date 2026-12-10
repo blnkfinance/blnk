@@ -227,6 +227,12 @@ func (l *Blnk) persistQueuedTransactionBatchWithClaim(ctx context.Context, trans
 	}
 	claim.done(queuedBatchParentIDs(result.committed))
 
+	// The batch has committed: drop the siblings' pending queue tasks so the worker does not
+	// dequeue each one only to acknowledge it as already applied.
+	if removed := l.removeCoalescedMemberTasks(ctx, result.committed); removed > 0 {
+		span.SetAttributes(attribute.Int("batch.member_tasks_removed", removed))
+	}
+
 	l.runQueuedBatchPostCommitWork(ctx, span, result)
 	return nil
 }
