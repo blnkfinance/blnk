@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/blnkfinance/blnk/model"
 	"github.com/hibiken/asynq"
@@ -99,6 +100,52 @@ func TestBulkEnqueueAbortSurvivesRedisLossForWorkersAndRecovery(t *testing.T) {
 				}
 				require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, pending))
 			}
+		})
+	}
+}
+
+func TestAtomicAbortKeepsPendingPaymentsRejectedAfterMarkerLoss(t *testing.T) {
+	for _, scenario := range []string{"scheduled payment", "queued payment with unrelated child"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			b, ds := newCoreTestBlnk(t)
+			source, destination := newBalancePair(t, ds)
+			batchID := model.GenerateUUIDWithSuffix("bulk")
+			item := &model.Transaction{
+				Source: source.BalanceID, Destination: destination.BalanceID, Reference: model.GenerateUUIDWithSuffix("item"),
+				Amount: 10, Precision: 100, Currency: "USD", AllowOverdraft: true, Atomic: true,
+			}
+			if scenario == "scheduled payment" {
+				item.ScheduledFor = time.Now().Add(-time.Minute)
+			}
+			_, err := b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false)
+			require.NoError(t, err)
+			if scenario == "queued payment with unrelated child" {
+				// A separate payment can use the same parent and movement with its own reference.
+				other := item.Clone()
+				other.ParentTransaction, other.TransactionID = item.TransactionID, ""
+				other.Reference = model.GenerateUUIDWithSuffix("other")
+				other.MetaData, other.Atomic, other.SkipQueue = nil, false, true
+				_, err = b.QueueTransaction(ctx, other)
+				require.NoError(t, err)
+			}
+			before := balanceOf(t, ds, source.BalanceID)
+			_, err = b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
+			require.NoError(t, err)
+			require.NoError(t, b.redis.Del(ctx, atomicBatchFailedKey(batchID), atomicBatchReportedKey(batchID)).Err())
+
+			original, err := ds.GetTransaction(ctx, item.TransactionID)
+			require.NoError(t, err)
+			// Simulate delivery after the request returned and Redis lost the marker.
+			require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, original))
+			child, err := ds.GetTransactionByRef(ctx, item.Reference+"_q")
+			require.NoError(t, err)
+			require.Equal(t, StatusRejected, child.Status)
+			require.Equal(t, original.TransactionID, child.ParentTransaction)
+			require.Equal(t, before, balanceOf(t, ds, source.BalanceID))
+			pending, err := ds.GetPendingAtomicBatchTransaction(ctx, batchID)
+			require.NoError(t, err)
+			require.Nil(t, pending)
 		})
 	}
 }
