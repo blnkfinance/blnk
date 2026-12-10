@@ -288,6 +288,9 @@ func (cnf *Configuration) RemoteMonitoringDSN() string {
 func newConfigurationWithDefaults() Configuration {
 	var cnf Configuration
 	cnf.Transaction.HashChain.Enabled = true
+	// Coalescing is on by default. It is seeded here, before the file and the
+	// environment are read, so an explicit false from either is honoured.
+	cnf.Transaction.EnableCoalescing = defaultTransaction.EnableCoalescing
 	return cnf
 }
 
@@ -490,11 +493,13 @@ func (cnf *Configuration) setTransactionDefaults() {
 	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second {
 		cnf.Transaction.AtomicRollbackTimeout = cnf.Transaction.AtomicRollbackTimeout * time.Second
 	}
-	if !cnf.Transaction.EnableCoalescing {
-		cnf.Transaction.EnableCoalescing = defaultTransaction.EnableCoalescing
-	}
 	if cnf.Transaction.IndexQueuePrefix == "" {
 		cnf.Transaction.IndexQueuePrefix = defaultTransaction.IndexQueuePrefix
+	}
+	if cnf.Transaction.EnableCoalescing && cnf.Transaction.BatchSize < 2 {
+		logrus.WithField("batch_size", cnf.Transaction.BatchSize).Warn(
+			"transaction coalescing is enabled but batch_size is below 2, so queued transactions will not be coalesced; " +
+				"set BLNK_TRANSACTION_BATCH_SIZE to 2 or more, or set BLNK_TRANSACTION_ENABLE_COALESCING=false to turn it off explicitly")
 	}
 }
 
