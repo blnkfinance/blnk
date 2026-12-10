@@ -73,6 +73,7 @@ type transaction interface {
 	BatchHasRejectedTransaction(ctx context.Context, batchID string) (bool, error)                                        // Reads durable atomic batch failure state without cache
 	GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error)                     // Reads an unprocessed queued original without cached parent pages
 	QueuedTransactionHasChild(ctx context.Context, transactionID string) (bool, error)
+	GetAppliedQueuedParents(ctx context.Context, parentIDs []string) (map[string]struct{}, error)
 	GetQueuedTransactionsForCoalescing(ctx context.Context, source, destination, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error)
 	GetQueuedTransactionsForSourceCoalescing(ctx context.Context, source, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error)
 	GetQueuedTransactionsForDestinationCoalescing(ctx context.Context, destination, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error)

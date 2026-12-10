@@ -458,6 +458,45 @@ func TestGetExistingTransactionReferences_Success(t *testing.T) {
 	assert.NotContains(t, existing, "ref789_q")
 }
 
+func TestGetAppliedQueuedParents(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	ds := Datasource{Conn: db}
+
+	mock.ExpectQuery("SELECT DISTINCT parent_transaction FROM blnk.transactions WHERE parent_transaction = ANY\\(\\$1\\)").
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"parent_transaction"}).AddRow("txn_a").AddRow("txn_c"))
+
+	applied, err := ds.GetAppliedQueuedParents(context.Background(), []string{"txn_a", "txn_b", "txn_c"})
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]struct{}{"txn_a": {}, "txn_c": {}}, applied)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetAppliedQueuedParents_EmptyInputSkipsQuery(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	ds := Datasource{Conn: db}
+
+	applied, err := ds.GetAppliedQueuedParents(context.Background(), nil)
+	assert.NoError(t, err)
+	assert.Empty(t, applied)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetAppliedQueuedParents_QueryError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	ds := Datasource{Conn: db}
+
+	mock.ExpectQuery("SELECT DISTINCT parent_transaction").WillReturnError(assert.AnError)
+	_, err = ds.GetAppliedQueuedParents(context.Background(), []string{"txn_a"})
+	assert.Error(t, err)
+}
+
 func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)

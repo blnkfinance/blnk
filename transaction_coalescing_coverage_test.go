@@ -641,7 +641,8 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 		sibling.ParentTransaction = ""
 		// Not applied when the task starts, applied by another batch once the lock is held.
 		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, nil).Once()
-		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(true, nil).Once()
+		ds.On("GetAppliedQueuedParents", mock.Anything, mock.Anything).
+			Return(map[string]struct{}{txn.ParentTransaction: {}}, nil).Once()
 		ds.On("GetQueuedTransactionsForCoalescing", mock.Anything, txn.Source, txn.Destination,
 			txn.Currency, txn.ParentTransaction, mock.Anything, 9).
 			Return([]*model.Transaction{sibling}, nil).Once()

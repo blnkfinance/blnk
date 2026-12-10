@@ -68,6 +68,21 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 		return false, nil
 	}
 
+	// A batch in this worker process may already contain this transaction. Wait for it to
+	// finish instead of building a competing batch around the same rows; if it committed the
+	// transaction, the task is done without a database round trip.
+	if l.queuedBatches.appliedAfterWait(ctx, transaction.ParentTransaction) {
+		logrus.WithFields(logrus.Fields{
+			"transaction_id": transaction.TransactionID,
+			"parent":         transaction.ParentTransaction,
+			"applied_by":     "local_batch",
+		}).Info("Queued transaction already applied; skipping coalescing")
+		metrics.TransactionBatchTotal.Add(ctx, 1,
+			otelmetric.WithAttributes(attribute.String("result", "skipped")),
+		)
+		return true, nil
+	}
+
 	// An earlier batch may already have applied this transaction as one of its siblings, while
 	// its own queue task was still pending. Its work is done, so acknowledge it rather than
 	// building, locking and validating a batch around it that is bound to fail open.
@@ -114,7 +129,10 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 		return false, nil
 	}
 
-	if err := l.persistQueuedTransactionBatch(ctx, batch); err != nil {
+	claim := l.queuedBatches.claim(queuedBatchParentIDs(batch))
+	defer claim.done(nil)
+
+	if err := l.persistQueuedTransactionBatchWithClaim(ctx, batch, claim); err != nil {
 		if errors.Is(err, errQueuedBatchLeaderApplied) {
 			logrus.WithFields(logrus.Fields{
 				"transaction_id": transaction.TransactionID,
@@ -166,6 +184,14 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 // persistQueuedTransactionBatch acquires the balance-set lock, prepares the batch in memory,
 // commits the final state atomically, and dispatches post-commit side effects.
 func (l *Blnk) persistQueuedTransactionBatch(ctx context.Context, transactions []*model.Transaction) error {
+	return l.persistQueuedTransactionBatchWithClaim(ctx, transactions, nil)
+}
+
+// persistQueuedTransactionBatchWithClaim is persistQueuedTransactionBatch for a leader that
+// registered the batch as in flight. The claim is released with the committed parents as soon
+// as the batch commits, before post-commit work runs, so other tasks for the same rows can
+// acknowledge straight away.
+func (l *Blnk) persistQueuedTransactionBatchWithClaim(ctx context.Context, transactions []*model.Transaction, claim *queuedBatchClaim) error {
 	ctx, span := tracer.Start(ctx, "RecordQueuedTransactionBatch")
 	defer span.End()
 
@@ -190,9 +216,55 @@ func (l *Blnk) persistQueuedTransactionBatch(ctx context.Context, transactions [
 	if err != nil {
 		return err
 	}
+	claim.done(queuedBatchParentIDs(result.committed))
 
 	l.runQueuedBatchPostCommitWork(ctx, span, result)
 	return nil
+}
+
+// dropAppliedQueuedBatchMembers removes batch members whose queued original already has a
+// child. It must run while the balance-set lock is held. When the leader itself is already
+// applied the whole batch is abandoned with errQueuedBatchLeaderApplied, as before.
+func (l *Blnk) dropAppliedQueuedBatchMembers(ctx context.Context, span trace.Span, transactions []*model.Transaction) ([]*model.Transaction, error) {
+	parents := queuedBatchParentIDs(transactions)
+	if len(parents) == 0 {
+		return transactions, nil
+	}
+
+	applied, err := l.datasource.GetAppliedQueuedParents(ctx, parents)
+	if err != nil {
+		return nil, fmt.Errorf("failed to recheck queued batch members: %w", err)
+	}
+	if len(applied) == 0 {
+		return transactions, nil
+	}
+	if leader := transactions[0]; leader.ParentTransaction != "" {
+		if _, ok := applied[leader.ParentTransaction]; ok {
+			return nil, errQueuedBatchLeaderApplied
+		}
+	}
+
+	kept := make([]*model.Transaction, 0, len(transactions))
+	for _, txn := range transactions {
+		if txn != nil && txn.ParentTransaction != "" {
+			if _, ok := applied[txn.ParentTransaction]; ok {
+				continue
+			}
+		}
+		kept = append(kept, txn)
+	}
+
+	dropped := len(transactions) - len(kept)
+	logrus.WithFields(logrus.Fields{
+		"parent":     transactions[0].ParentTransaction,
+		"batch_size": len(transactions),
+		"dropped":    dropped,
+	}).Info("Dropped already applied members from coalesced batch")
+	span.AddEvent("Dropped already applied batch members", trace.WithAttributes(
+		attribute.Int("batch.dropped", dropped),
+		attribute.Int("batch.kept", len(kept)),
+	))
+	return kept, nil
 }
 
 // validateQueuedBatchCurrencies ensures that every transaction in a coalesced batch uses the
@@ -217,16 +289,12 @@ func validateQueuedBatchCurrencies(transactions []*model.Transaction) error {
 func (l *Blnk) persistQueuedTransactionBatchLocked(ctx context.Context, span trace.Span, locker *redlock.MultiLocker, balanceIDs []string, transactions []*model.Transaction) (queuedBatchPersistResult, error) {
 	defer l.releaseLock(ctx, locker)
 
-	// The applied check before the lock can race with another worker's batch on the same
-	// balances, which holds this lock until it commits, so check the leader again now.
-	if leader := transactions[0]; leader.ParentTransaction != "" {
-		applied, err := l.datasource.QueuedTransactionHasChild(ctx, leader.ParentTransaction)
-		if err != nil {
-			return queuedBatchPersistResult{}, fmt.Errorf("failed to recheck queued batch leader: %w", err)
-		}
-		if applied {
-			return queuedBatchPersistResult{}, errQueuedBatchLeaderApplied
-		}
+	// The batch was built before the lock was taken, so another worker's batch on the same
+	// balances may have applied some of its members while this one waited. Any writer of these
+	// rows needs this lock, so the check is exact now: drop what is already applied.
+	transactions, err := l.dropAppliedQueuedBatchMembers(ctx, span, transactions)
+	if err != nil {
+		return queuedBatchPersistResult{}, err
 	}
 
 	balancesByID, orderedBalances, err := l.loadBalancesForQueuedBatch(ctx, balanceIDs)
@@ -267,6 +335,7 @@ func (l *Blnk) persistQueuedTransactionBatchLocked(ctx context.Context, span tra
 	return queuedBatchPersistResult{
 		orderedBalances: orderedBalances,
 		postCommitWork:  postCommitWork,
+		committed:       finalizedTransactions,
 	}, nil
 }
 

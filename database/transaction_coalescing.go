@@ -25,6 +25,7 @@ import (
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/lib/pq"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -51,6 +52,50 @@ func (d Datasource) QueuedTransactionHasChild(ctx context.Context, transactionID
 	}
 
 	return exists, nil
+}
+
+// GetAppliedQueuedParents returns which of the given queued transactions already have a child,
+// that is, whose work has already been applied. It returns an empty set for empty input
+// without touching the database.
+func (d Datasource) GetAppliedQueuedParents(ctx context.Context, parentIDs []string) (map[string]struct{}, error) {
+	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetAppliedQueuedParents")
+	defer span.End()
+
+	applied := make(map[string]struct{})
+	if len(parentIDs) == 0 {
+		return applied, nil
+	}
+
+	rows, err := d.Conn.QueryContext(ctx, `
+		SELECT DISTINCT parent_transaction
+		FROM blnk.transactions
+		WHERE parent_transaction = ANY($1)
+	`, pq.Array(parentIDs))
+	if err != nil {
+		span.RecordError(err)
+		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check queued transactions for existing children", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			logrus.Errorf("Error closing rows: %v", err)
+		}
+	}()
+
+	for rows.Next() {
+		var parent string
+		if err := rows.Scan(&parent); err != nil {
+			span.RecordError(err)
+			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan applied queued transaction", err)
+		}
+		applied[parent] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating applied queued transactions", err)
+	}
+
+	span.SetAttributes(attribute.Int("parents.requested", len(parentIDs)), attribute.Int("parents.applied", len(applied)))
+	return applied, nil
 }
 
 func (d Datasource) GetQueuedTransactionsForCoalescing(ctx context.Context, source, destination, currency, excludeTransactionID string, createdAtOrAfter time.Time, limit int) ([]*model.Transaction, error) {
