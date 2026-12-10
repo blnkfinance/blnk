@@ -345,6 +345,16 @@ func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *mode
 	if err != nil {
 		return nil, err
 	}
+	// A queued commit carries a specific amount and movement, including on
+	// redelivery. Check both before looking up an earlier posting by reference.
+	if transaction.PreciseAmount == nil || transaction.PreciseAmount.Sign() <= 0 {
+		return nil, fmt.Errorf("queued commit amount must be positive")
+	}
+	if transaction.ParentTransaction != hold.TransactionID || transaction.Inflight ||
+		transaction.Source != hold.Source || transaction.Destination != hold.Destination ||
+		transaction.Currency != hold.Currency || transaction.Precision != hold.Precision {
+		return nil, fmt.Errorf("queued commitment does not match its inflight transaction")
+	}
 	locker := redlock.NewLocker(l.redis, "inflight-commit:"+hold.TransactionID, model.GenerateUUIDWithSuffix("loc"))
 	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {
 		return nil, fmt.Errorf("failed to acquire lock for inflight commit: %w", err)
@@ -358,12 +368,6 @@ func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *mode
 	if committed == nil {
 		if err := l.validateInflightTransaction(ctx, hold); err != nil {
 			return nil, err
-		}
-		if transaction.PreciseAmount == nil || transaction.PreciseAmount.Sign() <= 0 {
-			return nil, fmt.Errorf("queued commit amount must be positive")
-		}
-		if transaction.Source != hold.Source || transaction.Destination != hold.Destination || transaction.Currency != hold.Currency || transaction.ParentTransaction != hold.TransactionID || transaction.Inflight {
-			return nil, fmt.Errorf("queued commitment does not match its inflight transaction")
 		}
 		if err := l.validateAndUpdateAmount(ctx, hold, transaction.PreciseAmount); err != nil {
 			return nil, err
