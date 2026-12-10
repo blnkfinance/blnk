@@ -15,7 +15,10 @@ limitations under the License.
 */
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type Match struct {
 	ExternalTransactionID string
@@ -39,6 +42,7 @@ type Reconciliation struct {
 	ID                    int64      `json:"-"`
 	ReconciliationID      string     `json:"reconciliation_id"`
 	UploadID              string     `json:"upload_id"`
+	Strategy              string     `json:"-"`
 	Status                string     `json:"status"`
 	MatchedTransactions   int        `json:"matched_transactions"`
 	UnmatchedTransactions int        `json:"unmatched_transactions"`
@@ -50,6 +54,14 @@ type Reconciliation struct {
 type ReconciliationProgress struct {
 	LastProcessedExternalTxnID string `json:"last_processed_external_txn_id"`
 	ProcessedCount             int    `json:"processed_count"`
+}
+
+type UnmatchedExternalTransaction struct {
+	RowID     int64       `json:"-"`
+	ID        string      `json:"id"`
+	Reference string      `json:"reference"`
+	Amount    json.Number `json:"amount"`
+	Currency  string      `json:"currency"`
 }
 
 type ReconciliationResults struct {

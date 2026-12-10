@@ -44,10 +44,10 @@ func (d Datasource) RecordReconciliation(ctx context.Context, rec *model.Reconci
 	_, err := d.Conn.ExecContext(ctx,
 		`INSERT INTO blnk.reconciliations(
 			reconciliation_id, upload_id, status, matched_transactions, 
-			unmatched_transactions, started_at, completed_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			unmatched_transactions, started_at, completed_at, strategy, is_dry_run
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9)`,
 		rec.ReconciliationID, rec.UploadID, rec.Status, rec.MatchedTransactions,
-		rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt,
+		rec.UnmatchedTransactions, rec.StartedAt, rec.CompletedAt, rec.Strategy, rec.IsDryRun,
 	)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record reconciliation", err)
@@ -105,8 +105,8 @@ func (d Datasource) UpdateReconciliationStatus(ctx context.Context, id string, s
 
 	result, err := d.Conn.ExecContext(ctx, `
 		UPDATE blnk.reconciliations
-		SET status = $2, matched_transactions = $3, unmatched_transactions = $4, completed_at = $5
-		WHERE reconciliation_id = $1
+		SET status = $2, matched_transactions = $3, unmatched_transactions = $4, completed_at = $5, result_validation = NULL
+		WHERE reconciliation_id = $1 AND result_validation IS DISTINCT FROM 'valid'
 	`, id, status, matchedCount, unmatchedCount, completedAt)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to update reconciliation status", err)
@@ -181,7 +181,7 @@ func (d Datasource) RecordMatches(ctx context.Context, reconciliationID string, 
 	ctx, span := otel.Tracer("reconciliation.database").Start(ctx, "Batch saving matches to db")
 	defer span.End()
 
-	txn, err := d.Conn.BeginTx(ctx, nil)
+	txn, err := d.Conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to start transaction", err)
 	}
@@ -190,6 +190,10 @@ func (d Datasource) RecordMatches(ctx context.Context, reconciliationID string, 
 			span.RecordError(fmt.Errorf("error rolling back transaction: %w", err))
 		}
 	}()
+
+	if err := checkReconciliationResultWrite(ctx, txn, reconciliationID); err != nil {
+		return err
+	}
 
 	for _, match := range matches {
 		match.ReconciliationID = reconciliationID
@@ -218,7 +222,7 @@ func (d Datasource) RecordUnmatched(ctx context.Context, reconciliationID string
 	ctx, span := otel.Tracer("reconciliation.database").Start(ctx, "Batch saving unmatched to db")
 	defer span.End()
 
-	txn, err := d.Conn.BeginTx(ctx, nil)
+	txn, err := d.Conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to start transaction", err)
 	}
@@ -227,6 +231,10 @@ func (d Datasource) RecordUnmatched(ctx context.Context, reconciliationID string
 			span.RecordError(fmt.Errorf("error rolling back transaction: %w", err))
 		}
 	}()
+
+	if err := checkReconciliationResultWrite(ctx, txn, reconciliationID); err != nil {
+		return err
+	}
 
 	for _, externalId := range results {
 		_, err := txn.ExecContext(ctx,
@@ -277,20 +285,7 @@ func (d Datasource) recordMatchInTransaction(ctx context.Context, tx *sql.Tx, ma
 // Returns:
 // - An error if the operation fails, wrapped in an APIError for consistency.
 func (d Datasource) RecordMatch(ctx context.Context, match *model.Match) error {
-	ctx, span := otel.Tracer("reconciliation.database").Start(ctx, "Saving match to db")
-	defer span.End()
-
-	_, err := d.Conn.ExecContext(ctx,
-		`INSERT INTO blnk.matches(
-			external_transaction_id, internal_transaction_id, reconciliation_id, amount, date
-		) VALUES ($1, $2, $3, $4, $5)`,
-		match.ExternalTransactionID, match.InternalTransactionID, match.ReconciliationID, match.Amount, match.Date,
-	)
-	if err != nil {
-		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record match", err)
-	}
-
-	return nil
+	return d.RecordMatches(ctx, match.ReconciliationID, []model.Match{*match})
 }
 
 // GetMatchesByReconciliationID retrieves all matches associated with a given reconciliation ID.
@@ -350,7 +345,16 @@ func (d Datasource) RecordExternalTransaction(ctx context.Context, tx *model.Ext
 	ctx, span := otel.Tracer("reconciliation.database").Start(ctx, "Saving external transaction to db")
 	defer span.End()
 
-	_, err := d.Conn.ExecContext(ctx,
+	txn, err := d.Conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to start transaction", err)
+	}
+	defer func() { _ = txn.Rollback() }()
+	if err := checkReconciliationUploadWrite(ctx, txn, uploadID); err != nil {
+		return err
+	}
+
+	_, err = txn.ExecContext(ctx,
 		`INSERT INTO blnk.external_transactions(
 			id, amount, reference, currency, description, date, source, upload_id
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
@@ -360,6 +364,9 @@ func (d Datasource) RecordExternalTransaction(ctx context.Context, tx *model.Ext
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record external transaction", err)
 	}
 
+	if err := txn.Commit(); err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to commit transaction", err)
+	}
 	return nil
 }
 

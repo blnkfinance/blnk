@@ -529,9 +529,19 @@ func (m *MockDataSource) RecordReconciliation(ctx context.Context, rec *model.Re
 	return args.Error(0)
 }
 
+func (m *MockDataSource) ListUnmatchedExternal(ctx context.Context, id string, after int64, limit int) ([]model.UnmatchedExternalTransaction, error) {
+	args := m.Called(ctx, id, after, limit)
+	items, _ := args.Get(0).([]model.UnmatchedExternalTransaction)
+	return items, args.Error(1)
+}
+
 func (m *MockDataSource) GetReconciliation(ctx context.Context, id string) (*model.Reconciliation, error) {
 	args := m.Called(ctx, id)
 	return args.Get(0).(*model.Reconciliation), args.Error(1)
+}
+
+func (m *MockDataSource) CompleteReconciliationResults(ctx context.Context, id string, matchedCount, unmatchedCount int) error {
+	return m.Called(ctx, id, matchedCount, unmatchedCount).Error(0)
 }
 
 func (m *MockDataSource) UpdateReconciliationStatus(ctx context.Context, id string, status string, matchedCount, unmatchedCount int) error {

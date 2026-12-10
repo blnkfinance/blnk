@@ -117,6 +117,11 @@ const (
 	ErrReconMatchingRulesRequired  ErrorCode = "RECON_MATCHING_RULES_REQUIRED"
 	ErrReconExternalTxnsRequired   ErrorCode = "RECON_EXTERNAL_TXNS_REQUIRED"
 	ErrReconStartFailed            ErrorCode = "RECON_START_FAILED"
+	ErrReconDetailsUnavailable     ErrorCode = "RECON_DETAILS_UNAVAILABLE"
+	ErrReconDryRun                 ErrorCode = "RECON_DRY_RUN"
+	ErrReconUnsupportedStrategy    ErrorCode = "RECON_UNSUPPORTED_STRATEGY"
+	ErrReconNotCompleted           ErrorCode = "RECON_NOT_COMPLETED"
+	ErrReconResultsInconsistent    ErrorCode = "RECON_RESULTS_INCONSISTENT"
 
 	// META — entity metadata
 	ErrMetaEntityNotFound    ErrorCode = "META_ENTITY_NOT_FOUND"
@@ -222,6 +227,11 @@ var statusByCode = map[ErrorCode]int{
 	ErrReconMatchingRulesRequired:  http.StatusBadRequest,
 	ErrReconExternalTxnsRequired:   http.StatusBadRequest,
 	ErrReconStartFailed:            http.StatusInternalServerError,
+	ErrReconDetailsUnavailable:     http.StatusConflict,
+	ErrReconDryRun:                 http.StatusConflict,
+	ErrReconUnsupportedStrategy:    http.StatusConflict,
+	ErrReconNotCompleted:           http.StatusConflict,
+	ErrReconResultsInconsistent:    http.StatusConflict,
 
 	ErrMetaEntityNotFound:    http.StatusNotFound,
 	ErrMetaUnsupportedEntity: http.StatusBadRequest,
