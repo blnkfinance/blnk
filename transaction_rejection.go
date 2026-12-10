@@ -60,16 +60,19 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 			return nil, err
 		}
 		if recorded {
-			if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
-				span.RecordError(err)
-				return nil, err
-			}
-			existing, err := l.datasource.GetTransactionByRef(ctx, transaction.Reference)
+			existing, created, err := l.resolveQueuedReferenceOutcomeWithDirectReplay(ctx, transaction, reason, true)
 			if err != nil {
 				span.RecordError(err)
 				return nil, err
 			}
-			return &existing, nil
+			if created {
+				l.runRejectedTransactionPostCommit(ctx, existing, reason)
+			}
+			if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
+				span.RecordError(err)
+				return nil, &queuedReferenceResolutionError{cause: err}
+			}
+			return existing, nil
 		}
 	}
 
@@ -87,12 +90,36 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 	model.ApplyPrecision(transaction)
 
 	// Persist the transaction with the updated status and metadata
-	transaction, err := l.datasource.RecordTransaction(ctx, transaction)
+	persisted, err := l.datasource.RecordTransaction(ctx, transaction)
+	created := err == nil
+	resolvedConflict := IsDuplicateReferenceError(err)
+	if resolvedConflict {
+		persisted, created, err = l.resolveQueuedReferenceOutcomeWithDirectReplay(ctx, transaction, reason, true)
+	}
 	if err != nil {
 		span.RecordError(err)
 		logrus.WithError(err).Error("failed to save transaction to db")
 		return nil, err
 	}
+	transaction = persisted
+	if created {
+		l.runRejectedTransactionPostCommit(ctx, transaction, reason)
+	}
+	if batchID != "" {
+		if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
+			span.RecordError(err)
+			if resolvedConflict {
+				return nil, &queuedReferenceResolutionError{cause: err}
+			}
+			return nil, err
+		}
+	}
+	return transaction, nil
+}
+
+func (l *Blnk) runRejectedTransactionPostCommit(ctx context.Context, transaction *model.Transaction, reason string) {
+	ctx, span := tracer.Start(ctx, "Rejected Transaction Post Commit")
+	defer span.End()
 
 	span.AddEvent("Transaction rejected", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 
@@ -119,15 +146,6 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 
 	// For rejected transactions, no balances were updated, so pass nil
 	l.postTransactionActions(ctx, transaction, nil, nil)
-
-	if batchID != "" {
-		logrus.Info(transaction.ParentTransaction, "parent transaction", transaction.Atomic, "atomic", transaction.Inflight, "inflight")
-		if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-	}
-	return transaction, nil
 }
 
 // categorizeRejectionReason maps a free-text rejection reason to a bounded set of metric labels

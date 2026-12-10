@@ -45,10 +45,7 @@ func (d Datasource) GetStuckQueuedTransactions(ctx context.Context, threshold ti
 		FROM blnk.transactions t
 		WHERE t.status = 'QUEUED'
 		  AND t.created_at < $1
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at ASC
 		LIMIT $2
 	`, cutoff, batchSize)

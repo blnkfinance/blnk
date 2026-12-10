@@ -38,16 +38,18 @@ import (
 var errQueuedBatchLeaderApplied = errors.New("queued batch leader already applied")
 
 func (l *Blnk) TryRecordQueuedTransactionBatch(ctx context.Context, transaction *model.Transaction) (handled bool, err error) {
-	return l.tryRecordQueuedTransactionBatch(ctx, transaction, false)
+	outcome, err := l.tryRecordQueuedTransactionBatch(ctx, transaction, false)
+	return outcome != nil, err
 }
 
 func (l *Blnk) TryRecordQueuedTransactionBatchForHotLane(ctx context.Context, transaction *model.Transaction) (handled bool, err error) {
-	return l.tryRecordQueuedTransactionBatch(ctx, transaction, true)
+	outcome, err := l.tryRecordQueuedTransactionBatch(ctx, transaction, true)
+	return outcome != nil, err
 }
 
 // tryRecordQueuedTransactionBatch builds and persists a coalesced queued batch when it is
-// safe and useful, otherwise it returns handled=false so callers can fail open.
-func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction *model.Transaction, force bool) (handled bool, err error) {
+// safe and useful. A nil outcome and nil error allow a single-transaction attempt.
+func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction *model.Transaction, force bool) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "TryRecordQueuedTransactionBatch")
 	defer span.End()
 
@@ -60,12 +62,12 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 			"currency":       transaction.Currency,
 			"reason":         reason,
 		}).Info("Skipping queued transaction coalescing")
-		return false, nil
+		return nil, nil
 	}
 
 	batchSize := l.queuedCoalescingBatchSize(force)
 	if batchSize < 2 {
-		return false, nil
+		return nil, nil
 	}
 
 	// A batch in this worker process may already contain this transaction. Wait for it to
@@ -80,14 +82,17 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 		metrics.TransactionBatchTotal.Add(ctx, 1,
 			otelmetric.WithAttributes(attribute.String("result", "skipped")),
 		)
-		return true, nil
+		// The local batch committed this payment's own execution, so there is
+		// nothing to verify against the database.
+		return transaction, nil
 	}
 
-	// An earlier batch may already have applied this transaction as one of its siblings, while
-	// its own queue task was still pending. Its work is done, so acknowledge it rather than
-	// building, locking and validating a batch around it that is bound to fail open. The same
-	// round trip tells whether any sibling exists at all, so a transaction with nothing to
-	// coalesce with skips the three sibling lookups.
+	// An earlier batch may already have executed this transaction as one of its siblings, while
+	// its own queue task was still pending. Verify and return its durable result, including an
+	// alternate rejection after a reference collision, rather than building, locking and
+	// validating a batch around it that is bound to fail open. The same round trip tells
+	// whether any sibling exists at all, so a transaction with nothing to coalesce with skips
+	// the three sibling lookups.
 	applied, hasCandidates, err := l.datasource.GetQueuedCoalescingState(ctx,
 		transaction.ParentTransaction, transaction.Source, transaction.Destination, transaction.Currency, transaction.CreatedAt)
 	if err != nil {
@@ -97,23 +102,16 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 			"parent":         transaction.ParentTransaction,
 			"reason":         "applied_check_failed",
 		}).Warn("Skipping transaction coalescing")
-		return false, nil
+		return nil, nil
 	}
 	if applied {
-		logrus.WithFields(logrus.Fields{
-			"transaction_id": transaction.TransactionID,
-			"parent":         transaction.ParentTransaction,
-		}).Info("Queued transaction already applied; skipping coalescing")
-		metrics.TransactionBatchTotal.Add(ctx, 1,
-			otelmetric.WithAttributes(attribute.String("result", "skipped")),
-		)
-		return true, nil
+		return l.replayCoalescedLeader(ctx, transaction)
 	}
 	if !hasCandidates {
 		metrics.TransactionBatchTotal.Add(ctx, 1,
 			otelmetric.WithAttributes(attribute.String("result", "skipped")),
 		)
-		return false, nil
+		return nil, nil
 	}
 
 	batch, scope, err := l.buildQueuedCoalescingBatch(ctx, transaction, batchSize)
@@ -128,14 +126,14 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 			"scope":          scope,
 			"reason":         "queued_sibling_lookup_failed",
 		}).Warn("Skipping transaction coalescing")
-		return false, nil
+		return nil, nil
 	}
 
 	if len(batch) < 2 {
 		metrics.TransactionBatchTotal.Add(ctx, 1,
 			otelmetric.WithAttributes(attribute.String("result", "skipped")),
 		)
-		return false, nil
+		return nil, nil
 	}
 
 	claim := l.queuedBatches.claim(queuedBatchParentIDs(batch))
@@ -143,14 +141,7 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 
 	if err := l.persistQueuedTransactionBatchWithClaim(ctx, batch, claim); err != nil {
 		if errors.Is(err, errQueuedBatchLeaderApplied) {
-			logrus.WithFields(logrus.Fields{
-				"transaction_id": transaction.TransactionID,
-				"parent":         transaction.ParentTransaction,
-			}).Info("Queued transaction already applied; skipping coalescing")
-			metrics.TransactionBatchTotal.Add(ctx, 1,
-				otelmetric.WithAttributes(attribute.String("result", "skipped")),
-			)
-			return true, nil
+			return l.replayCoalescedLeader(ctx, transaction)
 		}
 		span.RecordError(err)
 		logrus.WithError(err).WithFields(logrus.Fields{
@@ -166,7 +157,7 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 		metrics.TransactionBatchTotal.Add(ctx, 1,
 			otelmetric.WithAttributes(attribute.String("result", "failure")),
 		)
-		return false, nil
+		return nil, nil
 	}
 
 	logrus.WithFields(logrus.Fields{
@@ -187,7 +178,12 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 		otelmetric.WithAttributes(attribute.String("result", "success")),
 	)
 
-	return true, nil
+	return transaction, nil
+}
+
+func (l *Blnk) replayCoalescedLeader(ctx context.Context, txn *model.Transaction) (*model.Transaction, error) {
+	metrics.TransactionBatchTotal.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("result", "skipped")))
+	return l.finishQueuedReference(ctx, txn, "queued execution reference belongs to another transaction")
 }
 
 // persistQueuedTransactionBatch acquires the balance-set lock, prepares the batch in memory,
