@@ -23,7 +23,7 @@ func TestTryRecordQueuedTransactionBatchSkipsWithoutSiblingTransactions(t *testi
 
 	ds := &mocks.MockDataSource{}
 	createdAt := time.Now().UTC()
-	ds.On("QueuedTransactionHasChild", mock.Anything, "txn_parent").Return(false, nil).Once()
+	ds.On("GetQueuedCoalescingState", mock.Anything, "txn_parent", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, true, nil).Once()
 	ds.On(
 		"GetQueuedTransactionsForCoalescing",
 		mock.Anything,
@@ -82,7 +82,7 @@ func TestTryRecordQueuedTransactionBatchFailsOpenOnDiscoveryError(t *testing.T) 
 
 	ds := &mocks.MockDataSource{}
 	createdAt := time.Now().UTC()
-	ds.On("QueuedTransactionHasChild", mock.Anything, "txn_parent").Return(false, nil).Once()
+	ds.On("GetQueuedCoalescingState", mock.Anything, "txn_parent", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, true, nil).Once()
 	ds.On(
 		"GetQueuedTransactionsForCoalescing",
 		mock.Anything,

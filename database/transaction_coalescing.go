@@ -57,6 +57,55 @@ func (d Datasource) QueuedTransactionHasChild(ctx context.Context, transactionID
 // GetAppliedQueuedParents returns which of the given queued transactions already have a child,
 // that is, whose work has already been applied. It returns an empty set for empty input
 // without touching the database.
+// GetQueuedCoalescingState answers, in one round trip, the two questions a queue task asks
+// before it builds a coalesced batch: whether its queued original already has a child
+// (applied), and whether any other unapplied queued transaction in the same currency shares
+// its source or its destination from its creation time on (hasCandidates). The pair, source
+// and destination sibling scopes are all covered by the second question, so when it is false
+// no batch can form and the sibling lookups can be skipped.
+func (d Datasource) GetQueuedCoalescingState(ctx context.Context, parentID, source, destination, currency string, createdAtOrAfter time.Time) (applied bool, hasCandidates bool, err error) {
+	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetQueuedCoalescingState")
+	defer span.End()
+
+	err = d.Conn.QueryRowContext(ctx, `
+		SELECT
+		    EXISTS (
+		        SELECT 1 FROM blnk.transactions child
+		        WHERE child.parent_transaction = $1
+		    ),
+		    EXISTS (
+		        SELECT 1 FROM blnk.transactions t
+		        WHERE t.status = 'QUEUED'
+		          AND t.source = $2
+		          AND t.currency = $4
+		          AND t.transaction_id <> $1
+		          AND t.created_at >= $5
+		          AND NOT EXISTS (
+		              SELECT 1 FROM blnk.transactions child
+		              WHERE child.parent_transaction = t.transaction_id
+		          )
+		    ) OR EXISTS (
+		        SELECT 1 FROM blnk.transactions t
+		        WHERE t.status = 'QUEUED'
+		          AND t.destination = $3
+		          AND t.currency = $4
+		          AND t.transaction_id <> $1
+		          AND t.created_at >= $5
+		          AND NOT EXISTS (
+		              SELECT 1 FROM blnk.transactions child
+		              WHERE child.parent_transaction = t.transaction_id
+		          )
+		    )
+	`, parentID, source, destination, currency, createdAtOrAfter.UTC()).Scan(&applied, &hasCandidates)
+	if err != nil {
+		span.RecordError(err)
+		return false, false, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to check queued transaction coalescing state", err)
+	}
+
+	span.SetAttributes(attribute.Bool("queued.applied", applied), attribute.Bool("queued.has_candidates", hasCandidates))
+	return applied, hasCandidates, nil
+}
+
 func (d Datasource) GetAppliedQueuedParents(ctx context.Context, parentIDs []string) (map[string]struct{}, error) {
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetAppliedQueuedParents")
 	defer span.End()

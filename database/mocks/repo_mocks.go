@@ -192,6 +192,11 @@ func (m *MockDataSource) GetQueuedTransactionsForCoalescing(ctx context.Context,
 	return args.Get(0).([]*model.Transaction), args.Error(1)
 }
 
+func (m *MockDataSource) GetQueuedCoalescingState(ctx context.Context, parentID, source, destination, currency string, createdAtOrAfter time.Time) (bool, bool, error) {
+	args := m.Called(ctx, parentID, source, destination, currency, createdAtOrAfter)
+	return args.Bool(0), args.Bool(1), args.Error(2)
+}
+
 func (m *MockDataSource) GetAppliedQueuedParents(ctx context.Context, parentIDs []string) (map[string]struct{}, error) {
 	args := m.Called(ctx, parentIDs)
 	if args.Get(0) == nil {

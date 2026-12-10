@@ -23,10 +23,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blnkfinance/blnk/config"
 	"github.com/blnkfinance/blnk/database"
+	"github.com/blnkfinance/blnk/database/mocks"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,4 +184,62 @@ func TestConcurrentCoalescingLeadersApplyEachTransactionOnceWithoutFailingOpen(t
 			require.Equal(t, "88000", after.Balance.String(), "1000.00 funded minus 120 x 1.00")
 		})
 	}
+}
+
+func TestTryRecordQueuedTransactionBatch_NoCandidatesSkipsSiblingLookups(t *testing.T) {
+	config.MockConfig(&config.Configuration{Queue: config.QueueConfig{NumberOfQueues: 1}})
+	ds := &mocks.MockDataSource{}
+	txn := eligibleQueuedTxn()
+	ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, txn.Source, txn.Destination, txn.Currency, txn.CreatedAt).
+		Return(false, false, nil).Once()
+
+	l := &Blnk{
+		datasource: ds,
+		config: &config.Configuration{
+			Transaction: config.TransactionConfig{EnableCoalescing: true, BatchSize: 10},
+		},
+	}
+	handled, err := l.TryRecordQueuedTransactionBatch(context.Background(), txn)
+	require.NoError(t, err)
+	require.False(t, handled, "nothing to coalesce with: the caller takes the single path")
+	ds.AssertExpectations(t)
+	ds.AssertNotCalled(t, "GetQueuedTransactionsForCoalescing", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "GetQueuedTransactionsForSourceCoalescing", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "GetQueuedTransactionsForDestinationCoalescing", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "QueuedTransactionHasChild", mock.Anything, mock.Anything)
+}
+
+func TestGetQueuedCoalescingStateAgainstDatabase(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	feeder, source := newBalancePair(t, ds)
+	other, destination := newBalancePair(t, ds)
+	recordAppliedTxn(t, b, feeder.BalanceID, source.BalanceID, 100)
+	recordAppliedTxn(t, b, feeder.BalanceID, other.BalanceID, 100)
+	ctx := context.Background()
+
+	state := func(txn *model.Transaction) (bool, bool) {
+		t.Helper()
+		applied, has, err := ds.GetQueuedCoalescingState(ctx, txn.ParentTransaction, txn.Source, txn.Destination, txn.Currency, txn.CreatedAt)
+		require.NoError(t, err)
+		return applied, has
+	}
+
+	alone := queueOverlapTransactions(t, b, source.BalanceID, destination.BalanceID, 1)[0]
+	applied, has := state(alone)
+	require.False(t, applied)
+	require.False(t, has, "a lone queued transaction has nothing to coalesce with")
+
+	// A later transaction that shares only the destination is a candidate.
+	sharesDestination := queueOverlapTransactions(t, b, other.BalanceID, destination.BalanceID, 1)[0]
+	_, has = state(alone)
+	require.True(t, has, "a later transaction with the same destination is a candidate")
+	_, has = state(sharesDestination)
+	require.False(t, has, "only transactions created at or after the leader count")
+
+	// Once the later one is applied it stops being a candidate, and it reports itself applied.
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, []*model.Transaction{sharesDestination}))
+	_, has = state(alone)
+	require.False(t, has, "applied transactions are not candidates")
+	applied, _ = state(sharesDestination)
+	require.True(t, applied)
 }

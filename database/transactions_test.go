@@ -458,6 +458,28 @@ func TestGetExistingTransactionReferences_Success(t *testing.T) {
 	assert.NotContains(t, existing, "ref789_q")
 }
 
+func TestGetQueuedCoalescingState(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	ds := Datasource{Conn: db}
+	createdAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	mock.ExpectQuery("SELECT\\s+EXISTS").
+		WithArgs("txn_parent", "bln_src", "bln_dst", "USD", createdAt).
+		WillReturnRows(sqlmock.NewRows([]string{"applied", "has_candidates"}).AddRow(false, true))
+
+	applied, has, err := ds.GetQueuedCoalescingState(context.Background(), "txn_parent", "bln_src", "bln_dst", "USD", createdAt)
+	assert.NoError(t, err)
+	assert.False(t, applied)
+	assert.True(t, has)
+	assert.NoError(t, mock.ExpectationsWereMet())
+
+	mock.ExpectQuery("SELECT\\s+EXISTS").WillReturnError(assert.AnError)
+	_, _, err = ds.GetQueuedCoalescingState(context.Background(), "txn_parent", "bln_src", "bln_dst", "USD", createdAt)
+	assert.Error(t, err)
+}
+
 func TestGetAppliedQueuedParents(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)

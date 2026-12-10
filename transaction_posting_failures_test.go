@@ -244,7 +244,7 @@ func TestQueuedFallbackDoesNotAcknowledgeAnUnpersistedZeroRejection(t *testing.T
 			b.config.Transaction.EnableCoalescing = true
 			txn := postingTxn("zero", 0)
 			source, destination := postingBalance(txn.Source, 100), postingBalance(txn.Destination, 0)
-			ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, nil).Once()
+			ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, true, nil).Once()
 			ds.On("GetQueuedTransactionsForCoalescing", mock.Anything, txn.Source, txn.Destination, txn.Currency, txn.ParentTransaction, txn.CreatedAt, 1).
 				Return([]*model.Transaction(nil), errors.New("sibling lookup unavailable")).Once()
 			ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil).Once()

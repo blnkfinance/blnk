@@ -565,7 +565,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 	t.Run("hot lane forces batching even when coalescing disabled", func(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		txn := eligibleQueuedTxn()
-		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, nil).Once()
+		ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, true, nil).Once()
 		ds.On("GetQueuedTransactionsForCoalescing", mock.Anything, txn.Source, txn.Destination,
 			txn.Currency, txn.ParentTransaction, mock.Anything, 9).
 			Return([]*model.Transaction{}, nil).Once()
@@ -606,7 +606,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 	t.Run("already applied leader is acknowledged without building a batch", func(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		txn := eligibleQueuedTxn()
-		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(true, nil).Twice()
+		ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, false, nil).Twice()
 
 		// No redis is configured, so reaching the balance lock or the single-transaction
 		// path would panic; returning handled proves neither is attempted.
@@ -640,7 +640,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 		sibling := eligibleQueuedTxn()
 		sibling.ParentTransaction = ""
 		// Not applied when the task starts, applied by another batch once the lock is held.
-		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, nil).Once()
+		ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, true, nil).Once()
 		ds.On("GetAppliedQueuedParents", mock.Anything, mock.Anything).
 			Return(map[string]struct{}{txn.ParentTransaction: {}}, nil).Once()
 		ds.On("GetQueuedTransactionsForCoalescing", mock.Anything, txn.Source, txn.Destination,
@@ -665,7 +665,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 	t.Run("applied check failure fails open without sibling lookup", func(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		txn := eligibleQueuedTxn()
-		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, assert.AnError).Once()
+		ds.On("GetQueuedCoalescingState", mock.Anything, txn.ParentTransaction, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, false, assert.AnError).Once()
 
 		l := &Blnk{
 			datasource: ds,

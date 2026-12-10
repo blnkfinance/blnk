@@ -85,8 +85,11 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 
 	// An earlier batch may already have applied this transaction as one of its siblings, while
 	// its own queue task was still pending. Its work is done, so acknowledge it rather than
-	// building, locking and validating a batch around it that is bound to fail open.
-	applied, err := l.datasource.QueuedTransactionHasChild(ctx, transaction.ParentTransaction)
+	// building, locking and validating a batch around it that is bound to fail open. The same
+	// round trip tells whether any sibling exists at all, so a transaction with nothing to
+	// coalesce with skips the three sibling lookups.
+	applied, hasCandidates, err := l.datasource.GetQueuedCoalescingState(ctx,
+		transaction.ParentTransaction, transaction.Source, transaction.Destination, transaction.Currency, transaction.CreatedAt)
 	if err != nil {
 		span.RecordError(err)
 		logrus.WithError(err).WithFields(logrus.Fields{
@@ -105,6 +108,12 @@ func (l *Blnk) tryRecordQueuedTransactionBatch(ctx context.Context, transaction 
 			otelmetric.WithAttributes(attribute.String("result", "skipped")),
 		)
 		return true, nil
+	}
+	if !hasCandidates {
+		metrics.TransactionBatchTotal.Add(ctx, 1,
+			otelmetric.WithAttributes(attribute.String("result", "skipped")),
+		)
+		return false, nil
 	}
 
 	batch, scope, err := l.buildQueuedCoalescingBatch(ctx, transaction, batchSize)
