@@ -53,6 +53,36 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 		return nil, nil, err
 	}
 
+	// Two plain balance IDs: load both in one round trip.
+	if !cfg.Transaction.EnableQueuedChecks && !strings.HasPrefix(transaction.Source, "@") && !strings.HasPrefix(transaction.Destination, "@") {
+		sourceBalance, destinationBalance, err = l.datasource.GetBalancePairLite(ctx, transaction.Source, transaction.Destination)
+		if err != nil {
+			span.RecordError(err)
+			logrus.WithError(err).Error("source or destination balance lookup failed")
+			return nil, nil, err
+		}
+	} else {
+		sourceBalance, destinationBalance, err = l.getSourceAndDestinationSeparately(ctx, span, transaction)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
+		span.RecordError(err)
+		return nil, nil, err
+	}
+	span.AddEvent("Retrieved source and destination balances")
+	return sourceBalance, destinationBalance, nil
+}
+
+// getSourceAndDestinationSeparately loads the source and then the destination
+// balance one at a time: @indicator balances are resolved (and created when
+// missing), and enable_queued_checks reads each balance with its queued amounts.
+func (l *Blnk) getSourceAndDestinationSeparately(ctx context.Context, span trace.Span, transaction *model.Transaction) (source *model.Balance, destination *model.Balance, err error) {
+	var sourceBalance, destinationBalance *model.Balance
+	cfg := l.config
+
 	// Check if Source starts with "@"
 	if strings.HasPrefix(transaction.Source, "@") {
 		sourceBalance, err = l.getOrCreateBalanceByIndicator(ctx, transaction.Source, transaction.Currency)
@@ -102,11 +132,6 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 			return nil, nil, err
 		}
 	}
-	if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
-		span.RecordError(err)
-		return nil, nil, err
-	}
-	span.AddEvent("Retrieved source and destination balances")
 	return sourceBalance, destinationBalance, nil
 }
 
