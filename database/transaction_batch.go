@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 	"time"
 
@@ -155,6 +156,12 @@ func (d Datasource) CreateIndicatorBalancesForKeys(ctx context.Context, keys []I
 	sb.WriteString(`INSERT INTO blnk.balances (balance_id, balance, credit_balance, debit_balance, currency, ledger_id, identity_id, indicator, created_at, meta_data, track_fund_lineage, allocation_strategy) VALUES `)
 	args := make([]interface{}, 0, len(keys)*7)
 	planned := make(map[IndicatorKey]*model.Balance, len(keys))
+	// Insert in (indicator, currency) order. Each new row takes a lock on its
+	// unique (indicator, currency) index entry until commit, so two concurrent
+	// inserts that list the same new keys in different orders could each hold
+	// one entry and wait on the other's (pq: deadlock detected). One global
+	// order means the second insert simply waits for the first.
+	keys = sortedIndicatorKeys(keys)
 	for _, key := range keys {
 		if _, dup := planned[key]; dup {
 			continue
@@ -206,6 +213,18 @@ func (d Datasource) CreateIndicatorBalancesForKeys(ctx context.Context, keys []I
 }
 
 // indicatorBalanceInsertError maps an insert error the way CreateBalance does.
+// sortedIndicatorKeys returns a copy of keys sorted by indicator, then currency.
+func sortedIndicatorKeys(keys []IndicatorKey) []IndicatorKey {
+	out := append([]IndicatorKey(nil), keys...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Indicator != out[j].Indicator {
+			return out[i].Indicator < out[j].Indicator
+		}
+		return out[i].Currency < out[j].Currency
+	})
+	return out
+}
+
 func indicatorBalanceInsertError(err error) error {
 	if pqErr, ok := err.(*pq.Error); ok && pqErr.Code.Name() == "foreign_key_violation" {
 		return apierror.NewAPIError(apierror.ErrBadRequest, "Invalid ledger ID", err)
