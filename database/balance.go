@@ -440,7 +440,7 @@ func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinatio
        WHERE balance_id = ANY($1)
     `, pq.Array([]string{sourceID, destinationID}))
 	if err != nil {
-		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to query balances", err)
 	}
 	defer func() { _ = rows.Close() }()
 
