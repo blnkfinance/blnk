@@ -364,9 +364,10 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 // source and destination are the same balance.
 func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
 	rows, err := d.Conn.QueryContext(ctx, `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
-       FROM blnk.balances
-       WHERE balance_id = ANY($1)
+       SELECT b.balance_id, b.indicator, b.currency, b.ledger_id, b.balance, b.credit_balance, b.debit_balance, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.created_at, b.version, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(b.identity_id, '') as identity_id, b.meta_data,
+              EXISTS (SELECT 1 FROM blnk.balance_monitors m WHERE m.balance_id = b.balance_id) AS has_monitors
+       FROM blnk.balances b
+       WHERE b.balance_id = ANY($1)
     `, pq.Array([]string{sourceID, destinationID}))
 	if err != nil {
 		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to query balances", err)
@@ -375,7 +376,8 @@ func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinatio
 
 	var source, destination *model.Balance
 	for rows.Next() {
-		balance, err := scanBalanceLite(rows)
+		var hasMonitors bool
+		balance, err := scanBalanceLite(rows, &hasMonitors)
 		if err != nil {
 			var scanErr balanceLiteScanError
 			if errors.As(err, &scanErr) {
@@ -383,6 +385,8 @@ func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinatio
 			}
 			return nil, nil, err
 		}
+		balance.MonitorsLoaded = true
+		balance.HasMonitors = hasMonitors
 		if balance.BalanceID == sourceID {
 			source = balance
 		}
@@ -428,18 +432,19 @@ func (e balanceLiteScanError) Error() string { return e.err.Error() }
 func (e balanceLiteScanError) Unwrap() error { return e.err }
 
 // scanBalanceLite scans one row of the GetBalanceByIDLite column list.
-func scanBalanceLite(row interface{ Scan(dest ...any) error }) (*model.Balance, error) {
+func scanBalanceLite(row interface{ Scan(dest ...any) error }, extra ...any) (*model.Balance, error) {
 	var balance model.Balance
 	var balanceValue, creditBalanceValue, debitBalanceValue string
 	var inflightBalanceValue, inflightCreditBalanceValue, inflightDebitBalanceValue string
 	var indicator sql.NullString
 	var allocationStrategy sql.NullString
 	var metaDataJSON []byte
-	if err := row.Scan(&balance.BalanceID, &indicator, &balance.Currency, &balance.LedgerID,
+	dest := []any{&balance.BalanceID, &indicator, &balance.Currency, &balance.LedgerID,
 		&balanceValue, &creditBalanceValue, &debitBalanceValue,
 		&inflightBalanceValue, &inflightCreditBalanceValue, &inflightDebitBalanceValue,
 		&balance.CreatedAt, &balance.Version, &balance.TrackFundLineage, &allocationStrategy,
-		&balance.IdentityID, &metaDataJSON); err != nil {
+		&balance.IdentityID, &metaDataJSON}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return nil, balanceLiteScanError{err}
 	}
 	if indicator.Valid {
