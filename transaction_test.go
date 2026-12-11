@@ -60,8 +60,8 @@ func TestAcquireTransactionLocker(t *testing.T) {
 		}
 		locker := redlock.NewMultiLocker(db, []string{"key-b", "key-a"}, "test-value")
 
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(true)
-		mock.ExpectSetNX("key-b", "test-value", 5*time.Second).SetVal(true)
+		// Both keys are taken by one script call with a 5s TTL in milliseconds.
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(0))
 
 		err := blnk.acquireTransactionLocker(context.Background(), locker)
 		require.NoError(t, err)
@@ -81,9 +81,9 @@ func TestAcquireTransactionLocker(t *testing.T) {
 		}
 		locker := redlock.NewMultiLocker(db, []string{"key-b", "key-a"}, "test-value")
 
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(false)
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(true)
-		mock.ExpectSetNX("key-b", "test-value", 5*time.Second).SetVal(true)
+		// First attempt finds key-a held (script returns its 1-based index), the retry takes both.
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(1))
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(0))
 
 		err := blnk.acquireTransactionLocker(context.Background(), locker)
 		require.NoError(t, err)

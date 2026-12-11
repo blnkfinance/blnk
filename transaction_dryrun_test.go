@@ -83,10 +83,9 @@ func int64ToString(v int64) string {
 // allowLockRoundTrip permits the redis traffic a lock acquire/release performs
 // without asserting on its exact shape.
 func allowLockRoundTrip(redisMock redismock.ClientMock) {
-	redisMock.Regexp().ExpectSetNX(`.*`, `.*`, 30*time.Second).SetVal(true)
-	redisMock.Regexp().ExpectSetNX(`.*`, `.*`, 30*time.Second).SetVal(true)
-	redisMock.Regexp().ExpectGet(`.*`).SetVal("")
-	redisMock.Regexp().ExpectGet(`.*`).SetVal("")
+	// MultiLocker takes and releases both balance locks with one script each.
+	redisMock.Regexp().ExpectEval(`.*`, []string{`.*`, `.*`}, `.*`, `.*`).SetVal(int64(0))
+	redisMock.Regexp().ExpectEval(`.*`, []string{`.*`, `.*`}, `.*`).SetVal([]interface{}{int64(1), int64(1)})
 }
 
 func previewTransaction(amount float64) *model.Transaction {
