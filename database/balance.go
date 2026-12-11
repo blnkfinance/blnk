@@ -428,6 +428,112 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 	return &balance, nil
 }
 
+// GetBalancePairLite loads a transaction's source and destination balances in
+// one round trip, with the same columns and errors as two GetBalanceByIDLite
+// calls: when either is missing it returns the ErrBalNotFound API error for the
+// source first, then the destination. Each balance is its own object, even when
+// source and destination are the same balance.
+func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
+	rows, err := d.Conn.QueryContext(ctx, `
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       FROM blnk.balances
+       WHERE balance_id = ANY($1)
+    `, pq.Array([]string{sourceID, destinationID}))
+	if err != nil {
+		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var source, destination *model.Balance
+	for rows.Next() {
+		balance, err := scanBalanceLite(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		if balance.BalanceID == sourceID {
+			source = balance
+		}
+		if balance.BalanceID == destinationID {
+			if source == balance {
+				copied := *balance
+				copied.MetaData = cloneBalanceMetaData(balance.MetaData)
+				balance = &copied
+			}
+			destination = balance
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+	}
+	if source == nil {
+		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", sourceID), sql.ErrNoRows)
+	}
+	if destination == nil {
+		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", destinationID), sql.ErrNoRows)
+	}
+	return source, destination, nil
+}
+
+// cloneBalanceMetaData returns a copy of a balance's metadata map, so two
+// balance objects loaded from one row never share it.
+func cloneBalanceMetaData(m map[string]interface{}) map[string]interface{} {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// scanBalanceLite scans one row of the GetBalanceByIDLite column list.
+func scanBalanceLite(row interface{ Scan(dest ...any) error }) (*model.Balance, error) {
+	var balance model.Balance
+	var balanceValue, creditBalanceValue, debitBalanceValue string
+	var inflightBalanceValue, inflightCreditBalanceValue, inflightDebitBalanceValue string
+	var indicator sql.NullString
+	var allocationStrategy sql.NullString
+	var metaDataJSON []byte
+	if err := row.Scan(&balance.BalanceID, &indicator, &balance.Currency, &balance.LedgerID,
+		&balanceValue, &creditBalanceValue, &debitBalanceValue,
+		&inflightBalanceValue, &inflightCreditBalanceValue, &inflightDebitBalanceValue,
+		&balance.CreatedAt, &balance.Version, &balance.TrackFundLineage, &allocationStrategy,
+		&balance.IdentityID, &metaDataJSON); err != nil {
+		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+	}
+	if indicator.Valid {
+		balance.Indicator = indicator.String
+	}
+	balance.AllocationStrategy = "FIFO"
+	if allocationStrategy.Valid {
+		balance.AllocationStrategy = allocationStrategy.String
+	}
+	var err error
+	for _, f := range []struct {
+		dst  **big.Int
+		val  string
+		name string
+	}{
+		{&balance.Balance, balanceValue, "balance"},
+		{&balance.CreditBalance, creditBalanceValue, "credit_balance"},
+		{&balance.DebitBalance, debitBalanceValue, "debit_balance"},
+		{&balance.InflightBalance, inflightBalanceValue, "inflight_balance"},
+		{&balance.InflightCreditBalance, inflightCreditBalanceValue, "inflight_credit_balance"},
+		{&balance.InflightDebitBalance, inflightDebitBalanceValue, "inflight_debit_balance"},
+	} {
+		if *f.dst, err = parseBigInt(f.val); err != nil {
+			return nil, fmt.Errorf("failed to parse %s: %w", f.name, err)
+		}
+	}
+	if len(metaDataJSON) > 0 {
+		if err := json.Unmarshal(metaDataJSON, &balance.MetaData); err != nil {
+			return nil, fmt.Errorf("failed to parse meta_data: %w", err)
+		}
+	}
+	return &balance, nil
+}
+
 // GetBalancesByIDsLite retrieves multiple balances by their IDs in a single query.
 // Returns a map of balance_id to Balance for easy lookup.
 // Balances that are not found are simply not included in the result map.

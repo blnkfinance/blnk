@@ -38,6 +38,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// balancePairLoader is implemented by datasources that can load a
+// transaction's source and destination balances in one round trip.
+type balancePairLoader interface {
+	GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error)
+}
+
 func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.Transaction) (source *model.Balance, destination *model.Balance, err error) {
 	ctx, span := tracer.Start(ctx, "GetSourceAndDestination")
 	defer span.End()
@@ -51,6 +57,24 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
 		span.RecordError(err)
 		return nil, nil, err
+	}
+
+	// Two plain balance IDs: load both in one round trip.
+	if !cfg.Transaction.EnableQueuedChecks && !strings.HasPrefix(transaction.Source, "@") && !strings.HasPrefix(transaction.Destination, "@") {
+		if pair, ok := l.datasource.(balancePairLoader); ok {
+			sourceBalance, destinationBalance, err = pair.GetBalancePairLite(ctx, transaction.Source, transaction.Destination)
+			if err != nil {
+				span.RecordError(err)
+				logrus.WithError(err).Error("source or destination balance lookup failed")
+				return nil, nil, err
+			}
+			if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
+				span.RecordError(err)
+				return nil, nil, err
+			}
+			span.AddEvent("Retrieved source and destination balances")
+			return sourceBalance, destinationBalance, nil
+		}
 	}
 
 	// Check if Source starts with "@"
