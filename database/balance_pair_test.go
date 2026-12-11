@@ -18,7 +18,7 @@ var balancePairCols = []string{"balance_id", "indicator", "currency", "ledger_id
 func TestGetBalancePairLite_OneQueryBothBalances(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ds := Datasource{Conn: db}
 	now := time.Now()
 	mock.ExpectQuery("WHERE balance_id = ANY").WithArgs(pq.Array([]string{"bln_src", "bln_dst"})).
@@ -42,7 +42,7 @@ func TestGetBalancePairLite_OneQueryBothBalances(t *testing.T) {
 func TestGetBalancePairLite_SameBalanceGivesTwoObjects(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ds := Datasource{Conn: db}
 	mock.ExpectQuery("WHERE balance_id = ANY").
 		WillReturnRows(sqlmock.NewRows(balancePairCols).
@@ -66,7 +66,7 @@ func TestGetBalancePairLite_MissingReportsSourceFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			mock.ExpectQuery("WHERE balance_id = ANY").WillReturnRows(tc.rows)
 			_, _, err = Datasource{Conn: db}.GetBalancePairLite(context.Background(), "bln_src", "bln_dst")
 			var apiErr apierror.APIError

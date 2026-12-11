@@ -102,6 +102,7 @@ type balance interface {
 	CreateBalance(balance model.Balance) (model.Balance, error)                                                            // Creates a new balance
 	GetBalanceByID(id string, include []string, withQueued bool) (*model.Balance, error)                                   // Retrieves a balance by ID with additional data and queued status
 	GetBalanceByIDLite(id string) (*model.Balance, error)                                                                  // Retrieves a balance by ID with minimal data
+	GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error)        // Retrieves a transaction's source and destination balances in one query
 	GetBalancesByIDsLite(ctx context.Context, ids []string) (map[string]*model.Balance, error)                             // Retrieves multiple balances by IDs with minimal data (batch query)
 	GetAllBalances(limit, offset int) ([]model.Balance, error)                                                             // Retrieves all balances (legacy)
 	UpdateBalance(balance *model.Balance) error                                                                            // Updates a balance

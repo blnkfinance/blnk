@@ -331,6 +331,20 @@ func (m *MockDataSource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 	return args.Get(0).(*model.Balance), args.Error(1)
 }
 
+// GetBalancePairLite behaves like two GetBalanceByIDLite calls, source first,
+// so tests that set up GetBalanceByIDLite expectations keep working.
+func (m *MockDataSource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
+	source, err := m.GetBalanceByIDLite(sourceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	destination, err := m.GetBalanceByIDLite(destinationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return source, destination, nil
+}
+
 func (m *MockDataSource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map[string]*model.Balance, error) {
 	args := m.Called(ctx, ids)
 	if args.Get(0) == nil {

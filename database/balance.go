@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -334,14 +335,6 @@ func (d Datasource) GetBalanceByID(id string, include []string, withQueued bool)
 // - *model.Balance: A pointer to the retrieved Balance object.
 // - error: Returns an APIError in case of errors such as database failures or if the balance is not found.
 func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
-	var balance model.Balance
-	// Use string variables instead of int64 to handle any size
-	var balanceValue, creditBalanceValue, debitBalanceValue string
-	var inflightBalanceValue, inflightCreditBalanceValue, inflightDebitBalanceValue string
-	var indicator sql.NullString
-	var allocationStrategy sql.NullString
-	var metaDataJSON []byte
-
 	// Execute the query
 	row := d.Conn.QueryRowContext(context.Background(), `
        SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
@@ -349,83 +342,19 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
        WHERE balance_id = $1
     `, id)
 
-	// Scan the result into variables
-	err := row.Scan(
-		&balance.BalanceID,
-		&indicator,
-		&balance.Currency,
-		&balance.LedgerID,
-		&balanceValue,
-		&creditBalanceValue,
-		&debitBalanceValue,
-		&inflightBalanceValue,
-		&inflightCreditBalanceValue,
-		&inflightDebitBalanceValue,
-		&balance.CreatedAt,
-		&balance.Version,
-		&balance.TrackFundLineage,
-		&allocationStrategy,
-		&balance.IdentityID,
-		&metaDataJSON,
-	)
-
-	// Handle null indicator field
-	if indicator.Valid {
-		balance.Indicator = indicator.String
-	} else {
-		balance.Indicator = ""
-	}
-
-	// Handle null allocation_strategy field
-	if allocationStrategy.Valid {
-		balance.AllocationStrategy = allocationStrategy.String
-	} else {
-		balance.AllocationStrategy = "FIFO"
-	}
-
+	balance, err := scanBalanceLite(row)
 	if err != nil {
-		logrus.WithError(err).Error("balance lite lookup failed")
-		if err == sql.ErrNoRows {
-			return nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", id), err)
-		} else {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+		var scanErr balanceLiteScanError
+		if errors.As(err, &scanErr) {
+			logrus.WithError(scanErr.err).Error("balance lite lookup failed")
+			if scanErr.err == sql.ErrNoRows {
+				return nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", id), scanErr.err)
+			}
+			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", scanErr.err)
 		}
+		return nil, err
 	}
-
-	// Parse string values to big.Int
-	balance.Balance, err = parseBigInt(balanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse balance: %w", err)
-	}
-	balance.CreditBalance, err = parseBigInt(creditBalanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse credit_balance: %w", err)
-	}
-	balance.DebitBalance, err = parseBigInt(debitBalanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse debit_balance: %w", err)
-	}
-	balance.InflightBalance, err = parseBigInt(inflightBalanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse inflight_balance: %w", err)
-	}
-	balance.InflightCreditBalance, err = parseBigInt(inflightCreditBalanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse inflight_credit_balance: %w", err)
-	}
-	balance.InflightDebitBalance, err = parseBigInt(inflightDebitBalanceValue)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse inflight_debit_balance: %w", err)
-	}
-
-	// Parse the metadata JSON into the MetaData map field (may be NULL)
-	if len(metaDataJSON) > 0 {
-		if err := json.Unmarshal(metaDataJSON, &balance.MetaData); err != nil {
-			return nil, fmt.Errorf("failed to parse meta_data: %w", err)
-		}
-	}
-
-	return &balance, nil
+	return balance, nil
 }
 
 // GetBalancePairLite loads a transaction's source and destination balances in
@@ -448,6 +377,10 @@ func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinatio
 	for rows.Next() {
 		balance, err := scanBalanceLite(rows)
 		if err != nil {
+			var scanErr balanceLiteScanError
+			if errors.As(err, &scanErr) {
+				err = apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", scanErr.err)
+			}
 			return nil, nil, err
 		}
 		if balance.BalanceID == sourceID {
@@ -487,6 +420,13 @@ func cloneBalanceMetaData(m map[string]interface{}) map[string]interface{} {
 	return out
 }
 
+// balanceLiteScanError is a failure of the row scan itself, as opposed to
+// parsing the scanned values, so callers can map sql.ErrNoRows.
+type balanceLiteScanError struct{ err error }
+
+func (e balanceLiteScanError) Error() string { return e.err.Error() }
+func (e balanceLiteScanError) Unwrap() error { return e.err }
+
 // scanBalanceLite scans one row of the GetBalanceByIDLite column list.
 func scanBalanceLite(row interface{ Scan(dest ...any) error }) (*model.Balance, error) {
 	var balance model.Balance
@@ -500,7 +440,7 @@ func scanBalanceLite(row interface{ Scan(dest ...any) error }) (*model.Balance, 
 		&inflightBalanceValue, &inflightCreditBalanceValue, &inflightDebitBalanceValue,
 		&balance.CreatedAt, &balance.Version, &balance.TrackFundLineage, &allocationStrategy,
 		&balance.IdentityID, &metaDataJSON); err != nil {
-		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
+		return nil, balanceLiteScanError{err}
 	}
 	if indicator.Valid {
 		balance.Indicator = indicator.String
