@@ -218,6 +218,9 @@ func NewMultiLocker(client redis.UniversalClient, keys []string, value string) *
 // - timeout: The time-to-live (TTL) for each lock.
 // Returns an error if any lock could not be acquired.
 func (m *MultiLocker) Lock(ctx context.Context, timeout time.Duration) error {
+	if m.singleRoundTrip() {
+		return m.lockAll(ctx, timeout)
+	}
 	acquiredCount := 0
 
 	for _, locker := range m.lockers {
@@ -230,6 +233,89 @@ func (m *MultiLocker) Lock(ctx context.Context, timeout time.Duration) error {
 		acquiredCount++
 	}
 
+	return nil
+}
+
+// multiLockScript sets every key to ARGV[1] only when none of them exists, so
+// the set is taken all at once or not at all. It returns 0 on success, or the
+// 1-based index of the first key that is already held. ARGV[2] is the TTL in
+// milliseconds; 0 means no expiry, the same as SetNX with a zero timeout.
+const multiLockScript = `
+for i, key in ipairs(KEYS) do
+  if redis.call('exists', key) == 1 then
+    return i
+  end
+end
+local ttl = tonumber(ARGV[2])
+for _, key in ipairs(KEYS) do
+  if ttl > 0 then
+    redis.call('set', key, ARGV[1], 'px', ttl)
+  else
+    redis.call('set', key, ARGV[1])
+  end
+end
+return 0
+`
+
+// multiUnlockScript deletes each key whose value is still ARGV[1] and returns,
+// per key, 1 when it was released and 0 when it had expired or was held by
+// someone else.
+const multiUnlockScript = `
+local out = {}
+for i, key in ipairs(KEYS) do
+  if redis.call('get', key) == ARGV[1] then
+    redis.call('del', key)
+    out[i] = 1
+  else
+    out[i] = 0
+  end
+end
+return out
+`
+
+// singleRoundTrip reports whether the keys can be locked and released with one
+// script call. A script may only touch keys in one hash slot on Redis Cluster,
+// so cluster clients keep the per-key path; a single key gains nothing.
+func (m *MultiLocker) singleRoundTrip() bool {
+	if len(m.lockers) < 2 {
+		return false
+	}
+	_, isCluster := m.client.(*redis.ClusterClient)
+	return !isCluster
+}
+
+func (m *MultiLocker) lockAll(ctx context.Context, timeout time.Duration) error {
+	ttl := timeout.Milliseconds()
+	if timeout > 0 && ttl == 0 {
+		ttl = 1
+	}
+	held, err := m.client.Eval(ctx, multiLockScript, m.keys, m.value, ttl).Int()
+	if err != nil {
+		return err
+	}
+	if held == 0 {
+		return nil
+	}
+	key := m.keys[held-1]
+	return fmt.Errorf("failed to acquire lock for key %s: %w", key, &lockError{
+		err: ErrLockHeld,
+		msg: fmt.Sprintf("lock for key %s is already held", key),
+	})
+}
+
+func (m *MultiLocker) unlockAll(ctx context.Context) error {
+	ctx, cancel := releaseContext(ctx)
+	defer cancel()
+	released, err := m.client.Eval(ctx, multiUnlockScript, m.keys, m.value).Int64Slice()
+	if err != nil {
+		return err
+	}
+	// Report the first key that was not released, as the per-key path does.
+	for i, ok := range released {
+		if ok == 0 && i < len(m.keys) {
+			return fmt.Errorf("unlock failed, either lock expired or you're not the lock holder for key %s", m.keys[i])
+		}
+	}
 	return nil
 }
 
@@ -276,6 +362,9 @@ func (m *MultiLocker) WaitLock(ctx context.Context, lockTimeout, waitTimeout tim
 // - ctx: The context for managing the unlock request lifecycle.
 // Returns an error if any unlock operation fails.
 func (m *MultiLocker) Unlock(ctx context.Context) error {
+	if m.singleRoundTrip() {
+		return m.unlockAll(ctx)
+	}
 	var lastErr error
 
 	// Release locks in reverse order
