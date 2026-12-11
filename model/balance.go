@@ -57,6 +57,11 @@ type Balance struct {
 	MetaData              map[string]interface{} `json:"meta_data"`
 	TrackFundLineage      bool                   `json:"track_fund_lineage"`
 	AllocationStrategy    string                 `json:"allocation_strategy,omitempty"`
+	// MonitorsLoaded is set when HasMonitors was read together with the
+	// balance row, so the post-commit monitor check can skip a balance that
+	// has no monitors without another query. Neither field is serialised.
+	MonitorsLoaded bool `json:"-" msgpack:"-"`
+	HasMonitors    bool `json:"-" msgpack:"-"`
 }
 
 // Trigger modes for a BalanceMonitor.

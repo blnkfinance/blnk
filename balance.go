@@ -85,6 +85,11 @@ func NewBalanceTracker() *model.BalanceTracker {
 // - ctx context.Context: The context for the operation.
 // - updatedBalance *model.Balance: A pointer to the updated Balance model.
 func (l *Blnk) checkBalanceMonitors(ctx context.Context, updatedBalance *model.Balance) {
+	// The balance row was loaded with its has_monitors flag and it had none:
+	// there is nothing to evaluate and no reason to query balance_monitors.
+	if updatedBalance.MonitorsLoaded && !updatedBalance.HasMonitors {
+		return
+	}
 	ctx, span := balanceTracer.Start(ctx, "CheckBalanceMonitors")
 	defer span.End()
 

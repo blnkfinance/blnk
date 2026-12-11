@@ -60,8 +60,8 @@ func TestAcquireTransactionLocker(t *testing.T) {
 		}
 		locker := redlock.NewMultiLocker(db, []string{"key-b", "key-a"}, "test-value")
 
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(true)
-		mock.ExpectSetNX("key-b", "test-value", 5*time.Second).SetVal(true)
+		// Both keys are taken by one script call with a 5s TTL in milliseconds.
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(0))
 
 		err := blnk.acquireTransactionLocker(context.Background(), locker)
 		require.NoError(t, err)
@@ -81,9 +81,9 @@ func TestAcquireTransactionLocker(t *testing.T) {
 		}
 		locker := redlock.NewMultiLocker(db, []string{"key-b", "key-a"}, "test-value")
 
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(false)
-		mock.ExpectSetNX("key-a", "test-value", 5*time.Second).SetVal(true)
-		mock.ExpectSetNX("key-b", "test-value", 5*time.Second).SetVal(true)
+		// First attempt finds key-a held (script returns its 1-based index), the retry takes both.
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(1))
+		mock.Regexp().ExpectEval(`.*`, []string{"key-a", "key-b"}, "test-value", "5000").SetVal(int64(0))
 
 		err := blnk.acquireTransactionLocker(context.Background(), locker)
 		require.NoError(t, err)
@@ -168,14 +168,14 @@ func TestRecordTransaction(t *testing.T) {
     `)).WithArgs(txn.Reference).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
 	// Set up source balance response
-	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data"}).
-		AddRow(source, "", "NGN", "ledger-id-source", int64(10000), int64(10000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "has_monitors"}).
+		AddRow(source, "", "NGN", "ledger-id-source", int64(10000), int64(10000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
 	// Set up destination balance response
 	sourceBalanceRows.
-		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
-	balanceQuery := `SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE\(allocation_strategy, 'FIFO'\) as allocation_strategy, COALESCE\(identity_id, ''\) as identity_id, meta_data FROM blnk.balances WHERE balance_id = ANY\(\$1\)`
+	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
 	// Expect balance queries with the source/destination IDs (order can vary)
@@ -186,39 +186,7 @@ func TestRecordTransaction(t *testing.T) {
 	mock.ExpectBegin()
 
 	// Update source and destination balances (order doesn't matter since MatchExpectationsInOrder is false)
-	mock.ExpectExec(regexp.QuoteMeta(`
-	  UPDATE blnk.balances
-	  SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-	  WHERE balance_id = $1 AND version = $10
-	`)).WithArgs(
-		source,           // balance_id
-		sqlmock.AnyArg(), // balance
-		sqlmock.AnyArg(), // credit_balance
-		sqlmock.AnyArg(), // debit_balance
-		sqlmock.AnyArg(), // inflight_balance
-		sqlmock.AnyArg(), // inflight_credit_balance
-		sqlmock.AnyArg(), // inflight_debit_balance
-		sqlmock.AnyArg(), // ledger_id
-		sqlmock.AnyArg(), // created_at
-		sqlmock.AnyArg(), // version
-	).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	mock.ExpectExec(regexp.QuoteMeta(`
-	  UPDATE blnk.balances
-	  SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-	  WHERE balance_id = $1 AND version = $10
-	`)).WithArgs(
-		destination,      // balance_id
-		sqlmock.AnyArg(), // balance
-		sqlmock.AnyArg(), // credit_balance
-		sqlmock.AnyArg(), // debit_balance
-		sqlmock.AnyArg(), // inflight_balance
-		sqlmock.AnyArg(), // inflight_credit_balance
-		sqlmock.AnyArg(), // inflight_debit_balance
-		sqlmock.AnyArg(), // ledger_id
-		sqlmock.AnyArg(), // created_at
-		sqlmock.AnyArg(), // version
-	).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(source).AddRow(destination))
 
 	// Expect transaction insertion within the same atomic transaction.
 	// RecordTransaction applies precision before persist, so amount is the
@@ -307,13 +275,13 @@ func TestRecordTransaction_AtomicRollback_InsertFails(t *testing.T) {
         SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)
     `)).WithArgs(txn.Reference).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
-	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data"}).
-		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "has_monitors"}).
+		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
 	sourceBalanceRows.
-		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
-	balanceQuery := `SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE\(allocation_strategy, 'FIFO'\) as allocation_strategy, COALESCE\(identity_id, ''\) as identity_id, meta_data FROM blnk.balances WHERE balance_id = ANY\(\$1\)`
+	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
 	// Source and destination load in one query (GetBalancePairLite).
@@ -321,27 +289,7 @@ func TestRecordTransaction_AtomicRollback_InsertFails(t *testing.T) {
 
 	mock.ExpectBegin()
 
-	mock.ExpectExec(regexp.QuoteMeta(`
-	  UPDATE blnk.balances
-	  SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-	  WHERE balance_id = $1 AND version = $10
-	`)).WithArgs(
-		source,
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(),
-	).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	mock.ExpectExec(regexp.QuoteMeta(`
-	  UPDATE blnk.balances
-	  SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-	  WHERE balance_id = $1 AND version = $10
-	`)).WithArgs(
-		destination,
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(),
-	).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(source).AddRow(destination))
 
 	expectedSQL := `INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 	mock.ExpectExec(regexp.QuoteMeta(expectedSQL)).WithArgs(
@@ -409,13 +357,13 @@ func TestRecordTransaction_AtomicRollback_SecondBalanceUpdateFails(t *testing.T)
         SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)
     `)).WithArgs(txn.Reference).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
-	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data"}).
-		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "has_monitors"}).
+		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
 	sourceBalanceRows.
-		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
-	balanceQuery := `SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE\(allocation_strategy, 'FIFO'\) as allocation_strategy, COALESCE\(identity_id, ''\) as identity_id, meta_data FROM blnk.balances WHERE balance_id = ANY\(\$1\)`
+	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
 	// Source and destination load in one query (GetBalancePairLite).
@@ -423,27 +371,7 @@ func TestRecordTransaction_AtomicRollback_SecondBalanceUpdateFails(t *testing.T)
 
 	mock.ExpectBegin()
 
-	mock.ExpectExec(regexp.QuoteMeta(`
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-        WHERE balance_id = $1 AND version = $10
-    `)).WithArgs(
-		source,
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(),
-	).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	mock.ExpectExec(regexp.QuoteMeta(`
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-        WHERE balance_id = $1 AND version = $10
-    `)).WithArgs(
-		destination,
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(),
-	).WillReturnError(fmt.Errorf("optimistic lock failure - balance was modified by another transaction"))
+	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnError(fmt.Errorf("optimistic lock failure - balance was modified by another transaction"))
 
 	mock.ExpectRollback()
 
@@ -503,13 +431,13 @@ func TestRecordTransaction_AtomicRollback_FirstBalanceUpdateFails(t *testing.T) 
         SELECT EXISTS(SELECT 1 FROM blnk.transactions WHERE reference = $1)
     `)).WithArgs(txn.Reference).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
-	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data"}).
-		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+	sourceBalanceRows := sqlmock.NewRows([]string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "has_monitors"}).
+		AddRow(source, "", "NGN", "ledger-id-source", int64(100000), int64(100000), 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
 	sourceBalanceRows.
-		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil)
+		AddRow(destination, "", "NGN", "ledger-id-destination", 0, 0, 0, 0, 0, 0, time.Now(), 0, false, "FIFO", "", nil, false)
 
-	balanceQuery := `SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE\(allocation_strategy, 'FIFO'\) as allocation_strategy, COALESCE\(identity_id, ''\) as identity_id, meta_data FROM blnk.balances WHERE balance_id = ANY\(\$1\)`
+	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
 	// Source and destination load in one query (GetBalancePairLite).
@@ -517,16 +445,7 @@ func TestRecordTransaction_AtomicRollback_FirstBalanceUpdateFails(t *testing.T) 
 
 	mock.ExpectBegin()
 
-	mock.ExpectExec(regexp.QuoteMeta(`
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-        WHERE balance_id = $1 AND version = $10
-    `)).WithArgs(
-		source,
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-		sqlmock.AnyArg(),
-	).WillReturnError(fmt.Errorf("database write error - disk full"))
+	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnError(fmt.Errorf("database write error - disk full"))
 
 	mock.ExpectRollback()
 

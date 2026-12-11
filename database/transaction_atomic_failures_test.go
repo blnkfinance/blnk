@@ -38,13 +38,19 @@ func TestAtomicSinglePersistenceFailuresRollBack(t *testing.T) {
 				steps := []string{"source", "destination", "transaction", "outbox", "commit"}
 				for _, step := range steps {
 					switch step {
-					case "source", "destination":
-						expect := mock.ExpectExec("UPDATE blnk.balances")
-						if stage == step {
+					case "source":
+						// Both balances are written by one UPDATE, so a source
+						// or destination failure is a failure of that statement.
+						expect := mock.ExpectQuery("UPDATE blnk.balances AS b")
+						if stage == "source" || stage == "destination" {
 							expect.WillReturnError(fault)
 						} else {
-							expect.WillReturnResult(sqlmock.NewResult(0, 1))
+							expect.WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(balances[0].BalanceID).AddRow(balances[1].BalanceID))
 						}
+						if stage == "destination" {
+							step = stage
+						}
+					case "destination":
 					case "transaction":
 						expect := mock.ExpectExec("INSERT INTO blnk.transactions")
 						if stage == step {

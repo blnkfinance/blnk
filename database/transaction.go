@@ -253,12 +253,7 @@ func (d Datasource) RecordTransactionWithBalances(ctx context.Context, txn *mode
 		_ = tx.Rollback()
 	}(tx)
 
-	if err := updateBalance(ctx, tx, sourceBalance); err != nil {
-		span.RecordError(err)
-		return nil, err
-	}
-
-	if err := updateBalance(ctx, tx, destinationBalance); err != nil {
+	if err := updateBalancePair(ctx, tx, sourceBalance, destinationBalance); err != nil {
 		span.RecordError(err)
 		return nil, err
 	}
@@ -310,12 +305,7 @@ func (d Datasource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, 
 		_ = tx.Rollback()
 	}(tx)
 
-	if err := updateBalance(ctx, tx, sourceBalance); err != nil {
-		span.RecordError(err)
-		return nil, err
-	}
-
-	if err := updateBalance(ctx, tx, destinationBalance); err != nil {
+	if err := updateBalancePair(ctx, tx, sourceBalance, destinationBalance); err != nil {
 		span.RecordError(err)
 		return nil, err
 	}

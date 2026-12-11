@@ -246,40 +246,7 @@ func TestUpdateBalances_Success(t *testing.T) {
 	mock.ExpectBegin()
 
 	// Expect source balance update
-	mock.ExpectExec(regexp.QuoteMeta(`
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-        WHERE balance_id = $1 AND version = $10
-    `)).WithArgs(
-		sourceBalance.BalanceID,
-		sourceBalance.Balance.String(),
-		sourceBalance.CreditBalance.String(),
-		sourceBalance.DebitBalance.String(),
-		sourceBalance.InflightBalance.String(),
-		sourceBalance.InflightCreditBalance.String(),
-		sourceBalance.InflightDebitBalance.String(),
-		sourceBalance.LedgerID,
-		sourceBalance.CreatedAt,
-		sourceBalance.Version,
-	).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Expect destination balance update
-	mock.ExpectExec(regexp.QuoteMeta(`
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
-        WHERE balance_id = $1 AND version = $10
-    `)).WithArgs(
-		destBalance.BalanceID,
-		destBalance.Balance.String(),
-		destBalance.CreditBalance.String(),
-		destBalance.DebitBalance.String(),
-		destBalance.InflightBalance.String(),
-		destBalance.InflightCreditBalance.String(),
-		destBalance.InflightDebitBalance.String(),
-		destBalance.LedgerID,
-		destBalance.CreatedAt,
-		destBalance.Version,
-	).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(sourceBalance.BalanceID).AddRow(destBalance.BalanceID))
 
 	mock.ExpectCommit()
 
