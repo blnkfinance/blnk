@@ -212,7 +212,6 @@ func (d Datasource) CreateIndicatorBalancesForKeys(ctx context.Context, keys []I
 	return created, nil
 }
 
-// indicatorBalanceInsertError maps an insert error the way CreateBalance does.
 // sortedIndicatorKeys returns a copy of keys sorted by indicator, then currency.
 func sortedIndicatorKeys(keys []IndicatorKey) []IndicatorKey {
 	out := append([]IndicatorKey(nil), keys...)
@@ -225,6 +224,7 @@ func sortedIndicatorKeys(keys []IndicatorKey) []IndicatorKey {
 	return out
 }
 
+// indicatorBalanceInsertError maps an insert error the way CreateBalance does.
 func indicatorBalanceInsertError(err error) error {
 	if pqErr, ok := err.(*pq.Error); ok && pqErr.Code.Name() == "foreign_key_violation" {
 		return apierror.NewAPIError(apierror.ErrBadRequest, "Invalid ledger ID", err)
