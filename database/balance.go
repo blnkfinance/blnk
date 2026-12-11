@@ -891,15 +891,8 @@ func (d Datasource) UpdateBalances(ctx context.Context, sourceBalance, destinati
 		_ = tx.Rollback()
 	}(tx)
 
-	// Attempt to update the source balance
-	if err := updateBalance(ctx, tx, sourceBalance); err != nil {
-		// Return the error and rollback the transaction
-		return err
-	}
-
-	// Attempt to update the destination balance
-	if err := updateBalance(ctx, tx, destinationBalance); err != nil {
-		// Return the error and rollback the transaction
+	// Update both balances in one statement
+	if err := updateBalancePair(ctx, tx, sourceBalance, destinationBalance); err != nil {
 		return err
 	}
 
@@ -957,6 +950,31 @@ func updateBalance(ctx context.Context, tx *sql.Tx, balance *model.Balance) erro
 	balance.Version++
 
 	// Return nil indicating a successful update
+	return nil
+}
+
+// updateBalancePair writes the source and destination balances of one
+// transaction with a single UPDATE, using the same optimistic version check as
+// updateBalance. The rows are listed in balance_id order so two transactions
+// over the same pair always lock the rows in the same order. A transaction
+// whose source and destination are the same balance keeps the two sequential
+// updates, since the second one has to see the first one's version.
+func updateBalancePair(ctx context.Context, tx *sql.Tx, sourceBalance, destinationBalance *model.Balance) error {
+	if sourceBalance == nil || destinationBalance == nil || sourceBalance.BalanceID == destinationBalance.BalanceID {
+		if err := updateBalance(ctx, tx, sourceBalance); err != nil {
+			return err
+		}
+		return updateBalance(ctx, tx, destinationBalance)
+	}
+	pair := []*model.Balance{sourceBalance, destinationBalance}
+	if destinationBalance.BalanceID < sourceBalance.BalanceID {
+		pair[0], pair[1] = destinationBalance, sourceBalance
+	}
+	if err := updateBalanceChunk(ctx, tx, pair); err != nil {
+		return err
+	}
+	sourceBalance.Version++
+	destinationBalance.Version++
 	return nil
 }
 
