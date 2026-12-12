@@ -44,23 +44,13 @@ func (d Datasource) GetQueuedAmounts(ctx context.Context, balanceID string) (deb
              FROM blnk.transactions t
              WHERE t.source = $1
              AND t.status = 'QUEUED'
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM blnk.transactions child
-                 WHERE child.parent_transaction = t.transaction_id
-                 AND (child.status = 'APPLIED' OR child.status = 'REJECTED' OR child.status = 'VOID' or child.status = 'INFLIGHT')
-             ))::text AS queued_debit,
+             AND NOT `+queuedExecutionExistsSQL+`)::text AS queued_debit,
             (SELECT COALESCE(SUM(t.precise_amount), 0)
              FROM blnk.transactions t
              WHERE t.destination = $1
              AND t.source <> $1
              AND t.status = 'QUEUED'
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM blnk.transactions child
-                 WHERE child.parent_transaction = t.transaction_id
-                 AND (child.status = 'APPLIED' OR child.status = 'REJECTED' OR child.status = 'VOID' or child.status = 'INFLIGHT')
-             ))::text AS queued_credit`, balanceID).Scan(&debitStr, &creditStr)
+             AND NOT `+queuedExecutionExistsSQL+`)::text AS queued_credit`, balanceID).Scan(&debitStr, &creditStr)
 	if err != nil {
 		return nil, nil, err
 	}

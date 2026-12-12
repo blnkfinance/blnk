@@ -221,13 +221,6 @@ func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID stri
 		return err
 	}
 	rejection := createQueueCopy(original, original.Reference)
-	exists, err := l.datasource.TransactionExistsByRef(ctx, rejection.Reference)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return fmt.Errorf("pending atomic batch transaction %s already has an execution reference", original.TransactionID)
-	}
 	rejection.Status = StatusRejected
 	if rejection.MetaData == nil {
 		rejection.MetaData = make(map[string]interface{})
@@ -235,7 +228,24 @@ func (l *Blnk) persistQueuedAtomicBatchFailure(ctx context.Context, batchID stri
 	rejection.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
 	rejection.MetaData["blnk_rejection_reason"] = ErrAtomicBatchFailed.Error()
 	model.ApplyPrecision(rejection)
-	_, err = l.datasource.RecordTransaction(ctx, rejection)
+	occupied, err := l.datasource.TransactionExistsByRef(ctx, rejection.Reference)
+	if err != nil {
+		return err
+	}
+	if !occupied {
+		_, err = l.datasource.RecordTransaction(ctx, rejection)
+		if !IsDuplicateReferenceError(err) {
+			return err
+		}
+	}
+	// A concurrent abort may have won the canonical reference since the
+	// pending-item lookup. Otherwise the conflict writer verifies ownership
+	// and locks the accepted original before recording an alternate rejection.
+	failed, err := l.datasource.BatchHasRejectedTransaction(ctx, batchID)
+	if err != nil || failed {
+		return err
+	}
+	_, _, err = l.datasource.RecordQueuedReferenceConflictRejection(ctx, rejection)
 	return err
 }
 
