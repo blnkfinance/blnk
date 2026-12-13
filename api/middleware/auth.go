@@ -18,11 +18,13 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/blnkfinance/blnk"
 	"github.com/blnkfinance/blnk/config"
@@ -50,18 +52,20 @@ func abortWithCode(c *gin.Context, code apierror.ErrorCode, message string) {
 // pathToResource maps URL paths to their corresponding resource types.
 // This is used by the authentication middleware to determine the required permissions.
 var pathToResource = map[string]Resource{
-	"ledgers":          ResourceLedgers,
-	"balances":         ResourceBalances,
-	"accounts":         ResourceAccounts,
-	"identities":       ResourceIdentities,
-	"transactions":     ResourceTransactions,
-	"balance-monitors": ResourceBalanceMonitors,
-	"hooks":            ResourceHooks,
-	"api-keys":         ResourceAPIKeys,
-	"search":           ResourceSearch,
-	"reconciliation":   ResourceReconciliation,
-	"metadata":         ResourceMetadata,
-	"backup":           ResourceBackup,
+	"ledgers":            ResourceLedgers,
+	"balances":           ResourceBalances,
+	"balances-snapshots": ResourceBalances,
+	"accounts":           ResourceAccounts,
+	"identities":         ResourceIdentities,
+	"transactions":       ResourceTransactions,
+	"balance-monitors":   ResourceBalanceMonitors,
+	"hooks":              ResourceHooks,
+	"api-keys":           ResourceAPIKeys,
+	"search":             ResourceSearch,
+	"reconciliation":     ResourceReconciliation,
+	"metadata":           ResourceMetadata,
+	"backup":             ResourceBackup,
+	"backup-s3":          ResourceBackup,
 }
 
 // readQueryPaths are POST endpoints that only read data; they accept :read or :write scopes.
@@ -259,19 +263,27 @@ func injectAPIKeyToMetadata(c *gin.Context, apiKeyID string) error {
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return err
 	}
-
-	// Check if meta_data field exists
-	metaData, ok := bodyMap["meta_data"].(map[string]interface{})
-	if !ok {
-		// If meta_data doesn't exist or is not an object, create it
-		metaData = make(map[string]interface{})
+	if bodyMap == nil {
+		// JSON "null" unmarshals with a nil error and a nil map; restore the
+		// original body so downstream binding can reject it cleanly.
+		c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		return nil
 	}
 
-	// Add the API key ID to meta_data
-	metaData["BLNK_GENERATED_BY"] = apiKeyID
-
-	// Update the meta_data in the body
-	bodyMap["meta_data"] = metaData
+	if c.Request.URL != nil && c.Request.URL.Path == "/transactions/bulk" {
+		txns, ok := bodyMap["transactions"].([]interface{})
+		if ok {
+			for _, item := range txns {
+				txnMap, ok := item.(map[string]interface{})
+				if !ok || txnMap == nil {
+					continue
+				}
+				stampAPIKeyMetadata(txnMap, apiKeyID)
+			}
+		}
+	} else {
+		stampAPIKeyMetadata(bodyMap, apiKeyID)
+	}
 
 	// Convert back to JSON
 	modifiedBody, err := json.Marshal(bodyMap)
@@ -286,6 +298,31 @@ func injectAPIKeyToMetadata(c *gin.Context, apiKeyID string) error {
 	c.Request.ContentLength = int64(len(modifiedBody))
 
 	return nil
+}
+
+func stampAPIKeyMetadata(target map[string]interface{}, apiKeyID string) {
+	metaData, ok := target["meta_data"].(map[string]interface{})
+	if !ok || metaData == nil {
+		metaData = make(map[string]interface{})
+	}
+	metaData["BLNK_GENERATED_BY"] = apiKeyID
+	target["meta_data"] = metaData
+}
+
+func shouldInjectAPIKeyMetadata(c *gin.Context, resource Resource) bool {
+	if c.Request == nil || c.Request.Method != http.MethodPost || c.Request.Body == nil {
+		return false
+	}
+	if resource == ResourceMetadata {
+		return false
+	}
+	if c.Request.URL != nil && isReadQueryPath(c.Request.URL.Path) {
+		return false
+	}
+	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
+		return false
+	}
+	return true
 }
 
 // Authenticate returns a middleware function that handles authentication and authorization for all routes.
@@ -384,16 +421,20 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 			return
 		}
 
-		// For POST requests, inject the API key ID into the metadata
-		if c.Request.Method == "POST" && c.Request.Body != nil {
+		// For entity-creation POST requests, inject the API key ID into metadata
+		if shouldInjectAPIKeyMetadata(c, resource) {
 			if err := injectAPIKeyToMetadata(c, apiKey.APIKeyID); err != nil {
 				logrus.Error("Failed to inject API key ID into metadata:", err)
 			}
 		}
 
-		// Update last used timestamp in background
+		// Update last used timestamp in background without touching the pooled
+		// Gin context or the request context (which cancels once the response is written).
+		apiKeyID := apiKey.APIKeyID
 		go func() {
-			_ = m.service.UpdateLastUsed(c.Request.Context(), apiKey.APIKeyID)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = m.service.UpdateLastUsed(ctx, apiKeyID)
 		}()
 
 		c.Set("apiKey", apiKey)

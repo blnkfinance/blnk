@@ -1109,6 +1109,11 @@ func TestGetResourceFromPath(t *testing.T) {
 			expected: ResourceBalances,
 		},
 		{
+			name:     "Valid balances-snapshots path",
+			path:     "/balances-snapshots",
+			expected: ResourceBalances,
+		},
+		{
 			name:     "Valid balance-monitors path",
 			path:     "/balance-monitors",
 			expected: ResourceBalanceMonitors,
@@ -1151,6 +1156,11 @@ func TestGetResourceFromPath(t *testing.T) {
 		{
 			name:     "Valid backup path",
 			path:     "/backup",
+			expected: ResourceBackup,
+		},
+		{
+			name:     "Valid backup-s3 path",
+			path:     "/backup-s3",
 			expected: ResourceBackup,
 		},
 		{
@@ -1206,6 +1216,123 @@ func TestExtractKey(t *testing.T) {
 
 			result := extractKey(c)
 			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestInjectAPIKeyToMetadataEdgeCases(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("JSON null body does not panic and preserves body", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/transactions", strings.NewReader("null"))
+
+		err := injectAPIKeyToMetadata(c, "key_123")
+		assert.NoError(t, err)
+
+		raw, readErr := io.ReadAll(c.Request.Body)
+		assert.NoError(t, readErr)
+		assert.Equal(t, "null", string(raw))
+	})
+
+	t.Run("Single transaction POST injects BLNK_GENERATED_BY into meta_data", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/transactions", strings.NewReader(`{"amount":100,"meta_data":{"note":"hi"}}`))
+
+		err := injectAPIKeyToMetadata(c, "key_123")
+		assert.NoError(t, err)
+
+		raw, readErr := io.ReadAll(c.Request.Body)
+		assert.NoError(t, readErr)
+		assert.JSONEq(t, `{"amount":100,"meta_data":{"note":"hi","BLNK_GENERATED_BY":"key_123"}}`, string(raw))
+	})
+
+	t.Run("Bulk transactions POST injects BLNK_GENERATED_BY into each transaction item", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := `{"atomic":true,"transactions":[{"amount":10},{"amount":20,"meta_data":{"k":"v"}}]}`
+		c.Request = httptest.NewRequest(http.MethodPost, "/transactions/bulk", strings.NewReader(body))
+
+		err := injectAPIKeyToMetadata(c, "key_bulk")
+		assert.NoError(t, err)
+
+		raw, readErr := io.ReadAll(c.Request.Body)
+		assert.NoError(t, readErr)
+		expected := `{"atomic":true,"transactions":[{"amount":10,"meta_data":{"BLNK_GENERATED_BY":"key_bulk"}},{"amount":20,"meta_data":{"k":"v","BLNK_GENERATED_BY":"key_bulk"}}]}`
+		assert.JSONEq(t, expected, string(raw))
+	})
+}
+
+func TestShouldInjectAPIKeyMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		contentType string
+		resource    Resource
+		want        bool
+	}{
+		{
+			name:     "entity creation POST is injected",
+			method:   http.MethodPost,
+			path:     "/transactions",
+			resource: ResourceTransactions,
+			want:     true,
+		},
+		{
+			name:     "bulk transactions POST is injected",
+			method:   http.MethodPost,
+			path:     "/transactions/bulk",
+			resource: ResourceTransactions,
+			want:     true,
+		},
+		{
+			name:     "metadata update POST is skipped",
+			method:   http.MethodPost,
+			path:     "/txn_123/metadata",
+			resource: ResourceMetadata,
+			want:     false,
+		},
+		{
+			name:     "filter POST is skipped",
+			method:   http.MethodPost,
+			path:     "/transactions/filter",
+			resource: ResourceTransactions,
+			want:     false,
+		},
+		{
+			name:     "multi-search POST is skipped",
+			method:   http.MethodPost,
+			path:     "/multi-search",
+			resource: ResourceSearch,
+			want:     false,
+		},
+		{
+			name:        "multipart upload POST is skipped",
+			method:      http.MethodPost,
+			path:        "/reconciliation/upload",
+			contentType: "multipart/form-data; boundary=abc",
+			resource:    ResourceReconciliation,
+			want:        false,
+		},
+		{
+			name:     "GET request is skipped",
+			method:   http.MethodGet,
+			path:     "/transactions",
+			resource: ResourceTransactions,
+			want:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(tt.method, tt.path, strings.NewReader(`{}`))
+			if tt.contentType != "" {
+				c.Request.Header.Set("Content-Type", tt.contentType)
+			}
+			assert.Equal(t, tt.want, shouldInjectAPIKeyMetadata(c, tt.resource))
 		})
 	}
 }
