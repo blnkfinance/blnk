@@ -597,7 +597,7 @@ func TestRecon_MatchSingleTransaction_ConsumesGroupAndOrientsIDs(t *testing.T) {
 	t.Run("internal grouped (one_to_many orientation)", func(t *testing.T) {
 		groupMap := map[string]bool{"g1": true}
 		matchChan := make(chan model.Match, 2)
-		matched := b.matchSingleTransaction(single, grouped, groupMap, &sync.Mutex{}, rules, false, matchChan)
+		matched := b.matchSingleTransaction(single, grouped, groupMap, &sync.Mutex{}, rules, false, nil, matchChan)
 		require.True(t, matched)
 		close(matchChan)
 
@@ -618,7 +618,7 @@ func TestRecon_MatchSingleTransaction_ConsumesGroupAndOrientsIDs(t *testing.T) {
 	t.Run("external grouped (many_to_one orientation)", func(t *testing.T) {
 		groupMap := map[string]bool{"g1": true}
 		matchChan := make(chan model.Match, 2)
-		matched := b.matchSingleTransaction(single, grouped, groupMap, &sync.Mutex{}, rules, true, matchChan)
+		matched := b.matchSingleTransaction(single, grouped, groupMap, &sync.Mutex{}, rules, true, nil, matchChan)
 		require.True(t, matched)
 		close(matchChan)
 
@@ -632,7 +632,7 @@ func TestRecon_MatchSingleTransaction_ConsumesGroupAndOrientsIDs(t *testing.T) {
 		groupMap := map[string]bool{"g1": true}
 		matchChan := make(chan model.Match, 2)
 		other := &model.Transaction{TransactionID: "single_2", Amount: 42, CreatedAt: reconBaseTime, Currency: "USD"}
-		matched := b.matchSingleTransaction(other, grouped, groupMap, &sync.Mutex{}, rules, false, matchChan)
+		matched := b.matchSingleTransaction(other, grouped, groupMap, &sync.Mutex{}, rules, false, nil, matchChan)
 		assert.False(t, matched)
 		assert.Equal(t, map[string]bool{"g1": true}, groupMap)
 	})
@@ -681,7 +681,7 @@ func TestRecon_MatchSingleTransaction_ConcurrentClaimIsRaceFree(t *testing.T) {
 					CreatedAt:     reconBaseTime,
 					Currency:      "USD",
 				}
-				if b.matchSingleTransaction(single, grouped, groupMap, &groupMapMu, rules, false, matchChan) {
+				if b.matchSingleTransaction(single, grouped, groupMap, &groupMapMu, rules, false, nil, matchChan) {
 					mu.Lock()
 					claimed++
 					mu.Unlock()
@@ -755,6 +755,74 @@ func TestRecon_OneToOne_InternalTransactionClaimedAtMostOnce(t *testing.T) {
 	assert.Empty(t, u1)
 	assert.Empty(t, m2, "second external transaction must not claim already-matched internal transaction")
 	assert.Equal(t, []string{"ext_2"}, u2)
+}
+
+// transactionProcessor.process hands the reconciler one transaction per call,
+// so a group has to stay claimed between calls, not only within one.
+func TestRecon_GroupedStrategies_GroupClaimedAtMostOncePerRun(t *testing.T) {
+	ctx := context.Background()
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "amount", Operator: "equals", AllowableDrift: 0},
+		{Field: "currency", Operator: "equals"},
+	}}}
+	txn := func(id string, amount float64) *model.Transaction {
+		return &model.Transaction{TransactionID: id, Amount: amount, CreatedAt: reconBaseTime, Currency: "USD"}
+	}
+	// One group worth 100 + 200 = 300.
+	group := map[string][]*model.Transaction{"grp": {txn("leg_a", 100), txn("leg_b", 200)}}
+
+	for _, strategy := range []string{"one_to_many", "many_to_one"} {
+		newRun := func() reconciler {
+			mockDS := new(mocks.MockDataSource)
+			mockDS.On("GroupTransactions", mock.Anything, "reference", 100, int64(0)).Return(group, nil).Maybe()
+			mockDS.On("GroupTransactions", mock.Anything, "reference", 100, mock.Anything).
+				Return(map[string][]*model.Transaction{}, nil).Maybe()
+			mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload_1", "reference", 100, int64(0)).Return(group, nil).Maybe()
+			mockDS.On("FetchAndGroupExternalTransactions", mock.Anything, "upload_1", "reference", 100, mock.Anything).
+				Return(map[string][]*model.Transaction{}, nil).Maybe()
+			b := &Blnk{datasource: mockDS}
+			return b.createReconciler(strategy, "upload_1", "reference", rules)
+		}
+
+		t.Run(strategy+" sequential", func(t *testing.T) {
+			storeReconEngineConfig()
+			run := newRun()
+			matches, unmatched := run(ctx, []*model.Transaction{txn("single_1", 300)})
+			require.Len(t, matches, 2, "the first 300 takes both legs of the group")
+			assert.Empty(t, unmatched)
+
+			matches, unmatched = run(ctx, []*model.Transaction{txn("single_2", 300)})
+			assert.Empty(t, matches, "the group is already reconciled, so the second 300 has nothing left to match")
+			assert.Equal(t, []string{"single_2"}, unmatched)
+
+			matches, _ = newRun()(ctx, []*model.Transaction{txn("single_3", 300)})
+			assert.Len(t, matches, 2, "claims belong to one run and must not leak into the next")
+		})
+
+		t.Run(strategy+" concurrent", func(t *testing.T) {
+			storeReconEngineConfig()
+			run := newRun()
+			const singles = 16
+			var mu sync.Mutex
+			var matches []model.Match
+			var unmatched []string
+			var wg sync.WaitGroup
+			for i := 0; i < singles; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					m, u := run(ctx, []*model.Transaction{txn(fmt.Sprintf("single_%d", i), 300)})
+					mu.Lock()
+					defer mu.Unlock()
+					matches = append(matches, m...)
+					unmatched = append(unmatched, u...)
+				}(i)
+			}
+			wg.Wait()
+			assert.Len(t, matches, 2, "one winner, one match per leg")
+			assert.Len(t, unmatched, singles-1)
+		})
+	}
 }
 
 func TestRecon_OneToOne_ExternalTransactionMatchedAtMostOnceConcurrently(t *testing.T) {
