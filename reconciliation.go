@@ -418,32 +418,40 @@ func newInternalClaimSet() *internalClaimSet {
 	return &internalClaimSet{claimed: make(map[string]struct{})}
 }
 
-func (c *internalClaimSet) tryClaim(id string) bool {
+// tryClaim claims every id, or none of them if any is already claimed.
+func (c *internalClaimSet) tryClaim(ids ...string) bool {
 	if c == nil {
 		return true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.claimed[id]; exists {
-		return false
+	for _, id := range ids {
+		if _, exists := c.claimed[id]; exists {
+			return false
+		}
 	}
-	c.claimed[id] = struct{}{}
+	for _, id := range ids {
+		c.claimed[id] = struct{}{}
+	}
 	return true
 }
 
 func (s *Blnk) createReconciler(strategy string, uploadID string, groupCriteria string, matchingRules []model.MatchingRule) reconciler {
-	claimedInternal := newInternalClaimSet()
+	// The reconciler is called once per transaction, so what earlier calls
+	// matched has to be remembered for the whole run: internal transactions,
+	// or the members of the external groups for many_to_one.
+	claimed := newInternalClaimSet()
 	return func(ctx context.Context, txns []*model.Transaction) ([]model.Match, []string) {
 		switch strategy {
 		case "one_to_one":
 			// Perform one-to-one reconciliation, sharing claimed internal IDs across the run.
-			return s.oneToOneReconciliationWithClaims(ctx, txns, matchingRules, claimedInternal)
+			return s.oneToOneReconciliationWithClaims(ctx, txns, matchingRules, claimed)
 		case "one_to_many":
 			// Perform one-to-many reconciliation.
-			return s.oneToManyReconciliation(ctx, txns, groupCriteria, matchingRules, false)
+			return s.oneToManyReconciliationWithClaims(ctx, txns, groupCriteria, matchingRules, false, claimed)
 		case "many_to_one":
 			// Perform many-to-one reconciliation.
-			return s.manyToOneReconciliation(ctx, txns, uploadID, groupCriteria, matchingRules, true)
+			return s.manyToOneReconciliationWithClaims(ctx, txns, uploadID, groupCriteria, matchingRules, true, claimed)
 		default:
 			logrus.WithField("strategy", strategy).Warn("unsupported reconciliation strategy")
 			return nil, nil
@@ -722,6 +730,10 @@ func (s *Blnk) oneToOneReconciliationWithClaims(ctx context.Context, externalTxn
 // - []model.Match: A list of matched transactions.
 // - []string: A list of unmatched transaction IDs.
 func (s *Blnk) oneToManyReconciliation(ctx context.Context, externalTxns []*model.Transaction, groupCriteria string, matchingRules []model.MatchingRule, isExternalGrouped bool) ([]model.Match, []string) {
+	return s.oneToManyReconciliationWithClaims(ctx, externalTxns, groupCriteria, matchingRules, isExternalGrouped, newInternalClaimSet())
+}
+
+func (s *Blnk) oneToManyReconciliationWithClaims(ctx context.Context, externalTxns []*model.Transaction, groupCriteria string, matchingRules []model.MatchingRule, isExternalGrouped bool, claimed *internalClaimSet) ([]model.Match, []string) {
 	conf, err := config.Fetch()
 	if err != nil {
 		logrus.Errorf("Error fetching configuration: %v", err)
@@ -739,7 +751,7 @@ func (s *Blnk) oneToManyReconciliation(ctx context.Context, externalTxns []*mode
 	go func() {
 		defer close(matchChan)
 		defer close(unmatchedChan)
-		if err := s.oneToMany(ctx, externalTxns, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan); err != nil {
+		if err := s.oneToMany(ctx, externalTxns, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, claimed, matchChan, unmatchedChan); err != nil {
 			logrus.Errorf("Error in one-to-many reconciliation: %v", err)
 		}
 		wg.Wait()
@@ -762,6 +774,10 @@ func (s *Blnk) oneToManyReconciliation(ctx context.Context, externalTxns []*mode
 // - []model.Match: A list of matched transactions.
 // - []string: A list of unmatched transaction IDs.
 func (s *Blnk) manyToOneReconciliation(ctx context.Context, internalTxns []*model.Transaction, uploadID string, groupCriteria string, matchingRules []model.MatchingRule, isExternalGrouped bool) ([]model.Match, []string) {
+	return s.manyToOneReconciliationWithClaims(ctx, internalTxns, uploadID, groupCriteria, matchingRules, isExternalGrouped, newInternalClaimSet())
+}
+
+func (s *Blnk) manyToOneReconciliationWithClaims(ctx context.Context, internalTxns []*model.Transaction, uploadID string, groupCriteria string, matchingRules []model.MatchingRule, isExternalGrouped bool, claimed *internalClaimSet) ([]model.Match, []string) {
 	conf, err := config.Fetch()
 	if err != nil {
 		logrus.Errorf("Error fetching configuration: %v", err)
@@ -779,7 +795,7 @@ func (s *Blnk) manyToOneReconciliation(ctx context.Context, internalTxns []*mode
 	go func() {
 		defer close(matchChan)
 		defer close(unmatchedChan)
-		if err := s.manyToOne(ctx, internalTxns, uploadID, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, matchChan, unmatchedChan); err != nil {
+		if err := s.manyToOne(ctx, internalTxns, uploadID, matchingRules, isExternalGrouped, &wg, groupCriteria, conf.Transaction.BatchSize, claimed, matchChan, unmatchedChan); err != nil {
 			logrus.Errorf("Error in many-to-one reconciliation: %v", err)
 		}
 		wg.Wait()
@@ -805,11 +821,12 @@ func (s *Blnk) manyToOneReconciliation(ctx context.Context, internalTxns []*mode
 // - wg: The WaitGroup to manage goroutines.
 // - groupingCriteria: The criteria used to group transactions.
 // - batchSize: The size of each batch of transactions to process.
+// - claimed: Members of groups already matched in this run.
 // - matchChan: Channel to collect matched transactions.
 // - unMatchChan: Channel to collect unmatched transactions.
 // Returns:
 // - error: If any error occurs during processing.
-func (s *Blnk) manyToOne(ctx context.Context, internalTxns []*model.Transaction, uploadID string, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, groupingCriteria string, batchSize int, matchChan chan model.Match, unMatchChan chan string) error {
+func (s *Blnk) manyToOne(ctx context.Context, internalTxns []*model.Transaction, uploadID string, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, groupingCriteria string, batchSize int, claimed *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	offset := int64(0)
 	ctx, span := otel.Tracer("blnk.reconciliation").Start(ctx, "ProcessManyToOne")
 	defer span.End()
@@ -832,7 +849,7 @@ func (s *Blnk) manyToOne(ctx context.Context, internalTxns []*model.Transaction,
 		var pageWG sync.WaitGroup
 		pageUnmatched := make(chan string, len(pending))
 
-		err = s.processGroupedTransactions(pending, groupedExternalTxns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, matchChan, pageUnmatched)
+		err = s.processGroupedTransactions(pending, groupedExternalTxns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, claimed, matchChan, pageUnmatched)
 		if err != nil {
 			logrus.Errorf("Error processing grouped transactions: %v", err)
 		}
@@ -887,11 +904,12 @@ func (s *Blnk) groupExternalTransactions(ctx context.Context, uploadID string, g
 // - matchingRules: The rules to apply for matching transactions.
 // - isExternalGrouped: Whether the external transactions are grouped.
 // - wg: The WaitGroup managing goroutines.
+// - claimed: Members of groups already matched in this run.
 // - matchChan: Channel for collecting matches.
 // - unMatchChan: Channel for collecting unmatched transaction IDs.
 // Returns:
 // - error: If any error occurs during processing.
-func (s *Blnk) processGroupedTransactions(singleTxns []*model.Transaction, groupedTxns map[string][]*model.Transaction, groupMap map[string]bool, groupMapMu *sync.Mutex, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, matchChan chan model.Match, unMatchChan chan string) error {
+func (s *Blnk) processGroupedTransactions(singleTxns []*model.Transaction, groupedTxns map[string][]*model.Transaction, groupMap map[string]bool, groupMapMu *sync.Mutex, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, claimed *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	conf, err := config.Fetch()
 	if err != nil {
 		logrus.Errorf("Error fetching configuration: %v", err)
@@ -909,7 +927,7 @@ func (s *Blnk) processGroupedTransactions(singleTxns []*model.Transaction, group
 			sem <- struct{}{}        // Acquire token
 			defer func() { <-sem }() // Release token
 
-			matched := s.matchSingleTransaction(txn, groupedTxns, groupMap, groupMapMu, matchingRules, isExternalGrouped, matchChan)
+			matched := s.matchSingleTransaction(txn, groupedTxns, groupMap, groupMapMu, matchingRules, isExternalGrouped, claimed, matchChan)
 			if !matched {
 				unMatchChan <- txn.TransactionID
 			}
@@ -927,10 +945,11 @@ func (s *Blnk) processGroupedTransactions(singleTxns []*model.Transaction, group
 // - groupMap: A map tracking unprocessed groups.
 // - matchingRules: The rules for matching transactions.
 // - isExternalGrouped: Whether the external transactions are grouped.
+// - claimed: Members of groups already matched in this run.
 // - matchChan: Channel for sending matches.
 // Returns:
 // - bool: True if a match is found, false otherwise.
-func (s *Blnk) matchSingleTransaction(singleTxn *model.Transaction, groupedTxns map[string][]*model.Transaction, groupMap map[string]bool, groupMapMu *sync.Mutex, matchingRules []model.MatchingRule, isExternalGrouped bool, matchChan chan model.Match) bool {
+func (s *Blnk) matchSingleTransaction(singleTxn *model.Transaction, groupedTxns map[string][]*model.Transaction, groupMap map[string]bool, groupMapMu *sync.Mutex, matchingRules []model.MatchingRule, isExternalGrouped bool, claimed *internalClaimSet, matchChan chan model.Match) bool {
 	// Snapshot the candidate group keys under the lock so concurrent workers
 	// don't iterate the map while another deletes from it.
 	groupMapMu.Lock()
@@ -952,6 +971,16 @@ func (s *Blnk) matchSingleTransaction(singleTxn *model.Transaction, groupedTxns 
 		}
 		delete(groupMap, groupKey)
 		groupMapMu.Unlock()
+
+		// groupMap only covers this call. The group may already have been
+		// matched by an earlier or concurrent call of the same run.
+		memberIDs := make([]string, 0, len(groupedTxns[groupKey]))
+		for _, groupedTxn := range groupedTxns[groupKey] {
+			memberIDs = append(memberIDs, groupedTxn.TransactionID)
+		}
+		if !claimed.tryClaim(memberIDs...) {
+			continue
+		}
 
 		for _, groupedTxn := range groupedTxns[groupKey] {
 			var externalID, internalID string
@@ -978,7 +1007,7 @@ func (s *Blnk) matchSingleTransaction(singleTxn *model.Transaction, groupedTxns 
 // Parameters are similar to `manyToOne`, but it processes transactions in reverse (one external to many internal).
 // Returns:
 // - error: If any error occurs during processing.
-func (s *Blnk) oneToMany(ctx context.Context, singleTxn []*model.Transaction, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, groupingCriteria string, batchSize int, matchChan chan model.Match, unMatchChan chan string) error {
+func (s *Blnk) oneToMany(ctx context.Context, singleTxn []*model.Transaction, matchingRules []model.MatchingRule, isExternalGrouped bool, wg *sync.WaitGroup, groupingCriteria string, batchSize int, claimed *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	offset := int64(0)
 	ctx, span := otel.Tracer("blnk.reconciliation").Start(ctx, "ProcessOneToMany")
 	defer span.End()
@@ -1000,7 +1029,7 @@ func (s *Blnk) oneToMany(ctx context.Context, singleTxn []*model.Transaction, ma
 		var pageWG sync.WaitGroup
 		pageUnmatched := make(chan string, len(pending))
 
-		err = s.processGroupedTransactions(pending, txns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, matchChan, pageUnmatched)
+		err = s.processGroupedTransactions(pending, txns, groupMap, &groupMapMu, matchingRules, isExternalGrouped, &pageWG, claimed, matchChan, pageUnmatched)
 		if err != nil {
 			logrus.Errorf("Error in one-to-many reconciliation: %v", err)
 		}
