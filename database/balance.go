@@ -106,11 +106,57 @@ func prepareQueries(queryBuilder strings.Builder, include []string) string {
 	return queryBuilder.String()
 }
 
+// joinedIdentity holds the identity columns selected by prepareQueries. They
+// come from a LEFT JOIN, so every column is NULL when the balance has no identity.
+type joinedIdentity struct {
+	IdentityID, FirstName, OrganizationName, Category, LastName, OtherNames,
+	Gender, EmailAddress, PhoneNumber, Nationality, Street, Country,
+	State, PostCode, City sql.NullString
+	DOB, CreatedAt sql.NullTime
+}
+
+// scanArgs returns scan destinations in the order prepareQueries selects the i.* columns.
+func (j *joinedIdentity) scanArgs() []interface{} {
+	return []interface{}{
+		&j.IdentityID, &j.FirstName, &j.OrganizationName, &j.Category, &j.LastName,
+		&j.OtherNames, &j.Gender, &j.DOB, &j.EmailAddress,
+		&j.PhoneNumber, &j.Nationality, &j.Street, &j.Country,
+		&j.State, &j.PostCode, &j.City, &j.CreatedAt,
+	}
+}
+
+// toModel converts the joined columns to a model.Identity. It returns nil when the 
+// balance has no identity.
+func (j *joinedIdentity) toModel() *model.Identity {
+	if !j.IdentityID.Valid {
+		return nil
+	}
+	return &model.Identity{
+		IdentityID:       j.IdentityID.String,
+		FirstName:        j.FirstName.String,
+		OrganizationName: j.OrganizationName.String,
+		Category:         j.Category.String,
+		LastName:         j.LastName.String,
+		OtherNames:       j.OtherNames.String,
+		Gender:           j.Gender.String,
+		DOB:              j.DOB.Time,
+		EmailAddress:     j.EmailAddress.String,
+		PhoneNumber:      j.PhoneNumber.String,
+		Nationality:      j.Nationality.String,
+		Street:           j.Street.String,
+		Country:          j.Country.String,
+		State:            j.State.String,
+		PostCode:         j.PostCode.String,
+		City:             j.City.String,
+		CreatedAt:        j.CreatedAt.Time,
+	}
+}
+
 // Scans a SQL row result and maps it into a Balance object, including optional identity and ledger data.
 // Converts string representations of big.Int fields into actual big.Int objects.
 func scanRow(row *sql.Row, include []string) (*model.Balance, error) {
 	balance := &model.Balance{}
-	identity := &model.Identity{}
+	var identity joinedIdentity
 	ledger := &model.Ledger{}
 	metaDataJSON := []byte{}
 
@@ -126,10 +172,7 @@ func scanRow(row *sql.Row, include []string) (*model.Balance, error) {
 
 	// Conditionally scan for identity fields
 	if contains(include, "identity") {
-		scanArgs = append(scanArgs, &identity.IdentityID, &identity.FirstName, &identity.OrganizationName, &identity.Category, &identity.LastName,
-			&identity.OtherNames, &identity.Gender, &identity.DOB, &identity.EmailAddress,
-			&identity.PhoneNumber, &identity.Nationality, &identity.Street, &identity.Country,
-			&identity.State, &identity.PostCode, &identity.City, &identity.CreatedAt)
+		scanArgs = append(scanArgs, identity.scanArgs()...)
 	}
 
 	// Conditionally scan for ledger fields
@@ -183,7 +226,7 @@ func scanRow(row *sql.Row, include []string) (*model.Balance, error) {
 
 	// Attach identity and ledger objects if included
 	if contains(include, "identity") {
-		balance.Identity = identity
+		balance.Identity = identity.toModel()
 	}
 	if contains(include, "ledger") {
 		balance.Ledger = ledger
