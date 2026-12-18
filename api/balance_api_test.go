@@ -18,6 +18,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -285,6 +286,35 @@ func TestGetBalanceWithIncludes(t *testing.T) {
 		require.NotNil(t, response.Identity, "identity must be populated")
 		assert.Equal(t, identity.IdentityID, response.Identity.IdentityID)
 		assert.Equal(t, orgName, response.Identity.OrganizationName, "organization_name must round-trip (regression: i_name typo)")
+	})
+
+	t.Run("include=identity on a balance without identity returns an empty identity", func(t *testing.T) {
+		noIdentityBalance, err := b.CreateBalance(context.Background(), model.Balance{
+			LedgerID: newLedger.LedgerID,
+			Currency: "USD",
+		})
+		require.NoError(t, err)
+		require.Empty(t, noIdentityBalance.IdentityID, "fixture must have no identity")
+
+		// Decode to raw JSON so an omitted "identity" key can be told apart
+		// from a present one.
+		var response map[string]json.RawMessage
+		resp, err := SetUpTestRequest(TestRequest{
+			Response: &response,
+			Method:   "GET",
+			Route:    fmt.Sprintf("/balances/%s?include=identity", noIdentityBalance.BalanceID),
+			Router:   router,
+		})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.Code)
+
+		rawIdentity, ok := response["identity"]
+		require.True(t, ok, `"identity" key must be present, not omitted`)
+		require.NotEqual(t, "null", string(rawIdentity), `"identity" must be an empty object, not null`)
+
+		var identity model.Identity
+		require.NoError(t, json.Unmarshal(rawIdentity, &identity))
+		assert.Equal(t, model.Identity{}, identity, "every identity field must be its zero value")
 	})
 
 	t.Run("include=ledger returns the joined ledger", func(t *testing.T) {
