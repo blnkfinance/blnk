@@ -17,6 +17,7 @@ package api
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -87,6 +88,16 @@ func (a Api) GetBalance(c *gin.Context) {
 	resp, err := a.blnk.GetBalanceByID(c.Request.Context(), id, includes, withQueued)
 	if err != nil {
 		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrBalNotFound))
+		return
+	}
+
+	// A balance without an identity still returns "identity": {} when
+	// include=identity was requested
+	if resp.Identity == nil && slices.Contains(includes, "identity") {
+		c.JSON(http.StatusOK, struct {
+			*model.Balance
+			Identity struct{} `json:"identity"`
+		}{Balance: resp})
 		return
 	}
 

@@ -310,11 +310,7 @@ func TestGetBalanceWithIncludes(t *testing.T) {
 
 		rawIdentity, ok := response["identity"]
 		require.True(t, ok, `"identity" key must be present, not omitted`)
-		require.NotEqual(t, "null", string(rawIdentity), `"identity" must be an empty object, not null`)
-
-		var identity model.Identity
-		require.NoError(t, json.Unmarshal(rawIdentity, &identity))
-		assert.Equal(t, model.Identity{}, identity, "every identity field must be its zero value")
+		assert.JSONEq(t, `{}`, string(rawIdentity), `"identity" must be an empty object, with no zero-valued fields`)
 	})
 
 	t.Run("include=ledger returns the joined ledger", func(t *testing.T) {
