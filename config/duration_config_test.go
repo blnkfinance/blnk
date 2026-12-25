@@ -145,3 +145,20 @@ func TestDurationConfig_EnvironmentOverridesFile(t *testing.T) {
 
 	assertDurationConfig(t, cfg, 15*time.Minute, 2*time.Minute, 7*time.Second, 12*time.Second)
 }
+
+// TestDurationConfig_EnvSubSecondPreserved verifies that a sub-second env
+// duration such as "500ms" is kept as-is instead of being multiplied by a
+// second (the bug behind blnk#532, where 500ms became 138888h53m20s).
+func TestDurationConfig_EnvSubSecondPreserved(t *testing.T) {
+	cfg := loadDurationConfig(t, `{
+		"transaction": {
+			"hash_chain": {
+				"poll_interval": 5
+			}
+		}
+	}`, map[string]string{
+		"BLNK_TRANSACTION_HASHCHAIN_POLL_INTERVAL": "500ms",
+	})
+
+	assertDurationConfig(t, cfg, 30*time.Minute, 5*time.Minute, 500*time.Millisecond, 30*time.Second)
+}
