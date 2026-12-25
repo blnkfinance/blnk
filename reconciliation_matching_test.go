@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -311,6 +312,41 @@ func TestRecon_MatchesRules_EdgeCases(t *testing.T) {
 		rules := []model.MatchingRule{{RuleID: "r", Criteria: nil}}
 		assert.True(t, b.matchesRules(external, internal, rules))
 	})
+}
+
+// Decimal amounts must add up as decimals: summed as float64, each group in
+// the first three cases misses its total by a fraction of a cent.
+func TestRecon_MatchesGroup_SumsDecimalAmounts(t *testing.T) {
+	b := &Blnk{}
+
+	tests := []struct {
+		name     string
+		operator string
+		external float64
+		group    []float64
+		want     bool
+	}{
+		{"10.10 + 20.20 equals 30.30", "equals", 30.30, []float64{10.10, 20.20}, true},
+		{"ten payments of 0.10 equal 1.00", "equals", 1, []float64{0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1}, true},
+		{"100.10 less a 33.40 credit equals 66.70", "equals", 66.70, []float64{100.10, -33.40}, true},
+		{"30.30 is not greater than 10.10 + 20.20", "greater_than", 30.30, []float64{10.10, 20.20}, false},
+		{"one cent over", "equals", 30.31, []float64{10.10, 20.20}, false},
+		{"one cent under", "equals", 30.29, []float64{10.10, 20.20}, false},
+		{"a hundredth of a cent over", "equals", 30.3001, []float64{10.10, 20.20}, false},
+		{"NaN in the group", "equals", 10.10, []float64{10.10, math.NaN()}, false},
+		{"infinity in the group", "equals", math.Inf(1), []float64{10.10, math.Inf(1)}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			group := make([]*model.Transaction, 0, len(tt.group))
+			for _, amount := range tt.group {
+				group = append(group, &model.Transaction{Amount: amount, Currency: "USD"})
+			}
+			rules := []model.MatchingRule{{Criteria: []model.MatchingCriteria{{Field: "amount", Operator: tt.operator}}}}
+			assert.Equal(t, tt.want, b.matchesGroup(&model.Transaction{Amount: tt.external, Currency: "USD"}, group, rules))
+		})
+	}
 }
 
 func TestRecon_MatchesGroup_SumAndEarliestDate(t *testing.T) {
