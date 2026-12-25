@@ -107,6 +107,42 @@ func TestRemoveCoalescedMemberTasksDropsOnlyCommittedPendingTasks(t *testing.T) 
 	assert.Equal(t, []string{"txn_other"}, pending)
 }
 
+func sourceOnQueueOtherThanOne(t *testing.T, cfg *config.Configuration) (string, string) {
+	t.Helper()
+	for i := 0; i < 1000; i++ {
+		source := fmt.Sprintf("bln_src_%d", i)
+		queue := transactionQueueCandidates(cfg, source)[0]
+		if queue != cfg.Queue.TransactionQueue+"_1" {
+			return source, queue
+		}
+	}
+	t.Fatal("could not find a source that hashes off queue 1")
+	return "", ""
+}
+
+func TestRemoveCoalescedMemberTasksUsesHashedQueueWithTwentyQueues(t *testing.T) {
+	l, client, inspector, _, cfg := coalescedCleanupFixture(t, 20, false)
+	source, queue := sourceOnQueueOtherThanOne(t, cfg)
+	require.NotEqual(t, "new:transaction_1", queue)
+
+	for _, id := range []string{"txn_a", "txn_b"} {
+		enqueueQueuedTask(t, client, queue, id)
+	}
+	// A leftover task on queue 1 must stay: cleanup follows the source hash.
+	enqueueQueuedTask(t, client, "new:transaction_1", "txn_other_shard")
+
+	removed := l.removeCoalescedMemberTasks(context.Background(), committedChildren(source, "txn_a", "txn_b"))
+	assert.Equal(t, 2, removed)
+
+	for _, id := range []string{"txn_a", "txn_b"} {
+		_, err := inspector.GetTaskInfo(queue, id)
+		assert.True(t, errors.Is(err, asynq.ErrTaskNotFound), "task %s should be gone from %s, got %v", id, queue, err)
+	}
+	info, err := inspector.GetTaskInfo("new:transaction_1", "txn_other_shard")
+	require.NoError(t, err)
+	assert.Equal(t, asynq.TaskStatePending, info.State)
+}
+
 func TestRemoveCoalescedMemberTasksLeavesScheduledTasks(t *testing.T) {
 	l, client, inspector, _, cfg := coalescedCleanupFixture(t, 4, false)
 	queue := transactionQueueCandidates(cfg, "bln_src")[0]
@@ -167,11 +203,16 @@ func TestRemoveCoalescedMemberTasksIsBestEffort(t *testing.T) {
 // realQueueFixture builds the queue the API and workers use (NewQueue), on miniredis.
 func realQueueFixture(t *testing.T) (*Blnk, *Queue, *asynq.Inspector, *redis.Client) {
 	t.Helper()
+	return realQueueFixtureWithQueues(t, 1)
+}
+
+func realQueueFixtureWithQueues(t *testing.T, queues int) (*Blnk, *Queue, *asynq.Inspector, *redis.Client) {
+	t.Helper()
 	server := miniredis.RunT(t)
 	cfg := &config.Configuration{}
 	cfg.Redis.Dns = server.Addr()
 	cfg.Queue.TransactionQueue = "new:transaction"
-	cfg.Queue.NumberOfQueues = 1
+	cfg.Queue.NumberOfQueues = queues
 	cfg.Queue.MaxRetryAttempts = 3
 	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	client := asynq.NewClient(asynq.RedisClientOpt{Addr: server.Addr()})
@@ -223,6 +264,41 @@ func TestLeaderCleanupRemovesTasksEnqueuedByTheAcceptPath(t *testing.T) {
 	markActive(t, rdb, queue, "txn_leader")
 
 	// The leader rebuilds each member the way buildQueuedCoalescingBatchForScope does.
+	committed := []*model.Transaction{createQueueCopy(rows[0], rows[0].Reference)}
+	for _, row := range rows[1:3] {
+		committed = append(committed, createQueueCopy(row, row.Reference))
+	}
+	assert.Equal(t, 2, l.removeCoalescedMemberTasks(ctx, committed))
+
+	for _, id := range []string{"txn_m1", "txn_m2"} {
+		_, err := inspector.GetTaskInfo(queue, id)
+		assert.True(t, errors.Is(err, asynq.ErrTaskNotFound), "member task %s should be removed, got %v", id, err)
+	}
+	info, err := inspector.GetTaskInfo(queue, "txn_leader")
+	require.NoError(t, err)
+	assert.Equal(t, asynq.TaskStateActive, info.State)
+	info, err = inspector.GetTaskInfo(queue, "txn_unrelated")
+	require.NoError(t, err)
+	assert.Equal(t, asynq.TaskStatePending, info.State)
+}
+
+func TestLeaderCleanupRemovesTasksEnqueuedAcrossTwentyQueues(t *testing.T) {
+	l, q, inspector, rdb := realQueueFixtureWithQueues(t, 20)
+	ctx := context.Background()
+	source, queue := sourceOnQueueOtherThanOne(t, l.Config())
+	require.Equal(t, queue, q.balanceQueueName(source))
+
+	rows := []*model.Transaction{
+		queuedRow("txn_leader", "ref_l", source),
+		queuedRow("txn_m1", "ref_1", source),
+		queuedRow("txn_m2", "ref_2", source),
+		queuedRow("txn_unrelated", "ref_3", source),
+	}
+	for _, row := range rows {
+		require.NoError(t, q.Enqueue(ctx, createQueueCopy(row, row.Reference)))
+	}
+	markActive(t, rdb, queue, "txn_leader")
+
 	committed := []*model.Transaction{createQueueCopy(rows[0], rows[0].Reference)}
 	for _, row := range rows[1:3] {
 		committed = append(committed, createQueueCopy(row, row.Reference))
