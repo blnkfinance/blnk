@@ -471,13 +471,37 @@ func (cnf *Configuration) setHashChainDefaults() {
 	// newConfigurationWithDefaults), so only the tuning values need defaults here.
 	if cnf.Transaction.HashChain.PollInterval <= 0 {
 		cnf.Transaction.HashChain.PollInterval = 5 * time.Second
+	} else if !envSet("BLNK_TRANSACTION_HASHCHAIN_POLL_INTERVAL") {
+		cnf.Transaction.HashChain.PollInterval = normalizeDurationSeconds(cnf.Transaction.HashChain.PollInterval)
 	}
 	if cnf.Transaction.HashChain.BatchSize <= 0 {
 		cnf.Transaction.HashChain.BatchSize = 1000
 	}
 	if cnf.Transaction.HashChain.TrailingDelay <= 0 {
 		cnf.Transaction.HashChain.TrailingDelay = 30 * time.Second
+	} else if !envSet("BLNK_TRANSACTION_HASHCHAIN_TRAILING_DELAY") {
+		cnf.Transaction.HashChain.TrailingDelay = normalizeDurationSeconds(cnf.Transaction.HashChain.TrailingDelay)
 	}
+}
+
+// envSet reports whether the named environment variable is present. Values
+// parsed from the environment are already real durations (envconfig uses
+// time.ParseDuration), so they must not be re-interpreted as integer seconds
+// the way JSON numbers are.
+func envSet(name string) bool {
+	_, ok := os.LookupEnv(name)
+	return ok
+}
+
+// normalizeDurationSeconds interprets a positive duration below one second as
+// a count of seconds. JSON integer durations decode into time.Duration as
+// nanoseconds, so a configured "5" would otherwise be 5ns; values already
+// expressed as real durations (one second or more) are left untouched.
+func normalizeDurationSeconds(d time.Duration) time.Duration {
+	if d > 0 && d < time.Second {
+		return d * time.Second
+	}
+	return d
 }
 
 func (cnf *Configuration) setTransactionDefaults() {
@@ -492,15 +516,15 @@ func (cnf *Configuration) setTransactionDefaults() {
 	}
 	if cnf.Transaction.LockDuration == 0 {
 		cnf.Transaction.LockDuration = defaultTransaction.LockDuration
-	} else if cnf.Transaction.LockDuration > 0 && cnf.Transaction.LockDuration < time.Second {
+	} else if cnf.Transaction.LockDuration > 0 && cnf.Transaction.LockDuration < time.Second && !envSet("BLNK_TRANSACTION_LOCK_DURATION") {
 		cnf.Transaction.LockDuration = cnf.Transaction.LockDuration * time.Second
 	}
 	if cnf.Transaction.LockWaitTimeout == 0 {
 		cnf.Transaction.LockWaitTimeout = defaultTransaction.LockWaitTimeout
-	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second {
+	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second && !envSet("BLNK_TRANSACTION_LOCK_WAIT_TIMEOUT") {
 		cnf.Transaction.LockWaitTimeout = cnf.Transaction.LockWaitTimeout * time.Second
 	}
-	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second {
+	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second && !envSet("BLNK_TRANSACTION_ATOMIC_ROLLBACK_TIMEOUT") {
 		cnf.Transaction.AtomicRollbackTimeout = cnf.Transaction.AtomicRollbackTimeout * time.Second
 	}
 	if cnf.Transaction.IndexQueuePrefix == "" {
@@ -561,7 +585,7 @@ func (cnf *Configuration) setQueueDefaults() {
 	}
 	if cnf.Queue.HotPairTTL == 0 {
 		cnf.Queue.HotPairTTL = defaultQueue.HotPairTTL
-	} else {
+	} else if !envSet("BLNK_QUEUE_HOT_PAIR_TTL") {
 		cnf.Queue.HotPairTTL = cnf.Queue.HotPairTTL * time.Second
 	}
 	if cnf.Queue.HotPairLockContentionThreshold == 0 {
@@ -608,9 +632,13 @@ func (cnf *Configuration) setDatabaseDefaults() {
 	}
 	if cnf.DataSource.ConnMaxLifetime == 0 {
 		cnf.DataSource.ConnMaxLifetime = defaultDatabase.ConnMaxLifetime
+	} else if !envSet("BLNK_DATABASE_CONN_MAX_LIFETIME") {
+		cnf.DataSource.ConnMaxLifetime = normalizeDurationSeconds(cnf.DataSource.ConnMaxLifetime)
 	}
 	if cnf.DataSource.ConnMaxIdleTime == 0 {
 		cnf.DataSource.ConnMaxIdleTime = defaultDatabase.ConnMaxIdleTime
+	} else if !envSet("BLNK_DATABASE_CONN_MAX_IDLE_TIME") {
+		cnf.DataSource.ConnMaxIdleTime = normalizeDurationSeconds(cnf.DataSource.ConnMaxIdleTime)
 	}
 }
 
