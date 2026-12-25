@@ -32,6 +32,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/files"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
 	"github.com/texttheater/golang-levenshtein/levenshtein"
 	"github.com/wacul/ptr"
@@ -1226,7 +1227,7 @@ func (s *Blnk) getInternalTransactionsPaginated(ctx context.Context, id string, 
 // Returns:
 // - bool: True if the group matches the external transaction, false otherwise.
 func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Transaction, matchingRules []model.MatchingRule) bool {
-	var totalAmount float64
+	amounts := make([]float64, 0, len(group))
 	var minDate, maxDate time.Time
 	descriptions := make([]string, 0, len(group))
 	references := make([]string, 0, len(group))
@@ -1234,7 +1235,7 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 
 	// Iterate over the group of internal transactions and accumulate information.
 	for i, internalTxn := range group {
-		totalAmount += internalTxn.Amount
+		amounts = append(amounts, internalTxn.Amount)
 
 		if i == 0 || internalTxn.CreatedAt.Before(minDate) {
 			minDate = internalTxn.CreatedAt
@@ -1250,7 +1251,7 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 
 	// Create a virtual transaction representing the group for comparison.
 	groupTxn := model.Transaction{
-		Amount:      totalAmount,
+		Amount:      sumAmounts(amounts),
 		CreatedAt:   minDate, // Use the earliest date in the group.
 		Description: strings.Join(descriptions, " | "),
 		Reference:   strings.Join(references, " | "),
@@ -1259,6 +1260,19 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 
 	// Use the matching rules to compare the group with the external transaction.
 	return s.matchesRules(externalTxn, groupTxn, matchingRules)
+}
+
+// sumAmounts adds amounts as decimals, so that 10.10 + 20.20 is 30.30 and not
+// 30.299999999999997, which no 30.30 transaction equals at zero drift.
+func sumAmounts(amounts []float64) float64 {
+	total := decimal.Zero
+	for _, amount := range amounts {
+		if math.IsNaN(amount) || math.IsInf(amount, 0) {
+			return math.NaN() // decimal cannot hold it, and NaN matches nothing
+		}
+		total = total.Add(decimal.NewFromFloat(amount))
+	}
+	return total.InexactFloat64()
 }
 
 // dominantCurrency returns the dominant currency in a group of transactions.

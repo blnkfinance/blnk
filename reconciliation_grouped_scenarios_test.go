@@ -45,7 +45,7 @@ func matchLines(matches []model.Match) []string {
 
 // Several bank rows settle one ledger transaction.
 func TestReconScenario_ManyToOneHandWorkedGroups(t *testing.T) {
-	// Pages of 4 rows: the 9 rows of the upload need three pages. Rows are
+	// Pages of 4 rows: the 11 rows of the upload need three pages. Rows are
 	// ordered by reference and no group crosses a page boundary.
 	b, ds, run := groupedReconBlnk(t, 4)
 	upload, other := run+"-upload", run+"-other"
@@ -71,6 +71,9 @@ func TestReconScenario_ManyToOneHandWorkedGroups(t *testing.T) {
 	bank(upload, "4b", "INV-4", "USD", 29.99)
 	// INV-5: a single full payment on the third page.
 	bank(upload, "5a", "INV-5", "USD", 12.5)
+	// INV-7: two part payments, 10.10 + 20.20 = 30.30, whose float64 sum is not 30.30.
+	bank(upload, "7a", "INV-7", "USD", 10.1)
+	bank(upload, "7b", "INV-7", "USD", 20.2)
 	// A different upload holds the payment of 75.00.
 	bank(other, "6a", "INV-6", "USD", 75)
 
@@ -82,7 +85,7 @@ func TestReconScenario_ManyToOneHandWorkedGroups(t *testing.T) {
 	}}}
 	matches, unmatched := b.createReconciler("many_to_one", upload, "reference", rules)(context.Background(), []*model.Transaction{
 		ledger("paid-in-parts", 100), ledger("wrong-currency", 55), ledger("net-of-credit", 80),
-		ledger("one-cent-short", 60), ledger("last-page", 12.5), ledger("other-upload", 75),
+		ledger("one-cent-short", 60), ledger("last-page", 12.5), ledger("other-upload", 75), ledger("decimal-sum", 30.3),
 	})
 
 	require.Equal(t, []string{
@@ -92,6 +95,8 @@ func TestReconScenario_ManyToOneHandWorkedGroups(t *testing.T) {
 		id("3a") + "=" + id("net-of-credit") + " 100.00",
 		id("3b") + "=" + id("net-of-credit") + " -20.00",
 		id("5a") + "=" + id("last-page") + " 12.50",
+		id("7a") + "=" + id("decimal-sum") + " 10.10",
+		id("7b") + "=" + id("decimal-sum") + " 20.20",
 	}, matchLines(matches))
 	require.ElementsMatch(t, []string{id("wrong-currency"), id("one-cent-short"), id("other-upload")}, unmatched)
 }
