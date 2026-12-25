@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -135,6 +136,17 @@ func recordTransactionInTx(ctx context.Context, tx *sql.Tx, txn *model.Transacti
 	return nil
 }
 
+// transactionCopyError maps a COPY failure to an API error. A COPY error can
+// arrive while streaming rows or flushing the batch; a reused reference keeps
+// the same ErrTxnDuplicateReference that RecordTransaction returns for one row.
+func transactionCopyError(message string, err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "23505" && strings.Contains(pqErr.Constraint, "reference") {
+		return apierror.NewAPIError(apierror.ErrTxnDuplicateReference, "a transaction reference has already been used", err)
+	}
+	return apierror.NewAPIError(apierror.ErrInternalServer, message, err)
+}
+
 // recordTransactionsInTx inserts multiple transaction records within an existing database
 // transaction using PostgreSQL's COPY protocol to reduce SQL parsing and roundtrips.
 func recordTransactionsInTx(ctx context.Context, tx *sql.Tx, txns []*model.Transaction) error {
@@ -206,18 +218,18 @@ func recordTransactionsInTx(ctx context.Context, tx *sql.Tx, txns []*model.Trans
 			utcOrNil(txn.EffectiveDate),
 		); err != nil {
 			span.RecordError(err)
-			return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to stream transaction copy row", err)
+			return transactionCopyError("Failed to stream transaction copy row", err)
 		}
 	}
 
 	if _, err := stmt.ExecContext(ctx); err != nil {
 		span.RecordError(err)
-		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to flush transaction copy", err)
+		return transactionCopyError("Failed to flush transaction copy", err)
 	}
 
 	if err := stmt.Close(); err != nil {
 		span.RecordError(err)
-		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to finalize transaction copy", err)
+		return transactionCopyError("Failed to finalize transaction copy", err)
 	}
 
 	span.AddEvent("Transactions recorded in transaction", trace.WithAttributes(
