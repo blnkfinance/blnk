@@ -18,6 +18,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -67,16 +68,20 @@ func (d Datasource) GetStuckQueuedTransactions(ctx context.Context, threshold ti
 		txn := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
-			&txn.TransactionID, &txn.ParentTransaction, &txn.Source, &txn.Reference,
+			&txn.TransactionID, &parentTransaction, &txn.Source, &txn.Reference,
 			&txn.Amount, &preciseAmountStr, &txn.Precision,
 			&txn.Currency, &txn.Destination, &txn.Description, &txn.Status,
-			&txn.CreatedAt, &metaDataJSON, &txn.ScheduledFor, &txn.Hash, &txn.EffectiveDate,
+			&txn.CreatedAt, &metaDataJSON, &scheduledFor, &txn.Hash, &txn.EffectiveDate,
 		)
 		if err != nil {
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan stuck queued transaction", err)
 		}
+		txn.ParentTransaction = nullableString(parentTransaction)
+		txn.ScheduledFor = nullableTime(scheduledFor)
 
 		// A single row with malformed metadata (e.g. a legacy array-shaped
 		// meta_data) must not abort the whole recovery sweep; skip it and keep

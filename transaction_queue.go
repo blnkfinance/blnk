@@ -22,11 +22,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
+	redlock "github.com/blnkfinance/blnk/internal/lock"
+	"github.com/blnkfinance/blnk/internal/metrics"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
+	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -306,18 +310,11 @@ func (l *Blnk) processTxns(ctx context.Context, originalTxn *model.Transaction, 
 			}
 			return []*model.Transaction{recorded}, nil
 		} else {
-			result := make([]*model.Transaction, len(splitTxns))
-			for i, txn := range splitTxns {
-				recorded, err := l.RecordTransaction(ctx, txn)
-				if err != nil {
-					if txn.Atomic {
-						l.handleAsyncBulkTransactionFailure(ctx, err, originalTxnID, true, txn.Inflight, false)
-					}
-					return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-				}
-				result[i] = recorded
+			recorded, err := l.recordSkipQueueSplit(ctx, originalTxn, splitTxns, originalTxnID)
+			if err != nil {
+				return nil, err
 			}
-			return result, nil
+			return recorded, nil
 		}
 	}
 	if len(splitTxns) == 0 {
@@ -369,6 +366,13 @@ func (l *Blnk) processSingleTransaction(ctx context.Context, transaction *model.
 func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*model.Transaction, originalTxnID, originalRef string) ([]*model.Transaction, error) {
 	updateSplitTransactions(transactions, originalTxnID, originalRef)
 
+	// Check every leg before resolving @indicators. prepareSplitLegs creates a
+	// missing indicator balance, so a later unknown id or reused reference
+	// would otherwise leave that empty row behind.
+	if err := l.validateSplitLegs(ctx, transactions); err != nil {
+		return nil, err
+	}
+
 	// Resolve every leg before writing any. Saving the legs one at a time left
 	// the earlier legs QUEUED when a later one failed (an unknown balance, a
 	// reused reference), and recovery would then post part of the payment.
@@ -418,6 +422,181 @@ func (l *Blnk) prepareSplitLegs(ctx context.Context, transactions []*model.Trans
 		prepared[i] = preparedSplitTxn
 	}
 	return prepared, nil
+}
+
+// validateSplitLegs checks every leg of a split before any indicator balance is
+// created and before any leg is applied. A missing balance or reused reference
+// on a later leg must not leave earlier work behind.
+func (l *Blnk) validateSplitLegs(ctx context.Context, legs []*model.Transaction) error {
+	seenRefs := make(map[string]struct{}, len(legs))
+	for i, leg := range legs {
+		if leg == nil {
+			return fmt.Errorf("failed to prepare split transaction %d: transaction is required", i)
+		}
+		if _, dup := seenRefs[leg.Reference]; dup {
+			return fmt.Errorf("failed to prepare split transaction %d: reference %s has already been used", i, leg.Reference)
+		}
+		seenRefs[leg.Reference] = struct{}{}
+		if err := l.validateTxn(ctx, leg); err != nil {
+			if IsDuplicateReferenceError(err) {
+				err = apierror.NewAPIError(apierror.ErrTxnDuplicateReference, err.Error(), err)
+			}
+			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+		}
+		if err := l.checkTransactionCurrencyBeforeResolving(leg); err != nil {
+			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+		}
+		if err := l.ensureSplitBalanceExists(leg.Source, leg.Currency); err != nil {
+			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+		}
+		if err := l.ensureSplitBalanceExists(leg.Destination, leg.Currency); err != nil {
+			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ensureSplitBalanceExists reports a missing balance named by id. A missing
+// @indicator is allowed: it is created only after every leg has been checked.
+func (l *Blnk) ensureSplitBalanceExists(identifier, currency string) error {
+	if identifier == "" {
+		return fmt.Errorf("balance id is required")
+	}
+	if strings.HasPrefix(identifier, "@") {
+		_, err := l.datasource.GetBalanceByIndicator(identifier, currency)
+		if err != nil && !isBalanceIndicatorNotFound(err, identifier) {
+			return err
+		}
+		return nil
+	}
+	_, err := l.datasource.GetBalanceByIDLite(identifier)
+	return err
+}
+
+// recordSkipQueueSplit applies every leg of a skip_queue split together. Legs
+// are resolved, locked, and applied in memory first; one database write then
+// persists every transaction and balance change, so a later failure cannot
+// leave earlier legs APPLIED.
+func (l *Blnk) recordSkipQueueSplit(ctx context.Context, originalTxn *model.Transaction, splitTxns []*model.Transaction, originalTxnID string) ([]*model.Transaction, error) {
+	ctx, span := tracer.Start(ctx, "RecordSkipQueueSplit")
+	defer span.End()
+
+	fail := func(err error) ([]*model.Transaction, error) {
+		span.RecordError(err)
+		if originalTxn != nil && originalTxn.Atomic {
+			l.handleAsyncBulkTransactionFailure(ctx, err, originalTxnID, true, originalTxn.Inflight, false)
+		}
+		return nil, err
+	}
+
+	if err := l.validateSplitLegs(ctx, splitTxns); err != nil {
+		return fail(err)
+	}
+
+	resolved := make([]*model.Transaction, len(splitTxns))
+	balanceIDs := make([]string, 0, len(splitTxns)*2)
+	seen := make(map[string]struct{}, len(splitTxns)*2)
+	addID := func(id string) {
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		balanceIDs = append(balanceIDs, id)
+	}
+
+	for i, leg := range splitTxns {
+		clone := leg.Clone()
+		sourceID, destID, err := l.resolveBalanceIDs(ctx, clone)
+		if err != nil {
+			return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+		}
+		clone.Source = sourceID
+		clone.Destination = destID
+		if clone.PreciseAmount == nil || clone.AmountString == "" {
+			model.ApplyPrecision(clone)
+		}
+		resolved[i] = clone
+		addID(sourceID)
+		addID(destID)
+	}
+
+	locker := redlock.NewMultiLocker(l.redis, balanceIDs, model.GenerateUUIDWithSuffix("loc"))
+	if err := l.acquireTransactionLocker(ctx, locker); err != nil {
+		return fail(fmt.Errorf("failed to acquire lock: %w", err))
+	}
+	defer l.releaseLock(ctx, locker)
+
+	balancesByID, orderedBalances, err := l.loadBalancesForQueuedBatch(ctx, balanceIDs)
+	if err != nil {
+		return fail(err)
+	}
+
+	result := make([]*model.Transaction, 0, len(resolved))
+	persisted := make([]*model.Transaction, 0, len(resolved))
+	outboxes := make([]*model.LineageOutbox, 0, len(resolved))
+	postCommitWork := make([]queuedBatchPostCommitWork, 0, len(resolved))
+
+	for i, txn := range resolved {
+		startTime := time.Now()
+		if l.Hooks != nil {
+			if err := l.Hooks.ExecutePreHooks(ctx, txn.TransactionID, txn); err != nil {
+				return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+			}
+		}
+
+		if err := l.validateTxn(ctx, txn); err != nil {
+			return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+		}
+
+		sourceBalance, destinationBalance, err := coalescingBalancesForTransaction(balancesByID, txn)
+		if err != nil {
+			return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+		}
+		if err := checkTransactionCurrency(txn, sourceBalance, destinationBalance); err != nil {
+			return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+		}
+
+		if isZeroPreciseAmount(txn) {
+			result = append(result, txn)
+			continue
+		}
+
+		if err := l.processBalances(ctx, txn, sourceBalance, destinationBalance); err != nil {
+			return fail(fmt.Errorf("failed to record split transaction %d: %w", i, err))
+		}
+
+		work, skipPersist := l.buildTransactionExecutionWork(ctx, txn, sourceBalance, destinationBalance)
+		if skipPersist {
+			result = append(result, work.transaction)
+			continue
+		}
+
+		persisted = append(persisted, work.transaction)
+		postCommitWork = append(postCommitWork, work)
+		if work.outbox != nil {
+			outboxes = append(outboxes, work.outbox)
+		}
+		result = append(result, work.transaction)
+
+		metrics.TransactionDuration.Record(ctx, time.Since(startTime).Seconds(),
+			otelmetric.WithAttributes(attribute.String("status", work.transaction.Status)),
+		)
+		metrics.TransactionTotal.Add(ctx, 1,
+			otelmetric.WithAttributes(
+				attribute.String("status", work.transaction.Status),
+				attribute.String("currency", work.transaction.Currency),
+			),
+		)
+	}
+
+	if len(persisted) > 0 {
+		if _, err := l.datasource.RecordTransactionsWithBalanceSetAndOutboxes(ctx, persisted, orderedBalances, outboxes); err != nil {
+			return fail(fmt.Errorf("failed to persist split transactions: %w", err))
+		}
+		l.runTransactionPostCommitWork(ctx, span, orderedBalances, postCommitWork)
+	}
+
+	return result, nil
 }
 
 // setTransactionStatus determines and sets the appropriate status for a transaction.

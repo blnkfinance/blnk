@@ -18,6 +18,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -94,9 +95,11 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 		transaction := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parentTransaction,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -108,7 +111,7 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -116,6 +119,8 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+		transaction.ParentTransaction = nullableString(parentTransaction)
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		if err := json.Unmarshal(metaDataJSON, &transaction.MetaData); err != nil {
 			span.RecordError(err)

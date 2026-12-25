@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blnkfinance/blnk/config"
@@ -32,6 +33,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/files"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
 	"github.com/texttheater/golang-levenshtein/levenshtein"
 	"github.com/wacul/ptr"
@@ -288,7 +290,7 @@ func (s *Blnk) matchesRules(externalTxn *model.Transaction, groupTxn model.Trans
 			switch criteria.Field {
 			case "amount":
 				// Compare amounts between the external and group transactions.
-				criterionMet = s.matchesGroupAmount(externalTxn.Amount, groupTxn.Amount, criteria)
+				criterionMet = s.matchesTxnAmount(externalTxn, &groupTxn, criteria)
 			case "date":
 				// Compare the dates of the transactions.
 				criterionMet = s.matchesGroupDate(externalTxn.CreatedAt, groupTxn.CreatedAt, criteria)
@@ -583,7 +585,7 @@ func (s *Blnk) processTransactions(ctx context.Context, uploadID string, process
 	if err != nil {
 		return err
 	}
-	processedCount := 0
+	var processedCount atomic.Int64
 	var transactionProcessor getTxns
 	// Use different transaction retrieval methods depending on the strategy.
 	if strategy == "many_to_one" {
@@ -608,15 +610,15 @@ func (s *Blnk) processTransactions(ctx context.Context, uploadID string, process
 					results <- BatchJobResult{Error: err}
 					return
 				}
-				processedCount++
-				if processedCount%10 == 0 {
-					logrus.Infof("Processed %d transactions", processedCount)
+				n := processedCount.Add(1)
+				if n%10 == 0 {
+					logrus.Infof("Processed %d transactions", n)
 				}
 				results <- BatchJobResult{}
 			}
 		},
 	)
-	logrus.Infof("Total transactions processed: %d", processedCount)
+	logrus.Infof("Total transactions processed: %d", processedCount.Load())
 	return err
 }
 
@@ -1083,20 +1085,6 @@ func (s *Blnk) groupInternalTransactions(ctx context.Context, groupingCriteria s
 	return s.datasource.GroupTransactions(ctx, groupingCriteria, batchSize, offset)
 }
 
-// findMatchingInternalTransaction attempts to find an internal transaction that matches the given external transaction.
-// It processes the transactions in batches and applies the matching rules.
-// Parameters:
-// - ctx: The context controlling the operation.
-// - externalTxn: The external transaction to match.
-// - matchingRules: The rules for matching transactions.
-// - matchChan: Channel to send matched transactions.
-// - unMatchChan: Channel to send unmatched transaction IDs.
-// Returns:
-// - error: If any error occurs during processing.
-func (s *Blnk) findMatchingInternalTransaction(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, matchChan chan model.Match, unMatchChan chan string) error {
-	return s.findMatchingInternalTransactionWithClaims(ctx, externalTxn, matchingRules, nil, matchChan, unMatchChan)
-}
-
 func (s *Blnk) findMatchingInternalTransactionWithClaims(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, claimedInternal *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	conf, err := config.Fetch()
 	if err != nil {
@@ -1226,7 +1214,10 @@ func (s *Blnk) getInternalTransactionsPaginated(ctx context.Context, id string, 
 // Returns:
 // - bool: True if the group matches the external transaction, false otherwise.
 func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Transaction, matchingRules []model.MatchingRule) bool {
-	var totalAmount float64
+	totalAmount := decimal.Zero
+	groupPrecise := new(big.Int)
+	var groupPrecision float64
+	allPrecise := len(group) > 0
 	var minDate, maxDate time.Time
 	descriptions := make([]string, 0, len(group))
 	references := make([]string, 0, len(group))
@@ -1234,7 +1225,15 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 
 	// Iterate over the group of internal transactions and accumulate information.
 	for i, internalTxn := range group {
-		totalAmount += internalTxn.Amount
+		totalAmount = totalAmount.Add(transactionMatchAmount(internalTxn))
+		if internalTxn.PreciseAmount == nil || (i > 0 && internalTxn.Precision != groupPrecision) {
+			allPrecise = false
+		} else if allPrecise {
+			if i == 0 {
+				groupPrecision = internalTxn.Precision
+			}
+			groupPrecise.Add(groupPrecise, internalTxn.PreciseAmount)
+		}
 
 		if i == 0 || internalTxn.CreatedAt.Before(minDate) {
 			minDate = internalTxn.CreatedAt
@@ -1248,13 +1247,20 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 		currencies[internalTxn.Currency] = true
 	}
 
+	groupAmount, _ := totalAmount.Float64()
+	if !allPrecise {
+		groupPrecise = nil
+		groupPrecision = 0
+	}
 	// Create a virtual transaction representing the group for comparison.
 	groupTxn := model.Transaction{
-		Amount:      totalAmount,
-		CreatedAt:   minDate, // Use the earliest date in the group.
-		Description: strings.Join(descriptions, " | "),
-		Reference:   strings.Join(references, " | "),
-		Currency:    s.dominantCurrency(currencies), // Determine the dominant currency in the group.
+		Amount:        groupAmount,
+		PreciseAmount: groupPrecise,
+		Precision:     groupPrecision,
+		CreatedAt:     minDate, // Use the earliest date in the group.
+		Description:   strings.Join(descriptions, " | "),
+		Reference:     strings.Join(references, " | "),
+		Currency:      s.dominantCurrency(currencies), // Determine the dominant currency in the group.
 	}
 
 	// Use the matching rules to compare the group with the external transaction.
@@ -1553,16 +1559,41 @@ func (s *Blnk) matchesCurrency(externalValue, internalValue string, criteria mod
 // - criteria: The matching criteria, including operator and allowable drift.
 // Returns true if the amounts match according to the criteria, otherwise false.
 func (s *Blnk) matchesGroupAmount(externalAmount, groupAmount float64, criteria model.MatchingCriteria) bool {
+	return matchesDecimalAmount(decimal.NewFromFloat(externalAmount), decimal.NewFromFloat(groupAmount), criteria)
+}
+
+func (s *Blnk) matchesTxnAmount(externalTxn, internalTxn *model.Transaction, criteria model.MatchingCriteria) bool {
+	return matchesDecimalAmount(transactionMatchAmount(externalTxn), transactionMatchAmount(internalTxn), criteria)
+}
+
+func matchesDecimalAmount(externalAmount, groupAmount decimal.Decimal, criteria model.MatchingCriteria) bool {
 	switch criteria.Operator {
 	case "equals":
-		allowableDrift := math.Abs(groupAmount) * criteria.AllowableDrift
-		return math.Abs(externalAmount-groupAmount) <= allowableDrift
+		allowableDrift := groupAmount.Abs().Mul(decimal.NewFromFloat(criteria.AllowableDrift))
+		return externalAmount.Sub(groupAmount).Abs().LessThanOrEqual(allowableDrift)
 	case "greater_than":
-		return externalAmount > groupAmount
+		return externalAmount.GreaterThan(groupAmount)
 	case "less_than":
-		return externalAmount < groupAmount
+		return externalAmount.LessThan(groupAmount)
 	}
 	return false
+}
+
+// transactionMatchAmount returns the exact decimal amount of a transaction.
+// PreciseAmount/Precision is preferred when present so grouped sums do not
+// accumulate IEEE-754 drift. External rows only carry Amount.
+func transactionMatchAmount(txn *model.Transaction) decimal.Decimal {
+	if txn == nil {
+		return decimal.Zero
+	}
+	if txn.PreciseAmount != nil {
+		precision := txn.Precision
+		if precision <= 0 {
+			precision = 1
+		}
+		return decimal.NewFromBigInt(txn.PreciseAmount, 0).Div(decimal.NewFromFloat(precision))
+	}
+	return decimal.NewFromFloat(txn.Amount)
 }
 
 // matchesGroupDate compares the date of a single external transaction with the earliest date in a group of internal transactions.

@@ -274,14 +274,18 @@ func scanQueuedTransactionsForCoalescing(rows *sql.Rows) ([]*model.Transaction, 
 		txn := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		if err := rows.Scan(
-			&txn.TransactionID, &txn.ParentTransaction, &txn.Source, &txn.Reference,
+			&txn.TransactionID, &parentTransaction, &txn.Source, &txn.Reference,
 			&txn.Amount, &preciseAmountStr, &txn.Precision,
 			&txn.Currency, &txn.Destination, &txn.Description, &txn.Status,
-			&txn.CreatedAt, &metaDataJSON, &txn.ScheduledFor, &txn.Hash, &txn.EffectiveDate,
+			&txn.CreatedAt, &metaDataJSON, &scheduledFor, &txn.Hash, &txn.EffectiveDate,
 		); err != nil {
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan queued transaction for coalescing", err)
 		}
+		txn.ParentTransaction = nullableString(parentTransaction)
+		txn.ScheduledFor = nullableTime(scheduledFor)
 
 		if err := json.Unmarshal(metaDataJSON, &txn.MetaData); err != nil {
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to unmarshal metadata", err)
