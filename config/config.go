@@ -471,13 +471,28 @@ func (cnf *Configuration) setHashChainDefaults() {
 	// newConfigurationWithDefaults), so only the tuning values need defaults here.
 	if cnf.Transaction.HashChain.PollInterval <= 0 {
 		cnf.Transaction.HashChain.PollInterval = 5 * time.Second
+	} else {
+		cnf.Transaction.HashChain.PollInterval = normalizeDurationSeconds(cnf.Transaction.HashChain.PollInterval)
 	}
 	if cnf.Transaction.HashChain.BatchSize <= 0 {
 		cnf.Transaction.HashChain.BatchSize = 1000
 	}
 	if cnf.Transaction.HashChain.TrailingDelay <= 0 {
 		cnf.Transaction.HashChain.TrailingDelay = 30 * time.Second
+	} else {
+		cnf.Transaction.HashChain.TrailingDelay = normalizeDurationSeconds(cnf.Transaction.HashChain.TrailingDelay)
 	}
+}
+
+// normalizeDurationSeconds interprets a positive duration below one second as
+// a count of seconds. JSON integer durations decode into time.Duration as
+// nanoseconds, so a configured "5" would otherwise be 5ns; values already
+// expressed as real durations (one second or more) are left untouched.
+func normalizeDurationSeconds(d time.Duration) time.Duration {
+	if d > 0 && d < time.Second {
+		return d * time.Second
+	}
+	return d
 }
 
 func (cnf *Configuration) setTransactionDefaults() {
@@ -608,9 +623,13 @@ func (cnf *Configuration) setDatabaseDefaults() {
 	}
 	if cnf.DataSource.ConnMaxLifetime == 0 {
 		cnf.DataSource.ConnMaxLifetime = defaultDatabase.ConnMaxLifetime
+	} else {
+		cnf.DataSource.ConnMaxLifetime = normalizeDurationSeconds(cnf.DataSource.ConnMaxLifetime)
 	}
 	if cnf.DataSource.ConnMaxIdleTime == 0 {
 		cnf.DataSource.ConnMaxIdleTime = defaultDatabase.ConnMaxIdleTime
+	} else {
+		cnf.DataSource.ConnMaxIdleTime = normalizeDurationSeconds(cnf.DataSource.ConnMaxIdleTime)
 	}
 }
 
