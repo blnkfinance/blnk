@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
@@ -371,6 +372,15 @@ func nullableString(v sql.NullString) string {
 		return v.String
 	}
 	return ""
+}
+
+// nullableTime maps a nullable TIMESTAMP column to a Go time. Root and
+// unscheduled rows store scheduled_for as NULL.
+func nullableTime(v sql.NullTime) time.Time {
+	if v.Valid {
+		return v.Time
+	}
+	return time.Time{}
 }
 
 // GetTotalCommittedTransactions calculates the total committed transaction amounts for a given parent transaction.

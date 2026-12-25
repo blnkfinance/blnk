@@ -125,7 +125,7 @@ func (j *joinedIdentity) scanArgs() []interface{} {
 	}
 }
 
-// toModel converts the joined columns to a model.Identity. It returns nil when the 
+// toModel converts the joined columns to a model.Identity. It returns nil when the
 // balance has no identity.
 func (j *joinedIdentity) toModel() *model.Identity {
 	if !j.IdentityID.Valid {
