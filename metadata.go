@@ -1,6 +1,7 @@
 package blnk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,8 +71,11 @@ func metadataUpdatedWebhookData(entitySnapshot interface{}) (map[string]interfac
 	if err != nil {
 		return nil, err
 	}
+	// UseNumber keeps balance amounts above 2^53 exact.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
 	var data map[string]interface{}
-	if err := json.Unmarshal(raw, &data); err != nil {
+	if err := decoder.Decode(&data); err != nil {
 		return nil, err
 	}
 	if data == nil {
