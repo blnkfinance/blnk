@@ -2673,19 +2673,22 @@ func TestGetQueuedTransactionsForCoalescing_PreservesEffectiveDate(t *testing.T)
 
 	rows := sqlmock.NewRows([]string{"transaction_id", "parent_transaction", "source", "reference", "amount", "precise_amount", "precision", "currency", "destination", "description", "status", "created_at", "meta_data", "scheduled_for", "hash", "effective_date"}).
 		AddRow("txn_backdated", "txn_parent_1", "bln_src", "ref_backdated", 10.0, "1000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), time.Time{}, "hash_1", threeDaysAgo).
-		AddRow("txn_default", "txn_parent_2", "bln_src", "ref_default", 20.0, "2000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), time.Time{}, "hash_2", nil)
+		AddRow("txn_default", nil, "bln_src", "ref_default", 20.0, "2000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), nil, "hash_2", nil)
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date")).
 		WithArgs("bln_src", "bln_dest", "USD", "txn_leader", oneHourAgo, 9).
 		WillReturnRows(rows)
 
 	transactions, err := ds.GetQueuedTransactionsForCoalescing(context.Background(), "bln_src", "bln_dest", "USD", "txn_leader", oneHourAgo, 9)
-	assert.NoError(t, err)
-	assert.Len(t, transactions, 2)
+	require.NoError(t, err)
+	require.Len(t, transactions, 2)
 	if assert.NotNil(t, transactions[0].EffectiveDate, "queued lookup dropped effective_date") {
 		assert.True(t, transactions[0].EffectiveDate.Equal(threeDaysAgo), "expected effective_date %v, got %v", threeDaysAgo, transactions[0].EffectiveDate)
 	}
 	assert.Nil(t, transactions[1].EffectiveDate, "NULL effective_date must stay nil")
+	assert.True(t, transactions[1].ScheduledFor.IsZero())
+	assert.Empty(t, transactions[1].ParentTransaction)
+	assert.Equal(t, "txn_parent_1", transactions[0].ParentTransaction)
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
@@ -2795,18 +2798,21 @@ func TestGetStuckQueuedTransactions_PreservesEffectiveDate(t *testing.T) {
 
 	rows := sqlmock.NewRows([]string{"transaction_id", "parent_transaction", "source", "reference", "amount", "precise_amount", "precision", "currency", "destination", "description", "status", "created_at", "meta_data", "scheduled_for", "hash", "effective_date"}).
 		AddRow("txn_backdated", "txn_parent_1", "bln_src", "ref_backdated", 10.0, "1000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), time.Time{}, "hash_1", threeDaysAgo).
-		AddRow("txn_default", "txn_parent_2", "bln_src", "ref_default", 20.0, "2000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), time.Time{}, "hash_2", nil)
+		AddRow("txn_default", nil, "bln_src", "ref_default", 20.0, "2000", 100.0, "USD", "bln_dest", "", "QUEUED", now, []byte(`{}`), nil, "hash_2", nil)
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT transaction_id, parent_transaction, source, reference, amount, COALESCE(precise_amount::text, '0'), precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date")).
 		WillReturnRows(rows)
 
 	transactions, err := ds.GetStuckQueuedTransactions(context.Background(), 2*time.Hour, 100)
-	assert.NoError(t, err)
-	assert.Len(t, transactions, 2)
+	require.NoError(t, err)
+	require.Len(t, transactions, 2)
 	if assert.NotNil(t, transactions[0].EffectiveDate, "queued lookup dropped effective_date") {
 		assert.True(t, transactions[0].EffectiveDate.Equal(threeDaysAgo), "expected effective_date %v, got %v", threeDaysAgo, transactions[0].EffectiveDate)
 	}
 	assert.Nil(t, transactions[1].EffectiveDate, "NULL effective_date must stay nil")
+	assert.True(t, transactions[1].ScheduledFor.IsZero())
+	assert.Empty(t, transactions[1].ParentTransaction)
+	assert.Equal(t, "txn_parent_1", transactions[0].ParentTransaction)
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
@@ -2828,7 +2834,7 @@ func TestGetTransactionsByShadowFor_PreservesEffectiveDate(t *testing.T) {
 		WithArgs("txn_parent").
 		WillReturnRows(sqlmock.NewRows([]string{"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency", "destination", "description", "status", "created_at", "meta_data", "scheduled_for", "hash", "effective_date"}).
 			AddRow("txn_shadow_1", "bln_src", "ref_shadow_1", 10.0, "1000", 100.0, "USD", "bln_shadow", "", "INFLIGHT", now, metaDataJSON, time.Time{}, "hash_1", threeDaysAgo).
-			AddRow("txn_shadow_2", "bln_src", "ref_shadow_2", 20.0, "2000", 100.0, "USD", "bln_shadow", "", "INFLIGHT", now, metaDataJSON, time.Time{}, "hash_2", nil))
+			AddRow("txn_shadow_2", "bln_src", "ref_shadow_2", 20.0, "2000", 100.0, "USD", "bln_shadow", "", "INFLIGHT", now, metaDataJSON, nil, "hash_2", nil))
 
 	transactions, err := ds.GetTransactionsByShadowFor(context.Background(), "txn_parent")
 	require.NoError(t, err)
@@ -2837,6 +2843,7 @@ func TestGetTransactionsByShadowFor_PreservesEffectiveDate(t *testing.T) {
 		assert.True(t, transactions[0].EffectiveDate.Equal(threeDaysAgo), "expected effective_date %v, got %v", threeDaysAgo, transactions[0].EffectiveDate)
 	}
 	assert.Nil(t, transactions[1].EffectiveDate, "NULL effective_date must stay nil")
+	assert.True(t, transactions[1].ScheduledFor.IsZero())
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }

@@ -23,8 +23,10 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blnkfinance/blnk/config"
@@ -279,6 +281,12 @@ func (s *Blnk) ListUnmatchedExternal(ctx context.Context, id string, after int64
 // Returns:
 // - bool: True if the transactions match based on the rules, otherwise false.
 func (s *Blnk) matchesRules(externalTxn *model.Transaction, groupTxn model.Transaction, rules []model.MatchingRule) bool {
+	return s.matchesRulesWithTotal(externalTxn, groupTxn, rules, nil)
+}
+
+// A grouped comparison keeps its exact total outside Transaction.Amount, which
+// would round it back to float64. Single-transaction rules retain their normal comparison.
+func (s *Blnk) matchesRulesWithTotal(externalTxn *model.Transaction, groupTxn model.Transaction, rules []model.MatchingRule, total *big.Rat) bool {
 	for _, rule := range rules {
 		allCriteriaMet := true
 		// Iterate through each rule's criteria to check if all conditions are satisfied.
@@ -288,7 +296,11 @@ func (s *Blnk) matchesRules(externalTxn *model.Transaction, groupTxn model.Trans
 			switch criteria.Field {
 			case "amount":
 				// Compare amounts between the external and group transactions.
-				criterionMet = s.matchesGroupAmount(externalTxn.Amount, groupTxn.Amount, criteria)
+				if total != nil {
+					criterionMet = matchesExactAmount(transactionMatchAmount(externalTxn), total, criteria)
+				} else {
+					criterionMet = s.matchesGroupAmount(externalTxn.Amount, groupTxn.Amount, criteria)
+				}
 			case "date":
 				// Compare the dates of the transactions.
 				criterionMet = s.matchesGroupDate(externalTxn.CreatedAt, groupTxn.CreatedAt, criteria)
@@ -583,7 +595,7 @@ func (s *Blnk) processTransactions(ctx context.Context, uploadID string, process
 	if err != nil {
 		return err
 	}
-	processedCount := 0
+	var processedCount atomic.Int64
 	var transactionProcessor getTxns
 	// Use different transaction retrieval methods depending on the strategy.
 	if strategy == "many_to_one" {
@@ -608,15 +620,15 @@ func (s *Blnk) processTransactions(ctx context.Context, uploadID string, process
 					results <- BatchJobResult{Error: err}
 					return
 				}
-				processedCount++
-				if processedCount%10 == 0 {
-					logrus.Infof("Processed %d transactions", processedCount)
+				n := processedCount.Add(1)
+				if n%10 == 0 {
+					logrus.Infof("Processed %d transactions", n)
 				}
 				results <- BatchJobResult{}
 			}
 		},
 	)
-	logrus.Infof("Total transactions processed: %d", processedCount)
+	logrus.Infof("Total transactions processed: %d", processedCount.Load())
 	return err
 }
 
@@ -1083,20 +1095,6 @@ func (s *Blnk) groupInternalTransactions(ctx context.Context, groupingCriteria s
 	return s.datasource.GroupTransactions(ctx, groupingCriteria, batchSize, offset)
 }
 
-// findMatchingInternalTransaction attempts to find an internal transaction that matches the given external transaction.
-// It processes the transactions in batches and applies the matching rules.
-// Parameters:
-// - ctx: The context controlling the operation.
-// - externalTxn: The external transaction to match.
-// - matchingRules: The rules for matching transactions.
-// - matchChan: Channel to send matched transactions.
-// - unMatchChan: Channel to send unmatched transaction IDs.
-// Returns:
-// - error: If any error occurs during processing.
-func (s *Blnk) findMatchingInternalTransaction(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, matchChan chan model.Match, unMatchChan chan string) error {
-	return s.findMatchingInternalTransactionWithClaims(ctx, externalTxn, matchingRules, nil, matchChan, unMatchChan)
-}
-
 func (s *Blnk) findMatchingInternalTransactionWithClaims(ctx context.Context, externalTxn *model.Transaction, matchingRules []model.MatchingRule, claimedInternal *internalClaimSet, matchChan chan model.Match, unMatchChan chan string) error {
 	conf, err := config.Fetch()
 	if err != nil {
@@ -1226,7 +1224,7 @@ func (s *Blnk) getInternalTransactionsPaginated(ctx context.Context, id string, 
 // Returns:
 // - bool: True if the group matches the external transaction, false otherwise.
 func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Transaction, matchingRules []model.MatchingRule) bool {
-	var totalAmount float64
+	total := new(big.Rat)
 	var minDate, maxDate time.Time
 	descriptions := make([]string, 0, len(group))
 	references := make([]string, 0, len(group))
@@ -1234,7 +1232,11 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 
 	// Iterate over the group of internal transactions and accumulate information.
 	for i, internalTxn := range group {
-		totalAmount += internalTxn.Amount
+		amount := transactionMatchAmount(internalTxn)
+		if amount == nil {
+			return false
+		}
+		total.Add(total, amount)
 
 		if i == 0 || internalTxn.CreatedAt.Before(minDate) {
 			minDate = internalTxn.CreatedAt
@@ -1248,9 +1250,7 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 		currencies[internalTxn.Currency] = true
 	}
 
-	// Create a virtual transaction representing the group for comparison.
 	groupTxn := model.Transaction{
-		Amount:      totalAmount,
 		CreatedAt:   minDate, // Use the earliest date in the group.
 		Description: strings.Join(descriptions, " | "),
 		Reference:   strings.Join(references, " | "),
@@ -1258,7 +1258,7 @@ func (s *Blnk) matchesGroup(externalTxn *model.Transaction, group []*model.Trans
 	}
 
 	// Use the matching rules to compare the group with the external transaction.
-	return s.matchesRules(externalTxn, groupTxn, matchingRules)
+	return s.matchesRulesWithTotal(externalTxn, groupTxn, matchingRules, total)
 }
 
 // dominantCurrency returns the dominant currency in a group of transactions.
@@ -1561,6 +1561,52 @@ func (s *Blnk) matchesGroupAmount(externalAmount, groupAmount float64, criteria 
 		return externalAmount > groupAmount
 	case "less_than":
 		return externalAmount < groupAmount
+	}
+	return false
+}
+
+// Convert the decimal representation of uploaded amounts, avoiding binary
+// float noise. SetString returns nil for NaN and infinities.
+func reconciliationDecimal(value float64) *big.Rat {
+	amount, _ := new(big.Rat).SetString(strconv.FormatFloat(value, 'g', -1, 64))
+	return amount
+}
+
+// Ledger rows carry exact minor units. Keep the fraction intact across mixed
+// precisions, including scales finer than 16 decimal places.
+func transactionMatchAmount(txn *model.Transaction) *big.Rat {
+	if txn.PreciseAmount == nil {
+		return reconciliationDecimal(txn.Amount)
+	}
+	amount := new(big.Rat).SetInt(txn.PreciseAmount)
+	if txn.Precision == 0 {
+		return amount // The default precision is 1.
+	}
+	scale := reconciliationDecimal(txn.Precision)
+	if scale == nil || scale.Sign() <= 0 {
+		return nil
+	}
+	return amount.Quo(amount, scale)
+}
+
+func matchesExactAmount(single, total *big.Rat, criteria model.MatchingCriteria) bool {
+	if single == nil {
+		return false
+	}
+	switch criteria.Operator {
+	case "equals":
+		drift := reconciliationDecimal(criteria.AllowableDrift)
+		if drift == nil {
+			return false
+		}
+		limit := new(big.Rat).Abs(total)
+		limit.Mul(limit, drift)
+		diff := new(big.Rat).Sub(single, total)
+		return diff.Abs(diff).Cmp(limit) <= 0
+	case "greater_than":
+		return single.Cmp(total) > 0
+	case "less_than":
+		return single.Cmp(total) < 0
 	}
 	return false
 }

@@ -734,8 +734,8 @@ func (d Datasource) LoadReconciliationProgress(ctx context.Context, reconciliati
 // - ctx: Context for managing the request and tracing.
 // - uploadID: The ID of the upload to filter external transactions.
 // - groupCriteria: The field by which to group the transactions (e.g., "amount", "currency").
-// - batchSize: The number of transactions to retrieve.
-// - offset: The pagination offset.
+// - batchSize: The number of complete groups to retrieve.
+// - offset: The number of groups to skip.
 // Returns:
 // - A map of grouped transactions where the key is the group criterion value and the value is a slice of transactions, or an error wrapped in an APIError if any issues occur.
 func (d Datasource) FetchAndGroupExternalTransactions(ctx context.Context, uploadID string, groupCriteria string, batchSize int, offset int64) (map[string][]*model.Transaction, error) {
@@ -748,8 +748,8 @@ func (d Datasource) FetchAndGroupExternalTransactions(ctx context.Context, uploa
 		return nil, apierror.NewAPIError(apierror.ErrBadRequest, fmt.Sprintf("Invalid group criteria: %s", groupCriteria), nil)
 	}
 
-	// Create a cache key based on the grouping and pagination parameters
-	cacheKey := fmt.Sprintf("external_transactions:grouped:%s:%s:%d:%d", uploadID, groupCriteria, batchSize, offset)
+	// Earlier cached pages contain partial groups because the limit counted rows.
+	cacheKey := fmt.Sprintf("external_transactions:grouped:v2:%s:%s:%d:%d", uploadID, groupCriteria, batchSize, offset)
 
 	var groupedTransactions map[string][]*model.Transaction
 	err := d.Cache.Get(ctx, cacheKey, &groupedTransactions)
@@ -808,62 +808,20 @@ func (d Datasource) FetchAndGroupExternalTransactions(ctx context.Context, uploa
 
 func groupedExternalTransactionsQuery(groupCriteria string) (string, bool) {
 	switch groupCriteria {
-	case "id":
-		return `
-        SELECT id::text AS group_key, id, amount, reference, currency, description, date, source
+	case "id", "amount", "reference", "currency", "description", "date", "source":
+		// Paginate by group key so a multi-row group is never split across pages.
+		return fmt.Sprintf(`
+        SELECT %[1]s::text AS group_key, id, amount, reference, currency, description, date, source
         FROM blnk.external_transactions
-        WHERE upload_id = $1 AND id::text IS NOT NULL AND id::text != ''
-        ORDER BY id::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "amount":
-		return `
-        SELECT amount::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND amount::text IS NOT NULL AND amount::text != ''
-        ORDER BY amount::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "reference":
-		return `
-        SELECT reference::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND reference::text IS NOT NULL AND reference::text != ''
-        ORDER BY reference::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "currency":
-		return `
-        SELECT currency::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND currency::text IS NOT NULL AND currency::text != ''
-        ORDER BY currency::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "description":
-		return `
-        SELECT description::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND description::text IS NOT NULL AND description::text != ''
-        ORDER BY description::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "date":
-		return `
-        SELECT date::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND date::text IS NOT NULL AND date::text != ''
-        ORDER BY date::text
-        LIMIT $2 OFFSET $3
-    `, true
-	case "source":
-		return `
-        SELECT source::text AS group_key, id, amount, reference, currency, description, date, source
-        FROM blnk.external_transactions
-        WHERE upload_id = $1 AND source::text IS NOT NULL AND source::text != ''
-        ORDER BY source::text
-        LIMIT $2 OFFSET $3
-    `, true
+        WHERE upload_id = $1 AND %[1]s::text IN (
+            SELECT DISTINCT %[1]s::text
+            FROM blnk.external_transactions
+            WHERE upload_id = $1 AND %[1]s::text IS NOT NULL AND %[1]s::text != ''
+            ORDER BY %[1]s::text
+            LIMIT $2 OFFSET $3
+        )
+        ORDER BY %[1]s::text, id
+    `, groupCriteria), true
 	default:
 		return "", false
 	}
