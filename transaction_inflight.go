@@ -525,6 +525,7 @@ func (l *Blnk) finalizeCommitment(ctx context.Context, transaction *model.Transa
 	defer span.End()
 
 	transaction.Status = StatusCommit
+	transaction.ScheduledFor = time.Time{}
 	transaction.Inflight = false
 	transaction.ParentTransaction = transaction.TransactionID
 	transaction.CreatedAt = time.Now()
@@ -803,6 +804,7 @@ func (l *Blnk) finalizeVoidTransaction(ctx context.Context, transaction *model.T
 	defer span.End()
 
 	transaction.Status = StatusVoid
+	transaction.ScheduledFor = time.Time{}
 	transaction.Inflight = false
 	transaction.PreciseAmount = amountLeft
 	transaction.CreatedAt = time.Now()

@@ -65,6 +65,10 @@ type LineageOutboxPayload struct {
 	Reference     string  `json:"reference"`
 	SkipQueue     bool    `json:"skip_queue"`
 	Inflight      bool    `json:"inflight"`
+
+	// The lineage worker replaces BLNK_FUND_ALLOCATION with its result.
+	// Keep the original request value for idempotency comparisons.
+	RequestedAllocation string `json:"requested_allocation,omitempty"`
 }
 
 // ProviderBreakdown represents the fund breakdown for a specific provider in a balance's lineage.

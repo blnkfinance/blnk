@@ -70,6 +70,11 @@ func (l *Blnk) processBulkTransactions(ctx context.Context, transactions []*mode
 			txn.MetaData = make(map[string]interface{})
 		}
 		txn.MetaData["sequence"] = i + 1
+		// Splitting replaces the direct parent with the split ID. Retain
+		// the owning batch on every leg for replay and compensation.
+		if len(txn.Sources) != 0 || len(txn.Destinations) != 0 {
+			txn.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
+		}
 
 		// Queue the transaction (which will record it if SkipQueue is true)
 		if _, err := l.queueTransaction(ctx, txn, batch); err != nil {
