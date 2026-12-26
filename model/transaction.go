@@ -74,6 +74,7 @@ type Transaction struct {
 	AllowOverdraft     bool                   `json:"allow_overdraft"`
 	Inflight           bool                   `json:"inflight"`
 	SkipBalanceUpdate  bool                   `json:"-"`
+	SettlesHold        bool                   `json:"-"` // commits or voids the hold in ParentTransaction
 	SkipQueue          bool                   `json:"skip_queue"`
 	Atomic             bool                   `json:"atomic"`
 	GroupIds           []string               `json:"-"`

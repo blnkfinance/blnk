@@ -20,28 +20,86 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
+	"github.com/blnkfinance/blnk/model"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// commitsHold matches the children that consume a hold's reservation. A parent
+// link also groups ordinary payments. Only a movement between the held accounts
+// in the same currency can consume the reservation.
+const commitsHold = `child.status = 'APPLIED'
+		  AND child.source = hold.source AND child.destination = hold.destination
+		  AND child.currency = hold.currency AND child.precision = hold.precision`
+
+// lockHoldForSettlement locks the hold that txn commits or voids until tx ends,
+// and refuses txn if the hold can no longer cover it. Callers have already
+// checked the hold, but only under a Redis lock that can expire or be lost.
+//
+// An amount that no longer fits is a conflict, not a final answer: the caller
+// may have meant "all that remains", which a retry works out again.
+func lockHoldForSettlement(ctx context.Context, tx *sql.Tx, txn *model.Transaction) error {
+	var locked bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT TRUE FROM blnk.transactions
+		WHERE transaction_id = $1 AND status = 'INFLIGHT'
+		FOR UPDATE
+	`, txn.ParentTransaction).Scan(&locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("transaction is not in inflight status")
+	}
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to lock inflight transaction", err)
+	}
+
+	// This has to be a second statement. Its snapshot is taken once the lock is
+	// held, so it sees what the previous holder of the lock committed.
+	var left string
+	var voided bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT hold.precise_amount - COALESCE(SUM(child.precise_amount) FILTER (WHERE `+commitsHold+`), 0),
+		       COALESCE(BOOL_OR(child.status = 'VOID'), FALSE)
+		FROM blnk.transactions hold
+		LEFT JOIN blnk.transactions child ON child.parent_transaction = hold.transaction_id
+		WHERE hold.transaction_id = $1
+		GROUP BY hold.id
+	`, txn.ParentTransaction).Scan(&left, &voided)
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to get remaining inflight amount", err)
+	}
+	remaining, ok := new(big.Int).SetString(left, 10)
+	if !ok {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to parse remaining inflight amount", nil)
+	}
+
+	switch {
+	case voided:
+		return errors.New("transaction has already been voided")
+	case remaining.Sign() <= 0 && txn.Status == "VOID":
+		return errors.New("cannot void. Transaction already committed")
+	case remaining.Sign() <= 0:
+		return errors.New("cannot commit. Transaction already committed")
+	case txn.PreciseAmount.Cmp(remaining) > 0:
+		return apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Inflight transaction '%s' was partly settled by another request", txn.ParentTransaction), nil)
+	}
+	return nil
+}
 
 func (d Datasource) GetTotalCommittedTransactions(ctx context.Context, parentID string) (*big.Int, error) {
 	// Start a new tracing span for the operation
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetTotalCommittedTransactions")
 	defer span.End()
 
-	// A parent link also groups ordinary payments. Only a movement between
-	// the held accounts in the same currency can consume the reservation.
 	query := `
 		SELECT SUM(child.precise_amount)
 		FROM blnk.transactions hold
 		JOIN blnk.transactions child ON child.parent_transaction = hold.transaction_id
-		WHERE hold.transaction_id = $1 AND child.status = 'APPLIED'
-		  AND child.source = hold.source AND child.destination = hold.destination
-		  AND child.currency = hold.currency AND child.precision = hold.precision
+		WHERE hold.transaction_id = $1 AND ` + commitsHold + `
 		GROUP BY child.parent_transaction
 	`
 

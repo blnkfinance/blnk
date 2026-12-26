@@ -317,6 +317,14 @@ func (d Datasource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, 
 		_ = tx.Rollback()
 	}(tx)
 
+	// Locked before the balances in every settlement, so two of them cannot deadlock.
+	if txn.SettlesHold {
+		if err := lockHoldForSettlement(ctx, tx, txn); err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+	}
+
 	if err := updateBalancePair(ctx, tx, sourceBalance, destinationBalance); err != nil {
 		span.RecordError(err)
 		return nil, err
