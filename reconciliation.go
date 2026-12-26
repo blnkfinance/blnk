@@ -1615,6 +1615,33 @@ func (s *Blnk) matchesGroupDate(externalDate, groupEarliestDate time.Time, crite
 	return false
 }
 
+// amountSearchRange returns a range holding every ledger amount that an amount
+// equals criterion can accept for a bank amount. The drift (0.01 = 1%) is a share
+// of the ledger amount, so the limit away from zero is amount / (1 - drift): a
+// bank amount of 98.50 with a drift of 0.015 reaches a ledger amount of 100.00.
+func amountSearchRange(amount, drift float64) (low, high float64) {
+	if drift == 0 {
+		return amount, amount
+	}
+	// Leave room for float rounding; the rule itself decides on every row read.
+	drift += 1e-12
+	delta := math.Abs(amount) * drift
+	low, high = amount-delta, amount+delta
+
+	// From 100% on, the rule accepts ledger amounts of any size.
+	far := math.MaxFloat64
+	if drift < 1 {
+		far = math.Abs(amount) / (1 - drift)
+	}
+	if amount >= 0 {
+		high = far
+	}
+	if amount <= 0 {
+		low = -far
+	}
+	return low, high
+}
+
 // calculateMatchingBounds calculates the query bounds (amount, date) for matching external transactions against internal ones.
 // It iterates through matching rules to find the widest possible range that satisfies all criteria.
 func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingRules []model.MatchingRule) (*float64, *float64, *time.Time, *time.Time, *string) {
@@ -1649,11 +1676,7 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 
 		for _, criteria := range rule.Criteria {
 			if criteria.Field == "amount" && criteria.Operator == "equals" {
-				drift := criteria.AllowableDrift // fraction: 0.01 = 1%
-				amt := externalTxn.Amount
-				delta := math.Abs(amt) * drift
-				low := amt - delta
-				high := amt + delta
+				low, high := amountSearchRange(externalTxn.Amount, criteria.AllowableDrift)
 
 				if !ruleHasAmount {
 					ruleMinAmount = low

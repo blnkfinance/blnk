@@ -383,14 +383,14 @@ func TestRecon_CalculateMatchingBounds(t *testing.T) {
 		assert.Equal(t, "USD", *currency)
 	})
 
-	t.Run("amount equals drift is a fraction of the external amount", func(t *testing.T) {
+	t.Run("amount equals drift is a fraction of the ledger amount", func(t *testing.T) {
 		minA, maxA, _, _, _ := b.calculateMatchingBounds(external, []model.MatchingRule{
 			rule(model.MatchingCriteria{Field: "amount", Operator: "equals", AllowableDrift: 0.1}),
 		})
 		require.NotNil(t, minA)
 		require.NotNil(t, maxA)
 		assert.InDelta(t, 180, *minA, 1e-9, "10%% below 200")
-		assert.InDelta(t, 220, *maxA, 1e-9, "10%% above 200")
+		assert.InDelta(t, 222.2222222, *maxA, 1e-6, "200 is 10%% below 222.22")
 	})
 
 	t.Run("zero drift collapses amount bounds to the exact value", func(t *testing.T) {
@@ -410,8 +410,8 @@ func TestRecon_CalculateMatchingBounds(t *testing.T) {
 		})
 		require.NotNil(t, minA)
 		require.NotNil(t, maxA)
-		assert.InDelta(t, 100, *minA, 1e-9)
-		assert.InDelta(t, 300, *maxA, 1e-9)
+		assert.InDelta(t, 100, *minA, 1e-6)
+		assert.InDelta(t, 400, *maxA, 1e-6, "200 is 50%% below 400")
 	})
 
 	t.Run("date equals drift expands in seconds both ways", func(t *testing.T) {
