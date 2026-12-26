@@ -82,15 +82,9 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 	if entry != nil && entry.Status == model.OutboxStatusCompleted {
 		return nil, nil
 	}
-	shadows, err := l.datasource.GetTransactionsByShadowFor(ctx, parentID)
+	shadows, err := l.settlementShadows(ctx, parentID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get shadow transactions: %w", err)
-	}
-	if len(shadows) == 0 {
-		if entry != nil {
-			return nil, l.datasource.MarkOutboxCompleted(ctx, entry.ID)
-		}
-		return nil, nil
 	}
 	amounts := supplied
 	hasDurablePlan := false
@@ -110,6 +104,13 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 			}
 		}
 	}
+	if len(shadows) == 0 && amounts == nil {
+		if entry == nil {
+			return nil, nil
+		}
+		// Explicitly record an empty allocation; nil means no plan was saved.
+		amounts = make(map[string]*big.Int)
+	}
 	if amounts == nil {
 		amounts, err = l.shadowCommitAmounts(ctx, parentID, commitID, shadows, amount)
 		if err != nil {
@@ -122,11 +123,10 @@ func (l *Blnk) runShadowCommit(ctx context.Context, parentID, commitID string, a
 				if shadow.Status != StatusInflight || shadow.PreciseAmount == nil {
 					continue
 				}
-				done, err := l.datasource.GetTotalCommittedTransactions(ctx, shadow.TransactionID)
+				left, err := l.remainingShadowCommitAmount(ctx, &shadow, commitID)
 				if err != nil {
 					return nil, err
 				}
-				left := new(big.Int).Sub(shadow.PreciseAmount, done)
 				if left.Sign() > 0 {
 					amounts[shadow.TransactionID] = left
 				}

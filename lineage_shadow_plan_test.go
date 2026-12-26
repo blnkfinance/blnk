@@ -22,6 +22,22 @@ type shadowPlanFailureSource struct {
 	fail bool
 }
 
+func initialShadowManifestForTest(t *testing.T, parentID string, shadows []model.Transaction) *model.LineageOutbox {
+	t.Helper()
+	records := make([]shadowHoldRecord, 0, len(shadows))
+	for _, shadow := range shadows {
+		kind, _ := shadow.MetaData["_lineage_type"].(string)
+		provider, _ := shadow.MetaData["_provider"].(string)
+		records = append(records, shadowHoldRecord{ID: shadow.TransactionID, Reference: shadow.Reference,
+			Source: shadow.Source, Destination: shadow.Destination, Currency: shadow.Currency,
+			Precision: shadow.Precision, Amount: shadow.PreciseAmount.String(), Kind: kind, Provider: provider})
+	}
+	payload, err := json.Marshal(LineageOutboxPayload{ShadowHolds: &records})
+	require.NoError(t, err)
+	return &model.LineageOutbox{TransactionID: parentID, Inflight: true, LineageType: model.LineageTypeDebit,
+		Status: model.OutboxStatusCompleted, Payload: payload}
+}
+
 func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
@@ -37,7 +53,11 @@ func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 				pending = nil
 			}
 			ds.On("GetOutboxByTransactionID", mock.Anything, work.TransactionID).Return(entry, nil).Once()
-			ds.On("GetTransactionsByShadowFor", mock.Anything, "hold").Return([]model.Transaction{shadowWithStatus("shadow", StatusInflight, "credit", "provider", 100)}, nil).Once()
+			shadow := shadowWithStatus("shadow", StatusInflight, "credit", "provider", 100)
+			shadow.Reference, shadow.Source, shadow.Destination = "hold_ref_shadow_provider", "provider", "aggregate"
+			shadow.Currency, shadow.Precision = "USD", 100
+			ds.On("GetOutboxByTransactionID", mock.Anything, "hold").Return(initialShadowManifestForTest(t, "hold", []model.Transaction{shadow}), nil).Once()
+			ds.On("GetTransaction", mock.Anything, shadow.TransactionID).Return(&shadow, nil).Once()
 			ds.On("GetPendingShadowCommitOutbox", mock.Anything, "hold").Return(pending, nil).Once()
 			ds.On("GetTotalCommittedTransactions", mock.Anything, "shadow").Return(big.NewInt(0), nil).Once()
 			if legacy {
@@ -50,7 +70,7 @@ func TestShadowCommitPlanMustPersistBeforeAnyMovement(t *testing.T) {
 			}
 			_, err := b.runShadowCommit(ctx, "hold", "commit", big.NewInt(40), nil)
 			require.ErrorIs(t, err, cause)
-			ds.AssertNotCalled(t, "GetTransaction", mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertNotCalled(t, "MarkOutboxCompleted", mock.Anything, mock.Anything)
 			require.False(t, server.Exists("shadow-settlement:hold"))
 			ds.AssertExpectations(t)

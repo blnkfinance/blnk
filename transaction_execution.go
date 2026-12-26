@@ -338,6 +338,10 @@ func IsDuplicateReferenceError(err error) bool {
 		return false
 	}
 
+	var unresolved *queuedReferenceResolutionError
+	if errors.As(err, &unresolved) {
+		return false
+	}
 	var pqErr *pq.Error
 	if errors.As(err, &pqErr) {
 		return pqErr.Code == "23505" && strings.Contains(strings.ToLower(pqErr.Constraint), "reference")
@@ -448,31 +452,13 @@ func (l *Blnk) planTransactionExecution(transaction *model.Transaction, allowQue
 // batching back to the single-transaction path when batching does not handle the work.
 func (l *Blnk) executeTransactionPlan(ctx context.Context, plan transactionExecutionPlan) (transactionExecutionResult, error) {
 	switch plan.mode {
-	case transactionExecutionModeQueuedBatch:
-		handled, err := l.TryRecordQueuedTransactionBatch(ctx, plan.transaction)
+	case transactionExecutionModeQueuedBatch, transactionExecutionModeHotQueuedBatch:
+		outcome, err := l.tryRecordQueuedTransactionBatch(ctx, plan.transaction, plan.mode == transactionExecutionModeHotQueuedBatch)
 		if err != nil {
-			logrus.WithError(err).Warnf("coalesced processing attempt failed for transaction %s", plan.transaction.TransactionID)
+			return transactionExecutionResult{}, err
 		}
-		if handled {
-			return transactionExecutionResult{
-				mode:        transactionExecutionModeQueuedBatch,
-				transaction: plan.transaction,
-			}, nil
-		}
-		// Falling back from a queued batch to single-transaction processing;
-		// this is still queue-originated work, so keep viaQueue true rather
-		// than re-deriving the plan from scratch.
-		return l.executeTransactionPlan(ctx, transactionExecutionPlan{mode: transactionExecutionModeSingle, transaction: plan.transaction, viaQueue: true})
-	case transactionExecutionModeHotQueuedBatch:
-		handled, err := l.TryRecordQueuedTransactionBatchForHotLane(ctx, plan.transaction)
-		if err != nil {
-			logrus.WithError(err).Warnf("coalesced hot-lane processing attempt failed for transaction %s", plan.transaction.TransactionID)
-		}
-		if handled {
-			return transactionExecutionResult{
-				mode:        transactionExecutionModeHotQueuedBatch,
-				transaction: plan.transaction,
-			}, nil
+		if outcome != nil {
+			return transactionExecutionResult{mode: plan.mode, transaction: outcome}, nil
 		}
 		return l.executeTransactionPlan(ctx, transactionExecutionPlan{mode: transactionExecutionModeSingle, transaction: plan.transaction, viaQueue: true})
 	case transactionExecutionModeSingle:
@@ -503,7 +489,12 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
 	}
-	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	result, err := l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+	if err == nil || !IsDuplicateReferenceError(err) {
+		return result, err
+	}
+	outcome, err := l.finishQueuedReference(ctx, transaction, "queued execution reference belongs to another transaction")
+	return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: outcome}, err
 }
 
 // RefundWorker processes refund transactions from the jobs channel and sends the results to the results channel.

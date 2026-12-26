@@ -94,10 +94,7 @@ func (b *blnkInstance) processQueuedAtomicBatch(ctx context.Context, t *asynq.Ta
 			if batchFailed {
 				return handleTransactionRejection(ctx, b, txn, blnk.ErrAtomicBatchFailed)
 			}
-			landed, err := b.blnk.GetDataSource().TransactionExistsByRef(ctx, txn.Reference)
-			if err != nil || landed {
-				return err
-			}
+			// The queued executor verifies the owner and movement on redelivery.
 			return b.recordQueuedTransaction(ctx, span, t, txn, startTime)
 		})
 		if err != nil {
@@ -114,12 +111,6 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 	// single-transaction path itself, so the batch is attempted only once per task.
 	_, err := b.blnk.ProcessQueuedTransaction(ctx, txn, b.cnf.Queue.EnableHotLane && t.Type() == b.cnf.Queue.HotQueueName)
 	if err != nil {
-		// Handle reference already used error
-		if blnk.IsDuplicateReferenceError(err) {
-			span.RecordError(err)
-			return nil
-		}
-
 		if strings.Contains(strings.ToLower(err.Error()), "insufficient funds") {
 			if !b.cnf.Queue.InsufficientFundRetries {
 				return handleTransactionRejection(ctx, b, txn, err)

@@ -10,22 +10,15 @@ import (
 )
 
 // GetPendingAtomicBatchTransaction returns a queued or scheduled original
-// without a terminal execution. Split originals carry their batch in metadata.
+// without a terminal execution. Read the database directly because cached
+// parent pages can miss new items. Split originals carry the batch in metadata.
 func (d Datasource) GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error) {
 	var transactionID string
 	err := d.Conn.QueryRowContext(ctx, `
 		SELECT t.transaction_id FROM blnk.transactions t
 		WHERE t.status IN ('QUEUED', 'SCHEDULED')
 		AND (t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
-		AND NOT EXISTS (
-			SELECT 1 FROM blnk.transactions child
-			WHERE child.parent_transaction = t.transaction_id
-			AND child.reference = t.reference || '_q'
-			AND child.source = t.source AND child.destination = t.destination
-			AND child.currency = t.currency AND child.precision = t.precision
-			AND child.precise_amount = t.precise_amount
-			AND child.status IN ('APPLIED', 'INFLIGHT', 'VOID', 'REJECTED')
-		)
+		AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at, t.transaction_id
 		LIMIT 1
 	`, batchID).Scan(&transactionID)

@@ -52,6 +52,8 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	// balance write, even though it is given the original queued row again.
 	ds.On("TransactionExistsByRef", mock.Anything, "ref_1_q").Return(true, nil).Once()
 	ds.On("GetTransactionByRef", mock.Anything, "ref_1_q").Return(*rejected, nil).Once()
+	ds.On("GetTransaction", mock.Anything, rejected.TransactionID).Return(rejected, nil).Once()
+	ds.On("GetTransaction", mock.Anything, parent.TransactionID).Return(parent, nil).Once()
 	require.NoError(t, p.processStuckTransaction(ctx, parent))
 	ds.AssertNumberOfCalls(t, "RecordTransaction", 1)
 	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
@@ -60,22 +62,24 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	ds.AssertExpectations(t)
 }
 
-func TestQueueRecoveryDuplicateReferenceDoesNotReapplyPayment(t *testing.T) {
+func TestQueueRecoveryUnresolvedDuplicateReferenceRemainsRetryable(t *testing.T) {
 	ds := new(dbmocks.MockDataSource)
 	p := NewQueuedTransactionRecoveryProcessor(&Blnk{datasource: ds})
 	parent := positiveStuckTxn()
 	parent.MetaData["customer_note"] = "preserve"
 	var calls int
+	conflict := errors.New("reference has already been used")
 	p.processQueuedTransaction = func(ctx context.Context, txn *model.Transaction, hot bool) (transactionExecutionResult, error) {
 		calls++
 		require.Equal(t, parent.TransactionID, txn.ParentTransaction)
 		require.Equal(t, parent.Reference+"_q", txn.Reference)
-		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", errors.New("reference has already been used"))
+		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", conflict)
 	}
 	ds.On("UpdateTransactionMetadata", mock.Anything, parent.TransactionID, mock.MatchedBy(func(meta map[string]interface{}) bool {
-		return meta["recovery_status"] == recoveryStatusAlreadyProcessed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
+		return meta["recovery_status"] == recoveryStatusFailed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
 	})).Return(nil).Once()
-	require.NoError(t, p.processStuckTransaction(context.Background(), parent))
+	require.ErrorIs(t, p.processStuckTransaction(context.Background(), parent), conflict,
+		"an occupied reference alone does not prove this queued payment has a terminal child")
 	require.Equal(t, 1, calls, "a duplicate result must not cause a second execution attempt")
 	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
@@ -153,4 +157,164 @@ func TestRecoveryAtomicFailureSurvivesLostRedisMarker(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, children, 1, "recovery retries create exactly one terminal child")
 	require.Equal(t, []string{"bulk_transaction.failed"}, bulk.bulkEvents(t))
+}
+
+func TestQueueRecoveryDoesNotFailAtomicBatchAfterStaleScan(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newDryRunFailureBlnk(t)
+	parent := dryRunTxn("parent", "source", "destination", 30, StatusQueued)
+	parent.MetaData = map[string]interface{}{
+		"atomic": true, "QUEUED_PARENT_TRANSACTION": "bulk_stale", "recovery_attempts": float64(3),
+	}
+	outcome := createQueueCopy(parent, parent.Reference)
+	outcome.Status = StatusApplied
+	ds.On("BatchHasRejectedTransaction", mock.Anything, "bulk_stale").Return(false, nil).Once()
+	ds.On("TransactionExistsByRef", mock.Anything, outcome.Reference).Return(true, nil).Once()
+	ds.On("GetTransactionByRef", mock.Anything, outcome.Reference).Return(*outcome, nil).Once()
+	ds.On("GetTransaction", mock.Anything, outcome.TransactionID).Return(outcome, nil).Once()
+	ds.On("GetTransaction", mock.Anything, parent.TransactionID).Return(parent, nil).Once()
+	ds.On("UpdateTransactionMetadata", mock.Anything, parent.TransactionID, mock.Anything).Return(nil).Maybe()
+
+	err := NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, parent)
+	require.NoError(t, err)
+	marked, err := b.redis.Exists(ctx, atomicBatchFailedKey("bulk_stale")).Result()
+	require.NoError(t, err)
+	require.Zero(t, marked, "a payment booked after the stuck scan cannot fail and roll back its atomic batch")
+	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
+}
+
+func TestQueueRecoveryStaleAtomicScanFailsClosedOnUncertainOutcome(t *testing.T) {
+	for _, stage := range []string{"reference lookup", "mismatched outcome"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			b, ds := newDryRunFailureBlnk(t)
+			parent := dryRunTxn("parent", "source", "destination", 30, StatusQueued)
+			parent.MetaData = map[string]interface{}{
+				"atomic": true, "QUEUED_PARENT_TRANSACTION": "bulk_stale", "recovery_attempts": float64(3),
+			}
+			outcome := createQueueCopy(parent, parent.Reference)
+			outcome.Status = StatusApplied
+			failure := errors.New("reference store unavailable")
+			ds.On("BatchHasRejectedTransaction", mock.Anything, "bulk_stale").Return(false, nil).Once()
+			if stage == "reference lookup" {
+				ds.On("TransactionExistsByRef", mock.Anything, outcome.Reference).Return(false, failure).Once()
+			} else {
+				outcome.Destination = "other"
+				ds.On("TransactionExistsByRef", mock.Anything, outcome.Reference).Return(true, nil).Once()
+				ds.On("GetTransactionByRef", mock.Anything, outcome.Reference).Return(*outcome, nil).Once()
+				ds.On("GetTransaction", mock.Anything, outcome.TransactionID).Return(outcome, nil).Once()
+				ds.On("GetTransaction", mock.Anything, parent.TransactionID).Return(parent, nil).Once()
+			}
+
+			err := NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, parent)
+			require.Error(t, err)
+			if stage == "reference lookup" {
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.ErrorContains(t, err, "does not match")
+			}
+			marked, err := b.redis.Exists(ctx, atomicBatchFailedKey("bulk_stale")).Result()
+			require.NoError(t, err)
+			require.Zero(t, marked)
+			ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestQueueRecoveryStaleExhaustedScanKeepsAtomicPayments(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	bulk := queueLostAtomicBulk(t, b, ds, false, 20, 30)
+	recovery := NewQueuedTransactionRecoveryProcessor(b)
+	stale := bulk.rows[0].Clone()
+	stale.MetaData["recovery_attempts"] = float64(3)
+
+	// A worker books the first payment after recovery captured the stale row.
+	require.NoError(t, recovery.processStuckTransaction(ctx, bulk.rows[0].Clone()))
+	require.Equal(t, "8000", balanceOf(t, ds, bulk.src))
+	require.NoError(t, recovery.processStuckTransaction(ctx, stale))
+	marked, err := b.redis.Exists(ctx, atomicBatchFailedKey(bulk.id)).Result()
+	require.NoError(t, err)
+	require.Zero(t, marked)
+	require.Equal(t, "8000", balanceOf(t, ds, bulk.src))
+
+	require.NoError(t, recovery.processStuckTransaction(ctx, bulk.rows[1].Clone()))
+	require.Equal(t, "5000", balanceOf(t, ds, bulk.src))
+	require.Equal(t, "2000", balanceOf(t, ds, bulk.dsts[0]))
+	require.Equal(t, "3000", balanceOf(t, ds, bulk.dsts[1]))
+}
+
+func TestQueuedRecoveryIgnoresUnrelatedChildPayment(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	b.Config().Transaction.EnableQueuedChecks = true
+	funding, source := newBalancePair(t, ds)
+	_, destination := newBalancePair(t, ds)
+	recordAppliedTxn(t, b, funding.BalanceID, source.BalanceID, 100)
+	original, err := b.QueueTransaction(ctx, &model.Transaction{
+		Source: source.BalanceID, Destination: destination.BalanceID,
+		Reference: model.GenerateUUIDWithSuffix("pending"), Amount: 40, Precision: 100, Currency: "USD",
+	})
+	require.NoError(t, err)
+	otherSource, otherDestination := newBalancePair(t, ds)
+	_, err = b.QueueTransaction(ctx, &model.Transaction{
+		ParentTransaction: original.TransactionID, Source: otherSource.BalanceID, Destination: otherDestination.BalanceID,
+		Reference: model.GenerateUUIDWithSuffix("related"), Amount: 1, Precision: 100, Currency: "USD",
+		AllowOverdraft: true, SkipQueue: true,
+	})
+	require.NoError(t, err)
+	hasChild, err := ds.QueuedTransactionHasChild(ctx, original.TransactionID)
+	require.NoError(t, err)
+	require.False(t, hasChild, "an unrelated payment does not execute this queued transfer")
+	balance, err := ds.GetBalanceByID(source.BalanceID, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, "4000", balance.QueuedDebitBalance.String())
+	stuck, err := ds.GetStuckQueuedTransactions(ctx, -time.Hour, 1000)
+	require.NoError(t, err)
+	var found bool
+	for _, txn := range stuck {
+		found = found || txn.TransactionID == original.TransactionID
+	}
+	require.True(t, found, "unrelated children must not hide an accepted payment from recovery")
+	require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, original))
+	require.Equal(t, "6000", balanceOf(t, ds, source.BalanceID))
+	require.Equal(t, "4000", balanceOf(t, ds, destination.BalanceID))
+}
+
+func TestQueuedCollisionRejectionIgnoresUnrelatedChild(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	b.Config().Transaction.EnableQueuedChecks = true
+	funding, source := newBalancePair(t, ds)
+	_, destination := newBalancePair(t, ds)
+	recordAppliedTxn(t, b, funding.BalanceID, source.BalanceID, 100)
+	pending, err := b.QueueTransaction(ctx, &model.Transaction{
+		Source: source.BalanceID, Destination: destination.BalanceID,
+		Reference: model.GenerateUUIDWithSuffix("occupied"), Amount: 40, Precision: 100, Currency: "USD",
+	})
+	require.NoError(t, err)
+	otherSource, otherDestination := newBalancePair(t, ds)
+	_, err = b.QueueTransaction(ctx, &model.Transaction{
+		ParentTransaction: pending.TransactionID, Source: otherSource.BalanceID, Destination: otherDestination.BalanceID,
+		Reference: model.GenerateUUIDWithSuffix("related"), Amount: 1, Precision: 100, Currency: "USD",
+		AllowOverdraft: true, SkipQueue: true,
+	})
+	require.NoError(t, err)
+	_, err = b.QueueTransaction(ctx, &model.Transaction{
+		Source: otherSource.BalanceID, Destination: otherDestination.BalanceID,
+		Reference: pending.Reference + "_q", Amount: 1, Precision: 100, Currency: "USD",
+		AllowOverdraft: true, SkipQueue: true,
+	})
+	require.NoError(t, err)
+	processor := NewQueuedTransactionRecoveryProcessor(b)
+	require.NoError(t, processor.processStuckTransaction(ctx, pending.Clone()))
+	require.NoError(t, processor.processStuckTransaction(ctx, pending.Clone()))
+	hasChild, err := ds.QueuedTransactionHasChild(ctx, pending.TransactionID)
+	require.NoError(t, err)
+	require.True(t, hasChild)
+	snapshot, err := ds.GetBalanceByID(source.BalanceID, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, "10000", snapshot.Balance.String())
+	require.Zero(t, snapshot.QueuedDebitBalance.Sign())
 }

@@ -58,13 +58,15 @@ type Allocation struct {
 
 // LineageOutboxPayload contains the transaction data needed for deferred lineage processing.
 type LineageOutboxPayload struct {
-	Amount        float64 `json:"amount"`
-	PreciseAmount string  `json:"precise_amount"`
-	Currency      string  `json:"currency"`
-	Precision     float64 `json:"precision"`
-	Reference     string  `json:"reference"`
-	SkipQueue     bool    `json:"skip_queue"`
-	Inflight      bool    `json:"inflight"`
+	Amount        float64             `json:"amount"`
+	PreciseAmount string              `json:"precise_amount"`
+	Currency      string              `json:"currency"`
+	Precision     float64             `json:"precision"`
+	Reference     string              `json:"reference"`
+	SkipQueue     bool                `json:"skip_queue"`
+	Inflight      bool                `json:"inflight"`
+	ShadowHolds   *[]shadowHoldRecord `json:"shadow_holds,omitempty"`
+	InitialPlan   *initialLineagePlan `json:"initial_plan,omitempty"`
 }
 
 // ProviderBreakdown represents the fund breakdown for a specific provider in a balance's lineage.

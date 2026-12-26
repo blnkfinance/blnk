@@ -743,6 +743,19 @@ func (m *MockDataSource) UpdateLineageOutboxPayload(ctx context.Context, transac
 	return args.Error(0)
 }
 
+func (m *MockDataSource) SaveInitialLineagePlan(ctx context.Context, transactionID string, plan []byte) ([]byte, error) {
+	args := m.Called(ctx, transactionID, plan)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]byte), args.Error(1)
+}
+
+func (m *MockDataSource) EnsureInitialLineageMapping(ctx context.Context, mapping model.LineageMapping) error {
+	args := m.Called(ctx, mapping)
+	return args.Error(0)
+}
+
 func (m *MockDataSource) ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) {
 	args := m.Called(ctx, batchSize, lockDuration)
 	if args.Get(0) == nil {
@@ -806,4 +819,13 @@ func (m *MockDataSource) GetChainedTransactionsAfter(ctx context.Context, afterS
 func (m *MockDataSource) CountUnchainedTransactions(ctx context.Context, cutoff time.Time) (int64, error) {
 	args := m.Called(ctx, cutoff)
 	return args.Get(0).(int64), args.Error(1)
+}
+
+func (m *MockDataSource) RecordQueuedReferenceConflictRejection(ctx context.Context, rejection *model.Transaction) (*model.Transaction, bool, error) {
+	args := m.Called(ctx, rejection)
+	var transaction *model.Transaction
+	if args.Get(0) != nil {
+		transaction = args.Get(0).(*model.Transaction)
+	}
+	return transaction, args.Bool(1), args.Error(2)
 }

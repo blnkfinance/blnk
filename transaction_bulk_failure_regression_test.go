@@ -209,7 +209,7 @@ func TestBulkRefundCollectsAllPagesBeforeAnyReversal(t *testing.T) {
 }
 
 func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
-	for _, stage := range []string{"state read", "pending read", "reference read", "duplicate reference", "rejection write"} {
+	for _, stage := range []string{"state read", "pending read", "reference read", "occupied reference", "concurrent duplicate", "rejection write"} {
 		t.Run(stage, func(t *testing.T) {
 			b, ds := newDryRunFailureBlnk(t)
 			const batchID = "bulk_abort_failure"
@@ -228,8 +228,13 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 					switch stage {
 					case "reference read":
 						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, failure).Twice()
-					case "duplicate reference":
-						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(true, nil).Twice()
+					case "occupied reference", "concurrent duplicate":
+						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(stage == "occupied reference", nil).Twice()
+						if stage == "concurrent duplicate" {
+							ds.On("RecordTransaction", mock.Anything, mock.Anything).Return((*model.Transaction)(nil), errors.New("reference queued-ref_q has already been used")).Twice()
+						}
+						ds.On("BatchHasRejectedTransaction", mock.Anything, batchID).Return(false, nil).Twice()
+						ds.On("RecordQueuedReferenceConflictRejection", mock.Anything, mock.Anything).Return((*model.Transaction)(nil), false, failure).Twice()
 					case "rejection write":
 						ds.On("TransactionExistsByRef", mock.Anything, "queued-ref_q").Return(false, nil).Twice()
 						ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
@@ -241,11 +246,7 @@ func TestBulkAbortEvidenceFailureStopsCompensation(t *testing.T) {
 			}
 			count, err := b.rollbackFailedBulkRequest(context.Background(), batchID, 0, false, true)
 			require.Zero(t, count)
-			if stage == "duplicate reference" {
-				require.ErrorContains(t, err, "already has an execution reference")
-			} else {
-				require.ErrorIs(t, err, failure)
-			}
+			require.ErrorIs(t, err, failure)
 			ds.AssertNotCalled(t, "GetRefundableTransactionsByParentID", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			require.Equal(t, StatusQueued, original.Status, "failed evidence persistence must leave the accepted original immutable")
 			marked, err := b.redis.Exists(context.Background(), atomicBatchFailedKey(batchID)).Result()

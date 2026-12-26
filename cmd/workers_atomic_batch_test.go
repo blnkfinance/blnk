@@ -194,3 +194,38 @@ func TestWorker_AtomicBatchRejectionRollsBackEarlierItemsAndRejectsLaterOnes(t *
 		})
 	}
 }
+
+func TestWorkerAtomicBatchRejectsUnrelatedExecutionReference(t *testing.T) {
+	for _, inflight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inflight=%v", inflight), func(t *testing.T) {
+			ctx := context.Background()
+			bt := queueBulkRequest(t, model.BulkTransactionRequest{Atomic: true, Inflight: inflight, RunAsync: true}, 20, 30, 10)
+			colliding := bt.items[1]
+			source, destination := createBalancePair(t, bt.b)
+			occupant := queuedTransaction(source.BalanceID, destination.BalanceID, 1, true)
+			occupant.Reference = colliding.Reference
+			occupant.SkipQueue = true
+			applied, err := bt.b.blnk.QueueTransaction(ctx, occupant)
+			require.NoError(t, err)
+
+			for delivery := 1; delivery <= 2; delivery++ {
+				require.NoError(t, bt.b.processQueuedAtomicBatch(ctx, bt.batch))
+				var count int
+				var status string
+				require.NoError(t, bt.db.QueryRowContext(ctx, `SELECT count(*), coalesce(min(status), '')
+					FROM blnk.transactions WHERE parent_transaction = $1`, colliding.ParentTransaction).Scan(&count, &status))
+				require.Equal(t, 1, count, "delivery %d must record this item's own outcome", delivery)
+				require.Equal(t, "REJECTED", status)
+				bt.assertRolledBack(t, fmt.Sprintf("delivery %d", delivery))
+				require.Equal(t, 2, bt.underBatch(t, "status = 'REJECTED'"), "the later item is also rejected")
+				hooks := bulkWebhooks(t, bt.inspector, bt.b.cnf.Queue.WebhookQueue, bt.id)
+				require.Len(t, hooks, 1)
+				require.Equal(t, "bulk_transaction.failed", hooks[0].Event)
+			}
+			prior, err := bt.b.blnk.GetDataSource().GetTransactionByRef(ctx, colliding.Reference)
+			require.NoError(t, err)
+			require.Equal(t, applied.TransactionID, prior.TransactionID)
+			require.Equal(t, "100", bt.balance(t, destination.BalanceID).Balance.String())
+		})
+	}
+}

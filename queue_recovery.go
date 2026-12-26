@@ -29,9 +29,8 @@ import (
 )
 
 const (
-	recoveryStatusRecovered        = "recovered"
-	recoveryStatusFailed           = "failed"
-	recoveryStatusAlreadyProcessed = "already_processed"
+	recoveryStatusRecovered = "recovered"
+	recoveryStatusFailed    = "failed"
 )
 
 type QueuedTransactionRecoveryProcessor struct {
@@ -231,6 +230,22 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 	}
 
 	if attempts > p.maxRecoveryAttempts {
+		// The original may have been booked after the stuck-row scan. Before
+		// failing an atomic batch, verify any existing execution outcome under
+		// the batch lock so a stale scan cannot roll back a completed payment.
+		if stuckTxn.Atomic && !batchFailed {
+			exists, err := p.blnk.datasource.TransactionExistsByRef(ctx, queueCopy.Reference)
+			if err != nil {
+				return err
+			}
+			if exists {
+				if _, err := p.blnk.finishQueuedReference(ctx, queueCopy, "exceeded max queued recovery attempts"); err != nil {
+					return err
+				}
+				p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusRecovered)
+				return nil
+			}
+		}
 		logrus.Warnf("Stuck transaction %s exceeded max recovery attempts (%d), rejecting", stuckTxn.TransactionID, p.maxRecoveryAttempts)
 		return p.rejectStuckTransaction(ctx, stuckTxn, "exceeded max queued recovery attempts")
 	}
@@ -258,11 +273,6 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 
 	result, err := p.tryRecordRecoveredTransaction(ctx, queueCopy)
 	if err != nil {
-		if isReferenceAlreadyUsedError(err) {
-			logrus.Infof("Stuck transaction %s already processed (reference %s already used)", stuckTxn.TransactionID, queueCopy.Reference)
-			p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusAlreadyProcessed)
-			return nil
-		}
 		// Same handling as the queue worker: the limit will not change on a
 		// retry, so reject instead of leaving the transaction QUEUED.
 		if errors.Is(err, model.ErrOverdraftLimitExceeded) {
@@ -296,9 +306,6 @@ func (p *QueuedTransactionRecoveryProcessor) rejectStuckTransaction(ctx context.
 	rejectionCopy := createQueueCopy(stuckTxn, stuckTxn.Reference)
 	_, err := p.blnk.RejectTransaction(ctx, rejectionCopy, reason)
 	if err != nil {
-		if isReferenceAlreadyUsedError(err) {
-			return nil
-		}
 		logrus.Errorf("failed to reject stuck transaction %s: %v; leaving QUEUED so recovery can retry", stuckTxn.TransactionID, err)
 		return err
 	}
@@ -327,10 +334,6 @@ func (p *QueuedTransactionRecoveryProcessor) updateRecoveryMetadata(ctx context.
 		logrus.Errorf("failed to update recovery metadata for transaction %s: %v", txn.TransactionID, err)
 		return
 	}
-}
-
-func isReferenceAlreadyUsedError(err error) bool {
-	return IsDuplicateReferenceError(err)
 }
 
 func isZeroPreciseAmount(txn *model.Transaction) bool {
