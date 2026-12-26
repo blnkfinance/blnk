@@ -71,7 +71,7 @@ func newCoreTestBlnk(t *testing.T) (*Blnk, database.IDataSource) {
 
 // fundedPair creates two USD balances and returns them. allowOverdraft on the
 // recorded transactions funds the source implicitly where needed.
-func newBalancePair(t *testing.T, ds database.IDataSource) (*model.Balance, *model.Balance) {
+func newBalancePair(t testing.TB, ds database.IDataSource) (*model.Balance, *model.Balance) {
 	t.Helper()
 	src, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: "general_ledger_id"})
 	require.NoError(t, err)

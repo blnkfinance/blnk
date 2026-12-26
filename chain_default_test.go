@@ -100,7 +100,7 @@ func newScratchChainBlnk(t testing.TB, hashChain config.HashChainConfig) (*Blnk,
 	return b, ds
 }
 
-func recordInflightTxn(t *testing.T, b *Blnk, src, dst string, amount float64) *model.Transaction {
+func recordInflightTxn(t testing.TB, b *Blnk, src, dst string, amount float64) *model.Transaction {
 	t.Helper()
 	draft := &model.Transaction{
 		TransactionID:  model.GenerateUUIDWithSuffix("txn"),

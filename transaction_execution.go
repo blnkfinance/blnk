@@ -823,7 +823,8 @@ func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *m
 	}
 
 	var outbox *model.LineageOutbox
-	if settlementStatus == StatusCommit || settlementStatus == StatusVoid {
+	transaction.SettlesHold = settlementStatus == StatusCommit || settlementStatus == StatusVoid
+	if transaction.SettlesHold {
 		outbox = l.prepareSettlementShadowOutbox(transaction, sourceBalance, destinationBalance, settlementStatus)
 	} else {
 		outbox = l.prepareTransactionOutbox(ctx, transaction, sourceBalance, destinationBalance)
