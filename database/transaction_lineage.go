@@ -18,6 +18,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
@@ -48,6 +49,7 @@ func (d Datasource) GetTransactionsByShadowFor(ctx context.Context, parentTransa
 		var transaction model.Transaction
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var scheduledFor sql.NullTime
 
 		err := rows.Scan(
 			&transaction.TransactionID,
@@ -62,7 +64,7 @@ func (d Datasource) GetTransactionsByShadowFor(ctx context.Context, parentTransa
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -70,6 +72,7 @@ func (d Datasource) GetTransactionsByShadowFor(ctx context.Context, parentTransa
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan shadow transaction", err)
 		}
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		if err := json.Unmarshal(metaDataJSON, &transaction.MetaData); err != nil {
 			span.RecordError(err)

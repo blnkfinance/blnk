@@ -18,6 +18,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -160,9 +161,11 @@ func (d Datasource) GetTransactionsByParent(ctx context.Context, parentID string
 		transaction := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parentTransaction,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -174,7 +177,7 @@ func (d Datasource) GetTransactionsByParent(ctx context.Context, parentID string
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -182,6 +185,8 @@ func (d Datasource) GetTransactionsByParent(ctx context.Context, parentID string
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+		transaction.ParentTransaction = nullableString(parentTransaction)
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		err = json.Unmarshal(metaDataJSON, &transaction.MetaData)
 		if err != nil {
