@@ -96,7 +96,9 @@ func TestBatcherTakesUpToMaxBatch(t *testing.T) {
 		}(i)
 	}
 	// One flush is held; the rest wait in pending.
-	require.Eventually(t, func() bool { return g.firstBatchLen() > 0 && g.flushCount() == 1 && pendingLen(b)+g.firstBatchLen() == n }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		return g.firstBatchLen() > 0 && g.flushCount() == 1 && pendingLen(b)+g.firstBatchLen() == n
+	}, time.Second, time.Millisecond)
 	close(g.gate)
 	wg.Wait()
 
