@@ -31,6 +31,18 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// UpdateQueuedRecoveryMetadata updates just the scanned queued original.
+// A parent link can group independent payments with separate retry budgets.
+func (d Datasource) UpdateQueuedRecoveryMetadata(ctx context.Context, id string, patch map[string]interface{}) error {
+	_, err := d.Conn.ExecContext(ctx, `
+		UPDATE blnk.transactions
+		SET meta_data = (CASE WHEN jsonb_typeof(meta_data) = 'object' THEN meta_data ELSE '{}'::jsonb END)
+			|| jsonb_build_object('recovery_attempts', $2::int, 'recovery_status', $3::text, 'recovery_last_attempt', $4::text)
+		WHERE transaction_id = $1 AND status IN ('QUEUED', 'SCHEDULED')
+	`, id, patch["recovery_attempts"], patch["recovery_status"], patch["recovery_last_attempt"])
+	return err
+}
+
 // inflightTimerGrace is how long past its due time a hold is left to the queue's own expiry or
 // auto-commit task before recovery settles it.
 const inflightTimerGrace = 2 * time.Minute

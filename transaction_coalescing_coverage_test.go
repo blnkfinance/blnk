@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"database/sql"
 	"math/big"
 	"testing"
 	"time"
@@ -415,6 +416,8 @@ func TestPrepareQueuedBatchTransaction_Coverage(t *testing.T) {
 	}
 
 	mkBlnk := func(ds *mocks.MockDataSource) *Blnk {
+		// The synthetic group IDs here do not have queued originals.
+		ds.On("GetTransaction", mock.Anything, mock.Anything).Return((*model.Transaction)(nil), sql.ErrNoRows).Maybe()
 		return &Blnk{
 			datasource: ds,
 			config:     &config.Configuration{},

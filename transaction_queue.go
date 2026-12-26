@@ -255,7 +255,7 @@ func cloneTransaction(t *model.Transaction) *model.Transaction {
 func cloneTransactions(txns []*model.Transaction) []*model.Transaction {
 	clones := make([]*model.Transaction, len(txns))
 	for i, t := range txns {
-		clones[i] = cloneTransaction(t)
+		clones[i] = t.Clone()
 	}
 	return clones
 }
@@ -684,6 +684,12 @@ func setTransactionMetadata(transaction *model.Transaction) {
 	// Initialize metadata if it doesn't exist
 	if transaction.MetaData == nil {
 		transaction.MetaData = make(map[string]interface{})
+	}
+
+	// A new payment starts with its own retry budget, even when its
+	// metadata was copied from an earlier payment (for example a refund).
+	for _, key := range queueRecoveryMetadataKeys {
+		delete(transaction.MetaData, key)
 	}
 
 	// These flags have no columns of their own. Coalescing and stuck-queue

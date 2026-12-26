@@ -25,6 +25,14 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 			defer cancel()
 			failure := errors.New(stage + " failure")
 			leader, sibling := postingTxn("leader", 30), postingTxn("sibling", 20)
+			if stage == "second insufficient funds" {
+				sibling.Amount, sibling.PreciseAmount = 80, big.NewInt(80)
+			}
+			for _, task := range []*model.Transaction{leader, sibling} {
+				accepted := postingTxn(task.ParentTransaction, task.PreciseAmount.Int64())
+				task.Reference = accepted.Reference + "_q"
+				ds.On("GetTransaction", mock.Anything, task.ParentTransaction).Return(accepted, nil).Maybe()
+			}
 			batch := []*model.Transaction{leader, sibling}
 			source, destination := postingBalance(leader.Source, 100), postingBalance(leader.Destination, 0)
 			balanceIDs := []string{leader.Source, leader.Destination}
@@ -84,8 +92,6 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 					return nil
 				}
 				ds.On("TransactionExistsByRef", mock.Anything, "already-used").Return(true, nil).Once()
-			case "second insufficient funds":
-				sibling.Amount, sibling.PreciseAmount = 80, big.NewInt(80)
 			case "cancelled hook":
 				hooks.pre = func(ctx context.Context, _ string) error {
 					cancel()
@@ -130,6 +136,8 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 	b, ds, server, hooks := newPostingFailureBlnk(t)
 	b.config.Transaction.EnableQueuedChecks = true
 	leader, sibling := postingTxn("leader", 30), postingTxn("sibling", 20)
+	original := postingTxn(leader.ParentTransaction, 30)
+	leader.Reference = original.Reference + "_q"
 	source, destination := postingBalance(leader.Source, 100), postingBalance(leader.Destination, 0)
 	source.QueuedDebitBalance, destination.QueuedCreditBalance = big.NewInt(50), big.NewInt(50)
 	ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
@@ -137,7 +145,7 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 	ds.On("GetBalanceByID", source.BalanceID, []string(nil), true).Return(source, nil).Once()
 	ds.On("GetBalanceByID", destination.BalanceID, []string(nil), true).Return(destination, nil).Once()
 	ds.On("GetExistingTransactionReferences", mock.Anything, []string{leader.Reference, sibling.Reference}).Return(map[string]struct{}{}, nil).Once()
-	ds.On("GetTransaction", mock.Anything, leader.ParentTransaction).Return(postingTxn(leader.ParentTransaction, 30), nil).Once()
+	ds.On("GetTransaction", mock.Anything, leader.ParentTransaction).Return(original, nil).Once()
 	failure := errors.New("second reservation unavailable")
 	ds.On("GetTransaction", mock.Anything, sibling.ParentTransaction).Run(func(mock.Arguments) {
 		assert.Equal(t, "70", source.Balance.String(), "the first leg was already prepared in memory")
@@ -158,6 +166,12 @@ func TestCoalescedCreditCanFundLaterDebitWithOneAtomicWrite(t *testing.T) {
 	first.Destination, second.Source = "middle", "middle"
 	first.Source, second.Destination = "source", "destination"
 	batch := []*model.Transaction{first, second}
+	for _, task := range batch {
+		accepted := postingTxn(task.ParentTransaction, task.PreciseAmount.Int64())
+		accepted.Source, accepted.Destination = task.Source, task.Destination
+		task.Reference = accepted.Reference + "_q"
+		ds.On("GetTransaction", mock.Anything, task.ParentTransaction).Return(accepted, nil).Once()
+	}
 	ids := collectQueuedCoalescingBalanceIDs(batch)
 	balances := map[string]*model.Balance{
 		"source": postingBalance("source", 100), "middle": postingBalance("middle", 0), "destination": postingBalance("destination", 0),

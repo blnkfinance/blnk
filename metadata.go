@@ -24,6 +24,9 @@ var ErrEntityNotFound = errors.New("entity not found")
 // patch must not change them. UpdateTransactionMetadata strips the same keys.
 var serverOwnedTransactionFlagKeys = []string{"allow_overdraft", "overdraft_limit", "inflight", "atomic"}
 
+// A client must not exhaust a payment's retry budget before its first attempt.
+var queueRecoveryMetadataKeys = []string{"recovery_attempts", "recovery_status", "recovery_last_attempt"}
+
 // engineOwnedTransactionMetadataKeys are written and read by the engine
 // itself: batch linkage, lineage shadows, queue routing, recovery and
 // rejection bookkeeping, the reconciliation trigger in SQL, and the fund
@@ -43,8 +46,10 @@ var engineOwnedTransactionMetadataKeys = []string{
 	LineageProviderKey,
 	LineageFundAllocation,
 	"queue_lane",
-	"recovery_attempts",
 	"blnk_rejection_reason",
+	"recovery_attempts",
+	"recovery_status",
+	"recovery_last_attempt",
 }
 
 // metadataUpdatedWebhookData flattens a resource snapshot into the webhook
@@ -327,6 +332,12 @@ func (l *Blnk) UpdateMetadata(ctx context.Context, entityID string, newMetadata 
 		// database merge strips the same keys.
 		patch := cloneMetadata(newMetadata)
 		for _, key := range serverOwnedTransactionFlagKeys {
+			delete(patch, key)
+		}
+		// Recovery uses this link to lock the correct batch and check
+		// for rejected siblings, even after Redis markers expire.
+		delete(patch, "QUEUED_PARENT_TRANSACTION")
+		for _, key := range queueRecoveryMetadataKeys {
 			delete(patch, key)
 		}
 

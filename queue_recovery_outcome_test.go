@@ -73,10 +73,12 @@ func TestQueueRecoveryDuplicateReferenceDoesNotReapplyPayment(t *testing.T) {
 		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", errors.New("reference has already been used"))
 	}
 	ds.On("UpdateTransactionMetadata", mock.Anything, parent.TransactionID, mock.MatchedBy(func(meta map[string]interface{}) bool {
-		return meta["recovery_status"] == recoveryStatusAlreadyProcessed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
+		_, overwritesNote := meta["customer_note"]
+		return meta["recovery_status"] == recoveryStatusAlreadyProcessed && meta["recovery_attempts"] == 1 && !overwritesNote
 	})).Return(nil).Once()
 	require.NoError(t, p.processStuckTransaction(context.Background(), parent))
 	require.Equal(t, 1, calls, "a duplicate result must not cause a second execution attempt")
+	require.Equal(t, "preserve", parent.MetaData["customer_note"])
 	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
 }

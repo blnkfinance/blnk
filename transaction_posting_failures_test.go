@@ -192,6 +192,7 @@ func TestQueuedReservationFailurePreventsPosting(t *testing.T) {
 			b.config.Transaction.EnableQueuedChecks = true
 			txn := postingTxn("queued", 30)
 			original := postingTxn(txn.ParentTransaction, 30)
+			txn.Reference = original.Reference + "_q"
 			source, destination := postingBalance(txn.Source, 100), postingBalance(txn.Destination, 0)
 			source.QueuedDebitBalance, destination.QueuedCreditBalance = big.NewInt(50), big.NewInt(50)
 			ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil).Once()
@@ -207,7 +208,7 @@ func TestQueuedReservationFailurePreventsPosting(t *testing.T) {
 					ds.On("QueuedTransactionHasChild", mock.Anything, original.TransactionID).Return(false, failure).Once()
 				case "already processed":
 					ds.On("QueuedTransactionHasChild", mock.Anything, original.TransactionID).Return(true, nil).Once()
-				default:
+				case "undersized debit":
 					ds.On("QueuedTransactionHasChild", mock.Anything, original.TransactionID).Return(false, nil).Once()
 				}
 			}
@@ -220,6 +221,7 @@ func TestQueuedReservationFailurePreventsPosting(t *testing.T) {
 				original.PreciseAmount = big.NewInt(-30)
 			case "undersized debit":
 				original.PreciseAmount = big.NewInt(60)
+				txn.Amount, txn.PreciseAmount = 60, big.NewInt(60)
 			}
 			result, err := b.ProcessQueuedTransaction(context.Background(), txn, false)
 			require.Error(t, err)
