@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 	"testing"
@@ -8,6 +9,40 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
+
+// Both scales round-trip through JSON and lib/pq as the decimal integers below.
+// Their nearest binary floats are respectively 28 units higher and 44 lower.
+func TestLargePrecisionUsesPersistedScale(t *testing.T) {
+	for _, units := range []int64{1_000_000_000_000_000_100, 1_000_000_000_000_000_300} {
+		scale := float64(units)
+		t.Run(fmt.Sprintf("posting/%d", units), func(t *testing.T) {
+			source, destination := &Balance{}, &Balance{}
+			txn := &Transaction{Amount: 1, Precision: scale, AllowOverdraft: true, OverdraftLimit: 1}
+			require.NoError(t, UpdateBalances(txn, source, destination))
+			require.Equal(t, big.NewInt(units), txn.PreciseAmount)
+			require.Equal(t, "1", txn.AmountString)
+			require.Equal(t, big.NewInt(-units), source.Balance)
+			require.Equal(t, big.NewInt(units), destination.Balance)
+		})
+		t.Run(fmt.Sprintf("monitor/%d", units), func(t *testing.T) {
+			require.Equal(t, big.NewInt(units), MonitorPreciseValue(1, scale))
+		})
+		t.Run(fmt.Sprintf("split/%d", units), func(t *testing.T) {
+			txn := &Transaction{
+				PreciseAmount: big.NewInt(units + 1), Precision: scale,
+				Destinations: []Distribution{
+					{Identifier: "fixed", Distribution: "1"},
+					{Identifier: "remainder", Distribution: "left"},
+				},
+			}
+			legs, err := txn.SplitTransactionPrecise(context.Background())
+			require.NoError(t, err)
+			require.Len(t, legs, 2)
+			require.Equal(t, big.NewInt(units), legs[0].PreciseAmount)
+			require.Equal(t, big.NewInt(1), legs[1].PreciseAmount)
+		})
+	}
+}
 
 func TestOverdraftLimitBeyondInt64PreservesExactBoundary(t *testing.T) {
 	for _, scale := range []float64{100, 1e18} {

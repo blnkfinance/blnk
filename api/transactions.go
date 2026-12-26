@@ -17,11 +17,14 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -500,6 +503,52 @@ func (a Api) FilterTransactions(c *gin.Context) {
 	}
 }
 
+// Zero requests the full remaining hold. Only an omitted or literal zero
+// amount can select that behavior, even when a partial amount rounds to zero.
+func (a Api) inflightAmount(ctx context.Context, db *sql.DB, id, action string, amount float64, precise *big.Int) (*big.Int, error) {
+	if precise != nil {
+		return precise, nil
+	}
+	if amount == 0 {
+		return new(big.Int), nil
+	}
+	txn := &model.Transaction{Amount: amount, TransactionID: id}
+	// A bulk parent can combine independent holds. Every worker receives
+	// the same minor-unit integer, so one leg cannot supply the scale for
+	// the others unless they agree. Include queued and nested split legs.
+	if action == blnk.InflightActionCommit && strings.HasPrefix(id, "bulk_") {
+		legs, err := a.blnk.GetInflightTransactionsByParentID(ctx, id, math.MaxInt32, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(legs) > 0 {
+			txn.Precision = legs[0].Precision
+			for _, leg := range legs[1:] {
+				if leg.Precision != txn.Precision {
+					return nil, apierror.APIError{
+						Code: apierror.ErrTxnInvalidAmount, Message: "partial commit spans different precisions. Specify precise_amount or commit each hold separately",
+					}
+				}
+			}
+		}
+	}
+	if txn.Precision == 0 {
+		scale, found, err := model.LookupTransactionPrecision(ctx, db, id)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, apierror.APIError{Code: apierror.ErrTxnNotFound, Message: "transaction precision not found"}
+		}
+		txn.Precision = scale
+	}
+	units := model.ApplyPrecision(txn)
+	if action == blnk.InflightActionCommit && units.Sign() == 0 {
+		return nil, apierror.APIError{Code: apierror.ErrTxnInvalidAmount, Message: "nonzero commit amount rounds to zero at the transaction precision"}
+	}
+	return units, nil
+}
+
 // UpdateInflightStatus updates the status of an inflight transaction based on the provided ID and status.
 // It processes the transaction in batches according to the specified status (commit or void).
 // If any errors occur during processing or if the status is unsupported, it responds with an appropriate error message.
@@ -534,7 +583,7 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 	// dry runs previously meant that field was silently ignored there,
 	// letting an over-limit amount preview as would_apply: true.
 	//
-	// This does mean a dry run now reaches ApplyPrecisionWithDBLookup, which
+	// This does mean a dry run now reaches LookupTransactionPrecision, which
 	// the branch used to sit ahead of because it writes into a package-level
 	// precision cache. That is a read-through cache of a value that never
 	// changes for a given transaction, so the entry a projection leaves is
@@ -554,14 +603,14 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 		return
 	}
 
-	amount := model.ApplyPrecisionWithDBLookup(&model.Transaction{Amount: req.Amount, TransactionID: id}, ds.Conn)
-
-	if req.PreciseAmount != nil {
-		if req.PreciseAmount.Sign() <= 0 {
-			respondCode(c, apierror.ErrTxnInvalidAmount, "precise_amount must be positive", nil)
-			return
-		}
-		amount = req.PreciseAmount
+	if req.PreciseAmount != nil && req.PreciseAmount.Sign() <= 0 {
+		respondCode(c, apierror.ErrTxnInvalidAmount, "precise_amount must be positive", nil)
+		return
+	}
+	amount, err := a.inflightAmount(c.Request.Context(), ds.Conn, id, status, req.Amount, req.PreciseAmount)
+	if err != nil {
+		respondError(c, err)
+		return
 	}
 
 	if req.DryRun {
@@ -759,8 +808,7 @@ func (a Api) RecoverQueuedTransactions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"recovered": recovered, "threshold": threshold.String()})
 }
 
-// respondBulkInflightPreview projects a bulk commit or void and writes the
-// result, without settling anything.
+// bulkInflightPreview projects a bulk commit or void without settling anything.
 //
 // Items are projected independently rather than cumulatively, because that
 // is how BulkInflightUpdate really runs them: across a worker pool with no
@@ -773,7 +821,7 @@ func (a Api) RecoverQueuedTransactions(c *gin.Context) {
 // than failing the whole request, mirroring BulkInflightUpdate, whose
 // per-item failures do not abort the rest of the batch. Only an
 // infrastructure error aborts.
-func (a Api) respondBulkInflightPreview(c *gin.Context, action string, items []blnk.BulkInflightItem) {
+func (a Api) bulkInflightPreview(ctx context.Context, action string, items []blnk.BulkInflightItem) model.BulkTransactionPreview {
 	preview := model.BulkTransactionPreview{
 		DryRun:     true,
 		WouldApply: true,
@@ -809,7 +857,7 @@ func (a Api) respondBulkInflightPreview(c *gin.Context, action string, items []b
 	}
 
 	for _, item := range items {
-		itemPreview, err := a.blnk.PreviewInflightAction(c.Request.Context(), item.TransactionID, action, item.Amount)
+		itemPreview, err := a.blnk.PreviewInflightAction(ctx, item.TransactionID, action, item.Amount)
 		if err != nil {
 			// The id could not be resolved at all (missing, or an
 			// infrastructure failure). Report it against the item rather than
@@ -828,7 +876,7 @@ func (a Api) respondBulkInflightPreview(c *gin.Context, action string, items []b
 	}
 
 	resolvePreviewRejectionCodes(preview.Results)
-	c.JSON(http.StatusOK, preview)
+	return preview
 }
 
 // uniqueStrings returns in, de-duplicated, preserving first-seen order.
@@ -904,7 +952,7 @@ func (a Api) BulkVoidInflight(c *gin.Context) {
 	// Ahead of both the queueing and the synchronous branch: a dry run must
 	// not release a hold on either path.
 	if req.DryRun {
-		a.respondBulkInflightPreview(c, blnk.InflightActionVoid, items)
+		c.JSON(http.StatusOK, a.bulkInflightPreview(c.Request.Context(), blnk.InflightActionVoid, items))
 		return
 	}
 
@@ -979,36 +1027,60 @@ func (a Api) BulkCommitInflight(c *gin.Context) {
 		return
 	}
 
-	items := make([]blnk.BulkInflightItem, len(req.Transactions))
+	// Keep invalid items away from both dispatch paths. Insert their errors
+	// back at their original positions to preserve response order.
+	items := make([]blnk.BulkInflightItem, 0, len(req.Transactions))
+	type rejectedCommit struct {
+		index   int
+		code    apierror.ErrorCode
+		message string
+	}
+	var rejected []rejectedCommit
 	for i, it := range req.Transactions {
-		// Match single-tx semantics: precise_amount wins; else apply precision
-		// via the same DB-lookup helper used by UpdateInflightStatus.
-		var amount *big.Int
-		if it.PreciseAmount != nil {
-			amount = it.PreciseAmount
-		} else {
-			amount = model.ApplyPrecisionWithDBLookup(&model.Transaction{Amount: it.Amount, TransactionID: it.TransactionID}, ds.Conn)
+		amount, err := a.inflightAmount(c.Request.Context(), ds.Conn, it.TransactionID, blnk.InflightActionCommit, it.Amount, it.PreciseAmount)
+		if err != nil {
+			var invalid apierror.APIError
+			if !errors.As(err, &invalid) || (invalid.Code != apierror.ErrTxnInvalidAmount && invalid.Code != apierror.ErrTxnNotFound) {
+				respondError(c, err)
+				return
+			}
+			rejected = append(rejected, rejectedCommit{index: i, code: invalid.Code, message: invalid.Message})
+			continue
 		}
-		items[i] = blnk.BulkInflightItem{TransactionID: it.TransactionID, Amount: amount}
+		items = append(items, blnk.BulkInflightItem{TransactionID: it.TransactionID, Amount: amount})
 	}
 
 	// Ahead of both the queueing and the synchronous branch: a dry run must
 	// not settle a hold on either path.
 	if req.DryRun {
-		a.respondBulkInflightPreview(c, blnk.InflightActionCommit, items)
+		preview := a.bulkInflightPreview(c.Request.Context(), blnk.InflightActionCommit, items)
+		for _, rejection := range rejected {
+			preview.WouldApply = false
+			preview.Results = slices.Insert(preview.Results, rejection.index, model.TransactionPreview{
+				DryRun: true, Operation: blnk.InflightActionCommit,
+				Rejection: &model.PreviewRejection{Code: string(rejection.code), Message: rejection.message},
+			})
+		}
+		c.JSON(http.StatusOK, preview)
 		return
 	}
 
+	var resp model2.BulkInflightResponse
 	if !req.SkipQueue {
-		c.JSON(http.StatusOK, a.queueBulkInflight(c.Request.Context(), blnk.InflightActionCommit, items))
-		return
+		resp = a.queueBulkInflight(c.Request.Context(), blnk.InflightActionCommit, items)
+	} else if len(items) > 0 {
+		outcomes, err := a.blnk.BulkInflightUpdate(c.Request.Context(), blnk.BulkInflightCommit, items, bulkInflightMaxWorkers)
+		if err != nil {
+			respondError(c, err, withDefault(apierror.ErrGenBadRequest))
+			return
+		}
+		resp, _ = toAPIResults(outcomes)
 	}
-
-	outcomes, err := a.blnk.BulkInflightUpdate(c.Request.Context(), blnk.BulkInflightCommit, items, bulkInflightMaxWorkers)
-	if err != nil {
-		respondError(c, err, withDefault(apierror.ErrGenBadRequest))
-		return
+	for _, rejection := range rejected {
+		resp.Failed++
+		resp.Results = slices.Insert(resp.Results, rejection.index, model2.BulkInflightResult{
+			TransactionID: req.Transactions[rejection.index].TransactionID, Status: "failed", Code: strings.TrimPrefix(string(rejection.code), "TXN_"), Message: rejection.message,
+		})
 	}
-	resp, _ := toAPIResults(outcomes)
 	c.JSON(http.StatusOK, resp)
 }
