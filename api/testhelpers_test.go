@@ -155,19 +155,6 @@ func createTestIdentity(t *testing.T, b *blnk.Blnk) *model.Identity {
 	return &identity
 }
 
-// backdateTransaction rewrites a transaction's created_at so recovery tests
-// can treat it as stuck without waiting out the real threshold. The
-// prevent_transaction_update trigger forbids this, so it is bypassed for this
-// session via session_replication_role (requires superuser, which the test
-// database user is).
-func backdateTransaction(t *testing.T, cnf *config.Configuration, transactionID string, age time.Duration) {
-	t.Helper()
-
-	ds, err := database.GetDBConnection(cnf)
-	require.NoError(t, err, "failed to get db connection")
-	backdateTransactionInDB(t, ds.Conn, transactionID, age)
-}
-
 func backdateTransactionInDB(t *testing.T, db *sql.DB, transactionID string, age time.Duration) {
 	t.Helper()
 

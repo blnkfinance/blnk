@@ -125,7 +125,7 @@ func (j *joinedIdentity) scanArgs() []interface{} {
 	}
 }
 
-// toModel converts the joined columns to a model.Identity. It returns nil when the 
+// toModel converts the joined columns to a model.Identity. It returns nil when the
 // balance has no identity.
 func (j *joinedIdentity) toModel() *model.Identity {
 	if !j.IdentityID.Valid {
@@ -245,15 +245,26 @@ func scanRow(row *sql.Row, include []string) (*model.Balance, error) {
 // - model.Balance: The created balance with its ID and timestamp populated.
 // - error: Returns an APIError in case of failures such as database conflicts or other issues.
 func (d Datasource) CreateBalance(balance model.Balance) (model.Balance, error) {
-	// Marshal metadata into JSON
-	metaDataJSON, err := json.Marshal(balance.MetaData)
-	if err != nil {
-		return model.Balance{}, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to marshal metadata", err)
-	}
-
 	// Generate a unique balance ID and set the creation timestamp
 	balance.BalanceID = model.GenerateUUIDWithSuffix("bln")
 	balance.CreatedAt = time.Now()
+
+	if err := insertBalance(context.Background(), d.Conn, &balance); err != nil {
+		return model.Balance{}, err
+	}
+	return balance, nil
+}
+
+// insertBalance inserts one balance row on its own or as part of a database
+// transaction.
+func insertBalance(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+}, balance *model.Balance) error {
+	// Marshal metadata into JSON
+	metaDataJSON, err := json.Marshal(balance.MetaData)
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to marshal metadata", err)
+	}
 
 	// Handle nullable fields
 	var identityID interface{} = balance.IdentityID
@@ -293,7 +304,7 @@ func (d Datasource) CreateBalance(balance model.Balance) (model.Balance, error) 
 	}
 
 	// Insert the balance into the database
-	_, err = d.Conn.ExecContext(context.Background(), `
+	_, err = exec.ExecContext(ctx, `
 		INSERT INTO blnk.balances (balance_id, balance, credit_balance, debit_balance, currency, ledger_id, identity_id, indicator, created_at, meta_data, track_fund_lineage, allocation_strategy)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`, balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.Currency, balance.LedgerID, identityID, indicator, balance.CreatedAt, &metaDataJSON, balance.TrackFundLineage, allocationStrategy)
@@ -304,21 +315,20 @@ func (d Datasource) CreateBalance(balance model.Balance) (model.Balance, error) 
 			switch pqErr.Code.Name() {
 			case "unique_violation":
 				if strings.Contains(pqErr.Message, "unique_indicator_currency") {
-					return model.Balance{}, apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Balance already exists for indicator '%s' and '%s'", balance.Indicator, balance.Currency), err)
+					return apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Balance already exists for indicator '%s' and '%s'", balance.Indicator, balance.Currency), err)
 				}
-				return model.Balance{}, apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Balance already exists: %s", balance.BalanceID), err)
+				return apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Balance already exists: %s", balance.BalanceID), err)
 			case "foreign_key_violation":
-				return model.Balance{}, apierror.NewAPIError(apierror.ErrBadRequest, "Invalid ledger ID", err)
+				return apierror.NewAPIError(apierror.ErrBadRequest, "Invalid ledger ID", err)
 			default:
-				return model.Balance{}, apierror.NewAPIError(apierror.ErrInternalServer, "Database error occurred", err)
+				return apierror.NewAPIError(apierror.ErrInternalServer, "Database error occurred", err)
 			}
 		}
 		// Return a generic error if the specific type couldn't be determined
-		return model.Balance{}, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to create balance", err)
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to create balance", err)
 	}
 
-	// Return the created balance
-	return balance, nil
+	return nil
 }
 
 // GetBalanceByID retrieves a balance by its ID from the database, along with optional related data such as identity or ledger, based on the `include` parameter.

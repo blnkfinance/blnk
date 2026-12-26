@@ -364,6 +364,13 @@ func (d Datasource) RecordTransactionsWithBalancesAndOutboxes(ctx context.Contex
 // RecordTransactionsWithBalanceSetAndOutboxes atomically records multiple transactions, updates
 // all changed balances, and inserts any lineage outbox entries in the same database transaction.
 func (d Datasource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Context, txns []*model.Transaction, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
+	return d.RecordTransactionsWithNewBalances(ctx, txns, nil, balances, outboxes)
+}
+
+// RecordTransactionsWithNewBalances is RecordTransactionsWithBalanceSetAndOutboxes
+// that first inserts newBalances in the same database transaction. Each of them
+// must also be in balances. ErrConflict means one of them already exists.
+func (d Datasource) RecordTransactionsWithNewBalances(ctx context.Context, txns []*model.Transaction, newBalances, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "RecordTransactionsWithBalancesAndOutboxes")
 	defer span.End()
 
@@ -376,6 +383,13 @@ func (d Datasource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Cont
 	defer func(tx *sql.Tx) {
 		_ = tx.Rollback()
 	}(tx)
+
+	for _, balance := range newBalances {
+		if err := insertBalance(ctx, tx, balance); err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+	}
 
 	if err := updateBalanceSet(ctx, tx, balances); err != nil {
 		span.RecordError(err)

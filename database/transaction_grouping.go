@@ -18,6 +18,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -71,9 +72,11 @@ func (d Datasource) GetTransactionsPaginated(ctx context.Context, _ string, batc
 		transaction := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parentTransaction,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -85,7 +88,7 @@ func (d Datasource) GetTransactionsPaginated(ctx context.Context, _ string, batc
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -93,6 +96,8 @@ func (d Datasource) GetTransactionsPaginated(ctx context.Context, _ string, batc
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+		transaction.ParentTransaction = nullableString(parentTransaction)
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		err = json.Unmarshal(metaDataJSON, &transaction.MetaData)
 		if err != nil {
@@ -181,10 +186,12 @@ func (d Datasource) GroupTransactions(ctx context.Context, groupCriteria string,
 		transaction := &model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
 			&groupKey,
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parentTransaction,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -196,7 +203,7 @@ func (d Datasource) GroupTransactions(ctx context.Context, groupCriteria string,
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -204,6 +211,8 @@ func (d Datasource) GroupTransactions(ctx context.Context, groupCriteria string,
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+		transaction.ParentTransaction = nullableString(parentTransaction)
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		if err := json.Unmarshal(metaDataJSON, &transaction.MetaData); err != nil {
 			span.RecordError(err)
@@ -239,86 +248,22 @@ func (d Datasource) GroupTransactions(ctx context.Context, groupCriteria string,
 
 func groupedTransactionsQuery(groupCriteria string) (string, bool) {
 	switch groupCriteria {
-	case "transaction_id":
-		return `
-        SELECT transaction_id::text AS group_key, transaction_id, parent_transaction, source, reference,
+	case "transaction_id", "parent_transaction", "source", "reference", "currency", "destination", "status", "created_at":
+		// Paginate by group key so a multi-row group is never split across pages.
+		return fmt.Sprintf(`
+        SELECT %[1]s::text AS group_key, transaction_id, parent_transaction, source, reference,
                amount, precise_amount, precision, currency, destination,
                description, status, created_at, meta_data, scheduled_for, hash, effective_date
         FROM blnk.transactions
-        WHERE transaction_id::text IS NOT NULL AND transaction_id::text != ''
-        ORDER BY transaction_id::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "parent_transaction":
-		return `
-        SELECT parent_transaction::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE parent_transaction::text IS NOT NULL AND parent_transaction::text != ''
-        ORDER BY parent_transaction::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "source":
-		return `
-        SELECT source::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE source::text IS NOT NULL AND source::text != ''
-        ORDER BY source::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "reference":
-		return `
-        SELECT reference::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE reference::text IS NOT NULL AND reference::text != ''
-        ORDER BY reference::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "currency":
-		return `
-        SELECT currency::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE currency::text IS NOT NULL AND currency::text != ''
-        ORDER BY currency::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "destination":
-		return `
-        SELECT destination::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE destination::text IS NOT NULL AND destination::text != ''
-        ORDER BY destination::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "status":
-		return `
-        SELECT status::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE status::text IS NOT NULL AND status::text != ''
-        ORDER BY status::text
-        LIMIT $1 OFFSET $2
-    `, true
-	case "created_at":
-		return `
-        SELECT created_at::text AS group_key, transaction_id, parent_transaction, source, reference,
-               amount, precise_amount, precision, currency, destination,
-               description, status, created_at, meta_data, scheduled_for, hash, effective_date
-        FROM blnk.transactions
-        WHERE created_at::text IS NOT NULL AND created_at::text != ''
-        ORDER BY created_at::text
-        LIMIT $1 OFFSET $2
-    `, true
+        WHERE %[1]s::text IN (
+            SELECT DISTINCT %[1]s::text
+            FROM blnk.transactions
+            WHERE %[1]s::text IS NOT NULL AND %[1]s::text != ''
+            ORDER BY %[1]s::text
+            LIMIT $1 OFFSET $2
+        )
+        ORDER BY %[1]s::text, created_at, transaction_id
+    `, groupCriteria), true
 	default:
 		return "", false
 	}
@@ -405,9 +350,11 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 		transaction := model.Transaction{}
 		var metaDataJSON []byte
 		var preciseAmountStr string
+		var parentTransaction sql.NullString
+		var scheduledFor sql.NullTime
 		err = rows.Scan(
 			&transaction.TransactionID,
-			&transaction.ParentTransaction,
+			&parentTransaction,
 			&transaction.Source,
 			&transaction.Reference,
 			&transaction.Amount,
@@ -419,7 +366,7 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 			&transaction.Status,
 			&transaction.CreatedAt,
 			&metaDataJSON,
-			&transaction.ScheduledFor,
+			&scheduledFor,
 			&transaction.Hash,
 			&transaction.EffectiveDate,
 		)
@@ -427,6 +374,8 @@ func (d Datasource) GetInflightTransactionsByParentID(ctx context.Context, paren
 			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
+		transaction.ParentTransaction = nullableString(parentTransaction)
+		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		err = json.Unmarshal(metaDataJSON, &transaction.MetaData)
 		if err != nil {
