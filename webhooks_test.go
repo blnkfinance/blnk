@@ -17,6 +17,9 @@ limitations under the License.
 package blnk
 
 import (
+	"context"
+	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -25,8 +28,11 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/blnkfinance/blnk/config"
+	"github.com/blnkfinance/blnk/model"
+	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // MockConfigFetcher is a mock for the config fetching
@@ -263,4 +269,36 @@ func TestProcessWebhookWithReusedClient(t *testing.T) {
 	clientMutex.Lock()
 	assert.Same(t, clientUsed, blnk.httpClient, "Should use the same HTTP client instance")
 	clientMutex.Unlock()
+}
+
+func TestProcessWebhook_KeepsLargeAmountsExact(t *testing.T) {
+	server, received := newWebhookReceiver(http.StatusOK)
+	defer server.Close()
+	if previous := config.ConfigStore.Load(); previous != nil {
+		t.Cleanup(func() { config.ConfigStore.Store(previous) })
+	}
+	_, queue := storeWebhookTestConfig(server.URL, "secret", nil)
+	b := &Blnk{httpClient: server.Client()}
+
+	// Above 2^53 a float64 can't hold every integer.
+	amount := big.NewInt(1234567890123456789)
+	payload, err := json.Marshal(NewWebhook{
+		Event:   "transaction.applied",
+		Payload: &model.Transaction{TransactionID: "txn_1", PreciseAmount: amount},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, b.ProcessWebhook(context.Background(), asynq.NewTask(queue, payload)))
+	deliveries := received()
+	require.Len(t, deliveries, 1)
+	assert.Contains(t, string(deliveries[0].body), `"precise_amount":1234567890123456789`)
+}
+
+func TestMetadataUpdatedWebhookData_KeepsLargeBalancesExact(t *testing.T) {
+	amount := big.NewInt(1234567890123456789)
+	data, err := metadataUpdatedWebhookData(&model.Balance{BalanceID: "bln_1", Balance: amount})
+	require.NoError(t, err)
+	body, err := json.Marshal(data)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"balance":1234567890123456789`)
 }
