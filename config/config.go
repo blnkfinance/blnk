@@ -17,8 +17,11 @@ limitations under the License.
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -224,15 +227,18 @@ type ReconciliationConfig struct {
 }
 
 type QueueConfig struct {
-	TransactionQueue                string        `json:"transaction_queue"                  envconfig:"BLNK_QUEUE_TRANSACTION"`
-	WebhookQueue                    string        `json:"webhook_queue"                      envconfig:"BLNK_QUEUE_WEBHOOK"`
-	IndexQueue                      string        `json:"index_queue"                        envconfig:"BLNK_QUEUE_INDEX"`
-	InflightExpiryQueue             string        `json:"inflight_expiry_queue"              envconfig:"BLNK_QUEUE_INFLIGHT_EXPIRY"`
-	InflightCommitQueue             string        `json:"inflight_commit_queue"              envconfig:"BLNK_QUEUE_INFLIGHT_COMMIT"`
-	NumberOfQueues                  int           `json:"number_of_queues"                   envconfig:"BLNK_QUEUE_NUMBER_OF_QUEUES"`
-	EnableHotLane                   bool          `json:"enable_hot_lane"                    envconfig:"BLNK_QUEUE_ENABLE_HOT_LANE"`
-	HotQueueName                    string        `json:"hot_queue_name"                     envconfig:"BLNK_QUEUE_HOT_QUEUE_NAME"`
-	HotQueueConcurrency             int           `json:"hot_queue_concurrency"              envconfig:"BLNK_QUEUE_HOT_QUEUE_CONCURRENCY"`
+	TransactionQueue    string `json:"transaction_queue"                  envconfig:"BLNK_QUEUE_TRANSACTION"`
+	WebhookQueue        string `json:"webhook_queue"                      envconfig:"BLNK_QUEUE_WEBHOOK"`
+	IndexQueue          string `json:"index_queue"                        envconfig:"BLNK_QUEUE_INDEX"`
+	InflightExpiryQueue string `json:"inflight_expiry_queue"              envconfig:"BLNK_QUEUE_INFLIGHT_EXPIRY"`
+	InflightCommitQueue string `json:"inflight_commit_queue"              envconfig:"BLNK_QUEUE_INFLIGHT_COMMIT"`
+	NumberOfQueues      int    `json:"number_of_queues"                   envconfig:"BLNK_QUEUE_NUMBER_OF_QUEUES"`
+	EnableHotLane       bool   `json:"enable_hot_lane"                    envconfig:"BLNK_QUEUE_ENABLE_HOT_LANE"`
+	HotQueueName        string `json:"hot_queue_name"                     envconfig:"BLNK_QUEUE_HOT_QUEUE_NAME"`
+	HotQueueConcurrency int    `json:"hot_queue_concurrency"              envconfig:"BLNK_QUEUE_HOT_QUEUE_CONCURRENCY"`
+	// HotPairTTL controls how long a contended pair stays on the hot lane.
+	// JSON integers count seconds. JSON strings and environment overrides
+	// accept Go durations such as "500ms" or "5m".
 	HotPairTTL                      time.Duration `json:"hot_pair_ttl"                       envconfig:"BLNK_QUEUE_HOT_PAIR_TTL"`
 	HotPairLockContentionThreshold  int           `json:"hot_pair_lock_contention_threshold" envconfig:"BLNK_QUEUE_HOT_PAIR_LOCK_CONTENTION_THRESHOLD"`
 	RejectLockContentionImmediately bool          `json:"reject_lock_contention_immediately" envconfig:"BLNK_QUEUE_REJECT_LOCK_CONTENTION_IMMEDIATELY"`
@@ -245,6 +251,74 @@ type QueueConfig struct {
 	BackpressureMemoryPercent       float64       `json:"backpressure_memory_percent"        envconfig:"BLNK_QUEUE_BACKPRESSURE_MEMORY_PERCENT"`
 	BackpressureMaxPendingTasks     int           `json:"backpressure_max_pending_tasks"     envconfig:"BLNK_QUEUE_BACKPRESSURE_MAX_PENDING_TASKS"`
 	BackpressureCheckInterval       time.Duration `json:"backpressure_check_interval"        envconfig:"BLNK_QUEUE_BACKPRESSURE_CHECK_INTERVAL"`
+}
+
+const (
+	maxHotPairTTLSeconds = int64(math.MaxInt64 / time.Second)
+	minHotPairTTLSeconds = int64(math.MinInt64 / time.Second)
+)
+
+// MarshalJSON writes whole seconds as integers and preserves fractional seconds
+// using Go duration strings.
+func (q QueueConfig) MarshalJSON() ([]byte, error) {
+	type queueConfigAlias QueueConfig
+	var ttl any = int64(q.HotPairTTL / time.Second)
+	if q.HotPairTTL%time.Second != 0 {
+		ttl = q.HotPairTTL.String()
+	}
+	return json.Marshal(&struct {
+		queueConfigAlias
+		HotPairTTL any `json:"hot_pair_ttl"`
+	}{
+		queueConfigAlias: queueConfigAlias(q),
+		HotPairTTL:       ttl,
+	})
+}
+
+// UnmarshalJSON converts hot_pair_ttl at the JSON boundary so environment
+// overrides and programmatic durations never get scaled a second time.
+func (q *QueueConfig) UnmarshalJSON(data []byte) error {
+	if q == nil {
+		return errors.New("QueueConfig: UnmarshalJSON on nil pointer")
+	}
+	type queueConfigAlias QueueConfig
+	aux := struct {
+		*queueConfigAlias
+		HotPairTTL json.RawMessage `json:"hot_pair_ttl"`
+	}{
+		queueConfigAlias: (*queueConfigAlias)(q),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+
+	rawTTL := bytes.TrimSpace(aux.HotPairTTL)
+	if len(rawTTL) == 0 || bytes.Equal(rawTTL, []byte("null")) {
+		return nil
+	}
+
+	if rawTTL[0] == '"' {
+		var s string
+		if err := json.Unmarshal(rawTTL, &s); err != nil {
+			return fmt.Errorf("invalid queue.hot_pair_ttl: %w", err)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid queue.hot_pair_ttl %q: %w", s, err)
+		}
+		q.HotPairTTL = d
+		return nil
+	}
+
+	var seconds int64
+	if err := json.Unmarshal(rawTTL, &seconds); err != nil {
+		return fmt.Errorf("invalid queue.hot_pair_ttl %s: %w", string(rawTTL), err)
+	}
+	if seconds > maxHotPairTTLSeconds || seconds < minHotPairTTLSeconds {
+		return fmt.Errorf("queue.hot_pair_ttl %d seconds overflows time.Duration", seconds)
+	}
+	q.HotPairTTL = time.Duration(seconds) * time.Second
+	return nil
 }
 
 type Configuration struct {
@@ -301,39 +375,61 @@ func newConfigurationWithDefaults() Configuration {
 	// Coalescing is on by default. It is seeded here, before the file and the
 	// environment are read, so an explicit false from either is honoured.
 	cnf.Transaction.EnableCoalescing = defaultTransaction.EnableCoalescing
+	// Queue backpressure is on by default and seeded here so an explicit false
+	// from either the file or the environment is honoured.
+	cnf.Queue.EnableBackpressure = defaultQueue.EnableBackpressure
 	return cnf
+}
+
+// These settings accept integer seconds and legacy nanosecond values of at
+// least one second. Only positive values below one billion need conversion.
+func durationSeconds(d time.Duration) time.Duration {
+	if d > 0 && d < time.Second {
+		return d * time.Second
+	}
+	return d
+}
+
+func (txn *TransactionConfig) normalizeTimeouts() {
+	txn.LockDuration = durationSeconds(txn.LockDuration)
+	txn.LockWaitTimeout = durationSeconds(txn.LockWaitTimeout)
+	txn.AtomicRollbackTimeout = durationSeconds(txn.AtomicRollbackTimeout)
 }
 
 func loadConfigFromFile(file string) error {
 	cnf := newConfigurationWithDefaults()
-	_, err := os.Stat(file)
+	f, err := os.Open(file)
 	if err == nil {
-		f, err := os.Open(file)
-		if err != nil {
-			return err
-		}
-		err = json.NewDecoder(f).Decode(&cnf)
-		if err != nil {
+		defer func() { _ = f.Close() }()
+
+		if err := json.NewDecoder(f).Decode(&cnf); err != nil {
 			return err
 		}
 
+		// Convert file values before envconfig parses duration strings. In
+		// particular, a 500ms environment override must stay 500ms.
+		cnf.DataSource.ConnMaxLifetime = durationSeconds(cnf.DataSource.ConnMaxLifetime)
+		cnf.DataSource.ConnMaxIdleTime = durationSeconds(cnf.DataSource.ConnMaxIdleTime)
+		cnf.Transaction.HashChain.PollInterval = durationSeconds(cnf.Transaction.HashChain.PollInterval)
+		cnf.Transaction.HashChain.TrailingDelay = durationSeconds(cnf.Transaction.HashChain.TrailingDelay)
+		cnf.Transaction.normalizeTimeouts()
 	} else if errors.Is(err, os.ErrNotExist) {
 		logrus.Info("config json not passed, will use env variables")
-	}
-
-	// override config from environment variables
-	err = envconfig.Process("blnk", &cnf)
-	if err != nil {
+	} else {
 		return err
 	}
 
-	err = cnf.validateAndAddDefaults()
-	if err != nil {
+	// override config from environment variables
+	if err := envconfig.Process("blnk", &cnf); err != nil {
+		return err
+	}
+
+	if err := cnf.validateResolvedConfig(); err != nil {
 		return err
 	}
 
 	ConfigStore.Store(&cnf)
-	return err
+	return nil
 }
 
 func InitConfig(configFile string) error {
@@ -351,6 +447,12 @@ func Fetch() (*Configuration, error) {
 }
 
 func (cnf *Configuration) validateAndAddDefaults() error {
+	// Direct callers have historically supplied transaction timeouts in seconds.
+	cnf.Transaction.normalizeTimeouts()
+	return cnf.validateResolvedConfig()
+}
+
+func (cnf *Configuration) validateResolvedConfig() error {
 	if err := cnf.validateRequiredFields(); err != nil {
 		return err
 	}
@@ -492,16 +594,9 @@ func (cnf *Configuration) setTransactionDefaults() {
 	}
 	if cnf.Transaction.LockDuration == 0 {
 		cnf.Transaction.LockDuration = defaultTransaction.LockDuration
-	} else if cnf.Transaction.LockDuration > 0 && cnf.Transaction.LockDuration < time.Second {
-		cnf.Transaction.LockDuration = cnf.Transaction.LockDuration * time.Second
 	}
 	if cnf.Transaction.LockWaitTimeout == 0 {
 		cnf.Transaction.LockWaitTimeout = defaultTransaction.LockWaitTimeout
-	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second {
-		cnf.Transaction.LockWaitTimeout = cnf.Transaction.LockWaitTimeout * time.Second
-	}
-	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second {
-		cnf.Transaction.AtomicRollbackTimeout = cnf.Transaction.AtomicRollbackTimeout * time.Second
 	}
 	if cnf.Transaction.IndexQueuePrefix == "" {
 		cnf.Transaction.IndexQueuePrefix = defaultTransaction.IndexQueuePrefix
@@ -559,10 +654,8 @@ func (cnf *Configuration) setQueueDefaults() {
 	if cnf.Queue.HotQueueConcurrency == 0 {
 		cnf.Queue.HotQueueConcurrency = defaultQueue.HotQueueConcurrency
 	}
-	if cnf.Queue.HotPairTTL == 0 {
+	if cnf.Queue.HotPairTTL <= 0 {
 		cnf.Queue.HotPairTTL = defaultQueue.HotPairTTL
-	} else {
-		cnf.Queue.HotPairTTL = cnf.Queue.HotPairTTL * time.Second
 	}
 	if cnf.Queue.HotPairLockContentionThreshold == 0 {
 		cnf.Queue.HotPairLockContentionThreshold = defaultQueue.HotPairLockContentionThreshold

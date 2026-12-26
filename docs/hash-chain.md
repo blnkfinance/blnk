@@ -33,7 +33,7 @@ This replays the chain from the start and exits non-zero on the first broken lin
 | `batch_size` | `BLNK_TRANSACTION_HASHCHAIN_BATCH_SIZE` | `1000` |
 | `trailing_delay` | `BLNK_TRANSACTION_HASHCHAIN_TRAILING_DELAY` | `30s` |
 
-The trailing delay keeps the worker away from rows that were just written. Durations in the JSON file are nanoseconds, as for other Blnk settings.
+The trailing delay keeps the worker away from rows that were just written. In `blnk.json`, set `poll_interval` and `trailing_delay` in whole seconds. For compatibility, values of `1000000000` and above still count as nanoseconds. Environment variables accept Go durations such as `5s` or `500ms`.
 
 To turn the chain off:
 
