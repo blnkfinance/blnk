@@ -39,24 +39,110 @@ func TestDryRunSplitHonorsExecutionOrderAndPreservesInput(t *testing.T) {
 			txn := dryRunTxn("split", "source", "", 100, "")
 			txn.SkipQueue = cumulative
 			txn.Destinations = []model.Distribution{{Identifier: "first", Distribution: "60%"}, {Identifier: "second", Distribution: "40%"}}
+			if cumulative {
+				ds.On("GetExistingTransactionReferences", mock.Anything, []string{txn.Reference + "-1", txn.Reference + "-2"}).Return(nil, nil).Once()
+			}
 			before := txn.Clone()
 			preview, err := b.PreviewTransaction(context.Background(), txn)
 			require.NoError(t, err)
 			assert.Equal(t, before, txn, "splitting a preview must not write leg ids into caller distributions")
 			assert.Equal(t, !cumulative, preview.WouldApply)
-			assert.Equal(t, "10", dryRunProjected(t, preview, "source").ResultingBalance)
-			assert.Equal(t, "60", dryRunProjected(t, preview, "first").ResultingBalance)
 			if cumulative {
-				require.Len(t, preview.Legs, 1)
+				assert.Empty(t, preview.Legs)
+				assert.Equal(t, "70", dryRunProjected(t, preview, "source").ResultingBalance)
+				assert.Equal(t, "0", dryRunProjected(t, preview, "first").ResultingBalance)
 				assert.Equal(t, "0", dryRunProjected(t, preview, "second").ResultingBalance)
 				require.NotNil(t, preview.Rejection)
 				assert.Equal(t, "insufficient_funds", preview.Rejection.Reason)
 			} else {
 				require.Len(t, preview.Legs, 2)
+				assert.Equal(t, "10", dryRunProjected(t, preview, "source").ResultingBalance)
+				assert.Equal(t, "60", dryRunProjected(t, preview, "first").ResultingBalance)
 				assert.Equal(t, "40", dryRunProjected(t, preview, "second").ResultingBalance)
 			}
 		})
 	}
+}
+
+func TestDryRunFailedBulkSplitPreservesPriorItem(t *testing.T) {
+	for _, inflight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inflight=%t", inflight), func(t *testing.T) {
+			b, ds := newDryRunFailureBlnk(t)
+			first := dryRunTxn("first", "source", "a", 30, "")
+			split := dryRunTxn("split", "source", "", 100, "")
+			split.Destinations = []model.Distribution{{Identifier: "a", Distribution: "60%"}, {Identifier: "b", Distribution: "40%"}}
+			ds.On("TransactionExistsByRef", mock.Anything, first.Reference).Return(false, nil).Once()
+			ds.On("TransactionExistsByRef", mock.Anything, split.Reference).Return(false, nil).Once()
+			ds.On("GetExistingTransactionReferences", mock.Anything, []string{split.Reference + "-1", split.Reference + "-2"}).Return(nil, nil).Once()
+			ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Once()
+			for _, id := range []string{"a", "b"} {
+				ds.On("GetBalanceByIDLite", id).Return(dryRunBalance(id, 0, 0, 0), nil).Once()
+			}
+			batch, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{
+				SkipQueue: true, Inflight: inflight, Transactions: []*model.Transaction{first, split},
+			})
+			require.NoError(t, err)
+			require.False(t, batch.WouldApply)
+			require.Len(t, batch.Results, 2)
+			require.True(t, batch.Results[0].WouldApply)
+			require.False(t, batch.Results[1].WouldApply)
+			require.Empty(t, batch.Results[1].Legs)
+			require.NotNil(t, batch.Results[1].Rejection)
+			assert.Equal(t, "insufficient_funds", batch.Results[1].Rejection.Reason)
+			combined := &model.TransactionPreview{Balances: batch.Balances}
+			source, dest := dryRunProjected(t, combined, "source"), dryRunProjected(t, combined, "a")
+			assert.Equal(t, "70", source.ResultingAvailable)
+			if inflight {
+				assert.Equal(t, "30", source.ResultingInflightDebitBalance)
+				assert.Equal(t, "30", dest.ResultingInflightCreditBalance)
+			} else {
+				assert.Equal(t, "70", source.ResultingBalance)
+				assert.Equal(t, "30", dest.ResultingBalance)
+			}
+		})
+	}
+}
+
+func TestDryRunDirectSplitRejectsOccupiedLegReference(t *testing.T) {
+	b, ds := newDryRunFailureBlnk(t)
+	txn := dryRunTxn("split", "source", "", 100, "")
+	txn.SkipQueue = true
+	txn.Destinations = []model.Distribution{{Identifier: "a", Distribution: "60%"}, {Identifier: "b", Distribution: "40%"}}
+	refs := []string{txn.Reference + "-1", txn.Reference + "-2"}
+	ds.On("GetExistingTransactionReferences", mock.Anything, refs).Return(map[string]struct{}{refs[1]: {}}, nil).Once()
+	preview, err := b.PreviewTransaction(context.Background(), txn)
+	require.NoError(t, err)
+	require.False(t, preview.WouldApply)
+	require.Empty(t, preview.Legs)
+	require.NotNil(t, preview.Rejection)
+	assert.Contains(t, preview.Rejection.Message, refs[1])
+	assert.Empty(t, preview.Balances)
+}
+
+func TestDryRunBulkChecksReferencesOfSuccessfulSplit(t *testing.T) {
+	b, ds := newDryRunFailureBlnk(t)
+	split := dryRunTxn("split", "source", "", 50, "")
+	split.Destinations = []model.Distribution{{Identifier: "a", Distribution: "60%"}, {Identifier: "b", Distribution: "40%"}}
+	second := dryRunTxn("second", "source", "c", 20, "")
+	second.Reference = split.Reference + "-2"
+	ds.On("TransactionExistsByRef", mock.Anything, split.Reference).Return(false, nil).Once()
+	ds.On("GetExistingTransactionReferences", mock.Anything, []string{split.Reference + "-1", second.Reference}).Return(nil, nil).Once()
+	ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 100, 0, 0), nil).Once()
+	for _, id := range []string{"a", "b"} {
+		ds.On("GetBalanceByIDLite", id).Return(dryRunBalance(id, 0, 0, 0), nil).Once()
+	}
+	batch, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{
+		SkipQueue: true, Transactions: []*model.Transaction{split, second},
+	})
+	require.NoError(t, err)
+	require.False(t, batch.WouldApply)
+	require.Len(t, batch.Results, 2)
+	require.True(t, batch.Results[0].WouldApply)
+	require.Len(t, batch.Results[0].Legs, 2)
+	require.False(t, batch.Results[1].WouldApply)
+	require.NotNil(t, batch.Results[1].Rejection)
+	assert.Contains(t, batch.Results[1].Rejection.Message, second.Reference)
+	assert.Equal(t, "50", dryRunProjected(t, &model.TransactionPreview{Balances: batch.Balances}, "source").ResultingBalance)
 }
 
 func TestDryRunSynchronousTinySplitDiscardsZeroLegs(t *testing.T) {
@@ -70,6 +156,7 @@ func TestDryRunSynchronousTinySplitDiscardsZeroLegs(t *testing.T) {
 			txn := dryRunTxn("tiny", "source", "", 2, "")
 			txn.SkipQueue = true
 			txn.Destinations = []model.Distribution{{Identifier: "a", Distribution: "33%"}, {Identifier: "b", Distribution: "33%"}, {Identifier: "c", Distribution: "34%"}}
+			ds.On("GetExistingTransactionReferences", mock.Anything, []string{txn.Reference + "-1", txn.Reference + "-2", txn.Reference + "-3"}).Return(nil, nil).Once()
 			var preview *model.TransactionPreview
 			if bulk {
 				ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil)
@@ -103,6 +190,7 @@ func TestDryRunZeroSplitLegStillResolvesItsBalance(t *testing.T) {
 		txn.Destinations = []model.Distribution{{Identifier: "missing", Distribution: "0%"}, {Identifier: "recipient", Distribution: "100%"}}
 		ds.On("GetBalanceByIDLite", "source").Return(dryRunBalance("source", 10, 0, 0), nil)
 		ds.On("GetBalanceByIDLite", "missing").Return((*model.Balance)(nil), sql.ErrNoRows)
+		ds.On("GetExistingTransactionReferences", mock.Anything, []string{txn.Reference + "-1", txn.Reference + "-2"}).Return(nil, nil).Once()
 		if bulk {
 			ds.On("TransactionExistsByRef", mock.Anything, txn.Reference).Return(false, nil)
 			preview, err := b.PreviewBulkTransactions(context.Background(), &model.BulkTransactionRequest{SkipQueue: true, Transactions: []*model.Transaction{txn}})
@@ -430,6 +518,7 @@ func TestDryRunSourceSplitConservesRecipientCredit(t *testing.T) {
 	txn := dryRunTxn("sources", "", "destination", 100, "")
 	txn.SkipQueue = true
 	txn.Sources = []model.Distribution{{Identifier: "a", Distribution: "30%"}, {Identifier: "b", Distribution: "70%"}}
+	ds.On("GetExistingTransactionReferences", mock.Anything, []string{txn.Reference + "-1", txn.Reference + "-2"}).Return(nil, nil).Once()
 	before := txn.Clone()
 	preview, err := b.PreviewTransaction(context.Background(), txn)
 	require.NoError(t, err)

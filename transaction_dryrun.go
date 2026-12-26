@@ -57,7 +57,15 @@ func (l *Blnk) PreviewTransaction(ctx context.Context, transaction *model.Transa
 	projected.PreciseAmount = model.ApplyPrecision(projected)
 
 	if len(projected.Sources) > 0 || len(projected.Destinations) > 0 {
-		return l.previewSplitTransaction(ctx, projected)
+		working := newPreviewBalanceSet(l)
+		preview, err := l.previewSplitTransaction(ctx, projected, working, nil)
+		if err != nil {
+			return nil, err
+		}
+		if projected.SkipQueue {
+			preview.Balances = working.projections()
+		}
+		return preview, nil
 	}
 
 	preview, err := l.previewSingleTransaction(ctx, projected)
@@ -288,33 +296,17 @@ func (l *Blnk) previewSingleTransaction(ctx context.Context, transaction *model.
 	return preview, nil
 }
 
-// previewSplitTransaction projects a multi-source or multi-destination
-// transaction, one entry per split.
-//
-// How the split would really execute decides how it is projected, mirroring
-// the same distinction the bulk endpoint makes:
-//
-//	skip_queue: true   processTxns records each leg synchronously, one after
-//	                    another, and stops at the first one that fails —
-//	                    later legs are never attempted. The projection
-//	                    carries balances forward across legs and stops
-//	                    projecting as soon as one fails, for the same
-//	                    reason: it never really ran either.
-//
-//	skip_queue: false  each leg is persisted and queued for independent
-//	                    async processing with no ordering guarantee, so one
-//	                    leg's outcome doesn't depend on another's. Each leg
-//	                    here is projected on its own, against the balances
-//	                    as they stand, not carrying an earlier leg's effect
-//	                    forward.
-func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.Transaction) (*model.TransactionPreview, error) {
+// Direct splits publish every leg in one write. Stage only the balances this
+// split touches, starting from any effects of earlier successful bulk items.
+// A queued split still projects each independently executed leg separately.
+func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.Transaction, working *previewBalanceSet, seenRefs map[string]bool) (*model.TransactionPreview, error) {
 	ctx, span := tracer.Start(ctx, "PreviewSplitTransaction")
 	defer span.End()
 
-	legs, err := transaction.SplitTransactionPrecise(ctx)
+	legs, err := l.handleSplitTransactions(ctx, transaction)
 	if err != nil {
 		span.RecordError(err)
-		return nil, fmt.Errorf("failed to split transaction: %w", err)
+		return nil, err
 	}
 
 	preview := newPreviewFor(transaction)
@@ -322,56 +314,74 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 	preview.PreciseAmount = preciseString(transaction.PreciseAmount)
 	preview.Amount = transaction.Amount
 
-	cumulative := transaction.SkipQueue
-	if !cumulative {
+	direct := transaction.SkipQueue
+	if direct {
+		// Direct posting checks all numbered references before computing
+		// balances. A previous item in the same batch may also own a reference.
+		_, existing, err := l.getQueuedBatchExistingReferences(ctx, legs)
+		if err != nil {
+			return nil, err
+		}
+		for _, leg := range legs {
+			if _, exists := existing[leg.Reference]; exists || seenRefs[leg.Reference] {
+				preview.WouldApply = false
+				preview.Rejection = duplicateReferenceRejection(leg.Reference)
+				preview.Finalize()
+				return preview, nil
+			}
+		}
+	} else {
 		preview.AddNote("skip_queue is false: legs are queued for independent async processing with no ordering guarantee, so each is projected on its own rather than cumulatively")
 	}
 
-	// Shared only in cumulative mode, so a balance touched twice accumulates
-	// exactly as it would in a real sequential apply. Independent mode gives
-	// each leg its own fresh set instead, so one leg's projection can't leak
-	// into another's the way it could for legs that will really run at
-	// different, uncoordinated times.
-	shared := newPreviewBalanceSet(l)
-
+	staged := make(map[*previewBalance]*model.Balance)
+	stagedBalance := func(entry *previewBalance) *model.Balance {
+		if staged[entry] == nil {
+			staged[entry] = entry.balance.Clone()
+		}
+		return staged[entry]
+	}
+	var references []string
 	for _, leg := range legs {
 		normalizePreviewStatus(leg)
 		leg.PreciseAmount = model.ApplyPrecision(leg)
-
-		set := shared
-		if !cumulative {
+		set := working
+		if !direct {
 			set = newPreviewBalanceSet(l)
 		}
-
 		source, destination, err := set.resolvePair(ctx, leg)
 		if err != nil {
 			span.RecordError(err)
 			return nil, err
 		}
-		// Synchronous posting resolves balances, then discards zero-rounded
-		// split legs before application. A missing balance still fails.
-		if cumulative && transaction.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
-			continue
+		from, to := source.balance, destination.balance
+		if direct {
+			// Zero-rounded legs still require valid balances and currency.
+			if transaction.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
+				if err := checkTransactionCurrency(leg, from, to); err != nil {
+					preview.WouldApply = false
+					preview.Rejection = previewRejection(err)
+					break
+				}
+				continue
+			}
+			from, to = stagedBalance(source), stagedBalance(destination)
+			references = append(references, leg.Reference)
 		}
 
-		failed := false
-		if err := sameBalanceErr(source, destination); err != nil {
+		err = sameBalanceErr(source, destination)
+		if err == nil {
+			err = l.processBalances(ctx, leg, from, to)
+		}
+		if err != nil {
 			preview.WouldApply = false
 			if preview.Rejection == nil {
 				preview.Rejection = previewRejection(err)
 			}
-			failed = true
-		} else if applyErr := l.processBalances(ctx, leg, source.balance, destination.balance); applyErr != nil {
-			preview.WouldApply = false
-			if preview.Rejection == nil {
-				preview.Rejection = previewRejection(applyErr)
+			if direct {
+				break
 			}
-			failed = true
-		}
-
-		// A failed leg was never actually recorded, so its would-be amount
-		// doesn't belong next to the legs that really would apply.
-		if !failed {
+		} else {
 			role, identifier := model.PreviewRoleDestination, leg.Destination
 			if len(transaction.Sources) > 0 {
 				role, identifier = model.PreviewRoleSource, leg.Source
@@ -384,17 +394,22 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 			})
 		}
 
-		if !cumulative {
+		if !direct {
 			preview.Balances = append(preview.Balances, set.projections()...)
-		} else if failed {
-			// Mirrors processTxns: a real skip_queue: true split stops at
-			// the first failing leg and never attempts the rest.
-			break
 		}
 	}
 
-	if cumulative {
-		preview.Balances = shared.projections()
+	if direct && !preview.WouldApply {
+		preview.Legs = nil
+	} else if direct {
+		for entry, balance := range staged {
+			entry.balance = balance
+		}
+		if seenRefs != nil {
+			for _, ref := range references {
+				seenRefs[ref] = true
+			}
+		}
 	}
 
 	preview.Finalize()
@@ -416,7 +431,7 @@ func (l *Blnk) readLockedPreviewBalances(ctx context.Context, transaction *model
 	keys := [2]string{transaction.Source, transaction.Destination}
 	for i, key := range keys {
 		if strings.HasPrefix(key, "@") {
-			balance, err := l.previewIndicator(key, transaction.Currency)
+			balance, err := l.lookupIndicator(key, transaction.Currency)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -453,7 +468,9 @@ func (l *Blnk) readLockedPreviewBalances(ctx context.Context, transaction *model
 	}
 }
 
-func (l *Blnk) previewIndicator(identifier, currency string) (*model.Balance, error) {
+// lookupIndicator leaves missing indicators unresolved so a split can stage a
+// new balance and a preview can use a virtual one without writing to the ledger.
+func (l *Blnk) lookupIndicator(identifier, currency string) (*model.Balance, error) {
 	balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
 	if err != nil && isBalanceIndicatorNotFound(err, identifier) {
 		return nil, nil
@@ -470,7 +487,7 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 	}
 
 	if strings.HasPrefix(identifier, "@") {
-		balance, err := l.previewIndicator(identifier, currency)
+		balance, err := l.lookupIndicator(identifier, currency)
 		if err != nil {
 			return nil, err
 		}
@@ -497,7 +514,7 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 		identifier = balance.BalanceID
 	}
 
-	balance, err := l.fetchBalanceForPreview(identifier)
+	balance, err := l.loadPostingBalance(identifier)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -505,14 +522,10 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 	return &previewBalance{balance: balance, role: role}, nil
 }
 
-// fetchBalanceForPreview mirrors the fetch getSourceAndDestination performs,
-// including the queued-checks variant.
-//
-// This has to match: queued debits are only loaded by the withQueued fetch, and
-// canProcessTransaction subtracts them only when present. Reading the lighter
-// row while the deployment enforces queued checks would let a preview approve a
-// transaction the real post then rejects.
-func (l *Blnk) fetchBalanceForPreview(balanceID string) (*model.Balance, error) {
+// loadPostingBalance reads the balances used for direct split posting and
+// previews. When queued checks are enabled both paths must load outstanding
+// reservations so they agree on the funds available for the next debit.
+func (l *Blnk) loadPostingBalance(balanceID string) (*model.Balance, error) {
 	if l.config != nil && l.config.Transaction.EnableQueuedChecks {
 		return l.datasource.GetBalanceByID(balanceID, []string{}, true)
 	}
@@ -528,13 +541,9 @@ func (l *Blnk) fetchBalanceForPreview(balanceID string) (*model.Balance, error) 
 // lock, so the balances behind a multi-leg projection are not guaranteed to
 // be read as of one instant. Two reasons, and the trade-off is deliberate:
 //
-// acquireLock takes exactly one source and one destination. A leg set spans
-// an arbitrary number of balances, so there is no existing lock to reuse, and
-// holding one per balance across a whole batch would mean a read-only call
-// holding many balance locks at once — the shape that starves the writers it
-// is supposed to be predicting for. previewSingleTransaction locks because
-// there the pair is fixed and the hold spans two reads and some in-memory
-// arithmetic.
+// A leg set spans an arbitrary number of balances. Holding the direct split
+// posting lock for a read-only preview would block writers across the entire
+// batch. A single preview locks only one fixed pair.
 //
 // The second reason is that the guarantee is worth little here. A projection
 // is advisory by construction: it describes balances as they stand, and any
@@ -663,10 +672,14 @@ func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.Transactio
 			// is a rejection like any other — not a caveat balance projection
 			// can still say would_apply: true around.
 			preview.WouldApply = false
-			preview.Rejection = previewRejection(fmt.Errorf("transaction validation failed: reference %s has already been used", transaction.Reference))
+			preview.Rejection = duplicateReferenceRejection(transaction.Reference)
 		}
 	}
 	return nil
+}
+
+func duplicateReferenceRejection(ref string) *model.PreviewRejection {
+	return previewRejection(fmt.Errorf("transaction validation failed: reference %s has already been used", ref))
 }
 
 // previewRejection converts an apply-path error into the projected rejection,

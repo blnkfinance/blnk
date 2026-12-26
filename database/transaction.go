@@ -364,6 +364,16 @@ func (d Datasource) RecordTransactionsWithBalancesAndOutboxes(ctx context.Contex
 // RecordTransactionsWithBalanceSetAndOutboxes atomically records multiple transactions, updates
 // all changed balances, and inserts any lineage outbox entries in the same database transaction.
 func (d Datasource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Context, txns []*model.Transaction, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
+	return d.RecordSplitWithIndicators(ctx, txns, balances, outboxes, nil)
+}
+
+// ErrSplitIndicatorConflict requires a fresh resolution of the split because
+// a concurrent writer created an indicator with a different balance ID.
+var ErrSplitIndicatorConflict = errors.New("split indicator was concurrently created")
+
+// RecordSplitWithIndicators also inserts any new indicator balances within
+// the same transaction. A failed split must not leave empty balances behind.
+func (d Datasource) RecordSplitWithIndicators(ctx context.Context, txns []*model.Transaction, balances []*model.Balance, outboxes []*model.LineageOutbox, indicators []*model.Balance) ([]*model.Transaction, error) {
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "RecordTransactionsWithBalancesAndOutboxes")
 	defer span.End()
 
@@ -376,6 +386,20 @@ func (d Datasource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Cont
 	defer func(tx *sql.Tx) {
 		_ = tx.Rollback()
 	}(tx)
+
+	if len(indicators) > 0 {
+		planned := make(map[IndicatorKey]*model.Balance, len(indicators))
+		for _, b := range indicators {
+			planned[IndicatorKey{Indicator: b.Indicator, Currency: b.Currency}] = b
+		}
+		created, err := insertIndicatorBalances(ctx, tx, planned)
+		if err != nil {
+			return nil, err
+		}
+		if len(created) != len(indicators) {
+			return nil, ErrSplitIndicatorConflict
+		}
+	}
 
 	if err := updateBalanceSet(ctx, tx, balances); err != nil {
 		span.RecordError(err)

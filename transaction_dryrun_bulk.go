@@ -18,7 +18,6 @@ package blnk
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/blnkfinance/blnk/model"
 	"go.opentelemetry.io/otel/attribute"
@@ -94,7 +93,7 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 			preview.Results = append(preview.Results, *itemPreview)
 			break
 		}
-		itemPreview, err = l.previewBulkItem(ctx, item, working, request.SkipQueue)
+		itemPreview, err = l.previewBulkItem(ctx, item, working, seenRefs)
 		if err != nil {
 			span.RecordError(err)
 			return nil, err
@@ -163,7 +162,7 @@ func (l *Blnk) bulkItemDuplicateReference(ctx context.Context, item *model.Trans
 	preview.WouldApply = false
 	preview.PreciseAmount = preciseString(item.PreciseAmount)
 	preview.Amount = item.Amount
-	preview.Rejection = previewRejection(fmt.Errorf("transaction validation failed: reference %s has already been used", item.Reference))
+	preview.Rejection = duplicateReferenceRejection(item.Reference)
 	preview.Finalize()
 	return preview, nil
 }
@@ -173,87 +172,36 @@ func (l *Blnk) bulkItemDuplicateReference(ctx context.Context, item *model.Trans
 // In cumulative mode the item is applied to the shared working balances so the
 // next item sees it. Otherwise the item is projected on its own, which is what
 // a concurrently dispatched item would actually see.
-func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, working *previewBalanceSet, cumulative bool) (*model.TransactionPreview, error) {
-	if !cumulative {
+func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, working *previewBalanceSet, seenRefs map[string]bool) (*model.TransactionPreview, error) {
+	if !item.SkipQueue {
 		return l.PreviewTransaction(ctx, item)
 	}
 
 	normalizePreviewStatus(item)
 	item.PreciseAmount = model.ApplyPrecision(item)
-
-	// An item may itself be a split, so the two-level shape (batch, item, legs)
-	// has to be expanded before balances are touched.
-	legs := []*model.Transaction{item}
 	if len(item.Sources) > 0 || len(item.Destinations) > 0 {
-		split, err := item.SplitTransactionPrecise(ctx)
-		if err != nil {
-			return nil, err
-		}
-		legs = split
+		return l.previewSplitTransaction(ctx, item, working, seenRefs)
 	}
 
+	source, destination, err := working.resolvePair(ctx, item)
+	if err != nil {
+		return nil, err
+	}
 	preview := newPreviewFor(item)
-	preview.WouldApply = true
 	preview.PreciseAmount = preciseString(item.PreciseAmount)
 	preview.Amount = item.Amount
 
-	// Whether this item is itself a split decides both what gets reported and
-	// how a failure is handled below.
-	isSplit := len(item.Sources) > 0 || len(item.Destinations) > 0
-
-	for _, leg := range legs {
-		normalizePreviewStatus(leg)
-		leg.PreciseAmount = model.ApplyPrecision(leg)
-
-		source, destination, err := working.resolvePair(ctx, leg)
-		if err != nil {
-			return nil, err
-		}
-		if isSplit && item.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
-			continue
-		}
-
-		failed := false
-		if err := sameBalanceErr(source, destination); err != nil {
-			preview.WouldApply = false
-			if preview.Rejection == nil {
-				preview.Rejection = previewRejection(err)
-			}
-			failed = true
-		} else if applyErr := l.processBalances(ctx, leg, source.balance, destination.balance); applyErr != nil {
-			preview.WouldApply = false
-			if preview.Rejection == nil {
-				preview.Rejection = previewRejection(applyErr)
-			}
-			failed = true
-		}
-
-		// Report the per-leg breakdown a split item produces, as
-		// previewSplitTransaction does for the same item outside a batch.
-		// Without this the same split reported its legs when the batch was
-		// queued — that path runs through PreviewTransaction — and reported
-		// none when the batch was cumulative.
-		if isSplit && !failed {
-			role, identifier := model.PreviewRoleDestination, leg.Destination
-			if len(item.Sources) > 0 {
-				role, identifier = model.PreviewRoleSource, leg.Source
-			}
-			preview.Legs = append(preview.Legs, model.LegProjection{
-				Identifier:    identifier,
-				Role:          role,
-				PreciseAmount: preciseString(leg.PreciseAmount),
-				Amount:        leg.Amount,
-			})
-		}
-
-		// A cumulative batch records its items synchronously and stops at the
-		// first one that fails, and a split item's legs are recorded the same
-		// way within it, so the legs after a failure are never attempted.
-		if failed {
-			break
-		}
+	from, to := source.balance.Clone(), destination.balance.Clone()
+	err = sameBalanceErr(source, destination)
+	if err == nil {
+		err = l.processBalances(ctx, item, from, to)
 	}
-
+	if err != nil {
+		preview.Rejection = previewRejection(err)
+	} else {
+		source.balance, destination.balance = from, to
+		preview.WouldApply = true
+	}
 	preview.Finalize()
 	return preview, nil
 }

@@ -18,9 +18,9 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -148,53 +148,58 @@ type IndicatorKey struct {
 // It returns the balances it created; a pair missing from the result already
 // had a balance.
 func (d Datasource) CreateIndicatorBalancesForKeys(ctx context.Context, keys []IndicatorKey, ledgerID string) (map[IndicatorKey]*model.Balance, error) {
-	created := make(map[IndicatorKey]*model.Balance, len(keys))
-	if len(keys) == 0 {
+	planned := make(map[IndicatorKey]*model.Balance, len(keys))
+	for _, key := range keys {
+		if planned[key] == nil {
+			planned[key] = NewIndicatorBalance(key, ledgerID)
+		}
+	}
+	return insertIndicatorBalances(ctx, d.Conn, planned)
+}
+
+// NewIndicatorBalance allocates an ID without writing a row. A split can use
+// the ID for locks, queue routing and lineage before its atomic write.
+func NewIndicatorBalance(key IndicatorKey, ledgerID string) *model.Balance {
+	balance := &model.Balance{
+		BalanceID: model.GenerateUUIDWithSuffix("bln"),
+		Indicator: key.Indicator, Currency: key.Currency, LedgerID: ledgerID,
+		CreatedAt: time.Now(), AllocationStrategy: "FIFO", Version: 1,
+	}
+	balance.InitializeBalanceFields()
+	return balance
+}
+
+func insertIndicatorBalances(ctx context.Context, conn interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, planned map[IndicatorKey]*model.Balance) (map[IndicatorKey]*model.Balance, error) {
+	created := make(map[IndicatorKey]*model.Balance, len(planned))
+	if len(planned) == 0 {
 		return created, nil
+	}
+	keys := make([]IndicatorKey, 0, len(planned))
+	for key := range planned {
+		keys = append(keys, key)
 	}
 	var sb strings.Builder
 	sb.WriteString(`INSERT INTO blnk.balances (balance_id, balance, credit_balance, debit_balance, currency, ledger_id, identity_id, indicator, created_at, meta_data, track_fund_lineage, allocation_strategy) VALUES `)
 	args := make([]interface{}, 0, len(keys)*7)
-	planned := make(map[IndicatorKey]*model.Balance, len(keys))
-	// Insert in (indicator, currency) order. Each new row takes a lock on its
-	// unique (indicator, currency) index entry until commit, so two concurrent
-	// inserts that list the same new keys in different orders could each hold
-	// one entry and wait on the other's (pq: deadlock detected). One global
-	// order means the second insert simply waits for the first.
-	keys = sortedIndicatorKeys(keys)
-	for _, key := range keys {
-		if _, dup := planned[key]; dup {
-			continue
-		}
-		balance := &model.Balance{
-			BalanceID:             model.GenerateUUIDWithSuffix("bln"),
-			Indicator:             key.Indicator,
-			Currency:              key.Currency,
-			LedgerID:              ledgerID,
-			CreatedAt:             time.Now(),
-			Balance:               big.NewInt(0),
-			CreditBalance:         big.NewInt(0),
-			DebitBalance:          big.NewInt(0),
-			InflightBalance:       big.NewInt(0),
-			InflightCreditBalance: big.NewInt(0),
-			InflightDebitBalance:  big.NewInt(0),
-			AllocationStrategy:    "FIFO",
-		}
+	// Lock unique index entries in the same order in concurrent inserts.
+	for _, key := range sortedIndicatorKeys(keys) {
+		balance := planned[key]
 		metaDataJSON, err := json.Marshal(balance.MetaData)
 		if err != nil {
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to marshal metadata", err)
 		}
-		if len(planned) > 0 {
+		if len(args) > 0 {
 			sb.WriteString(", ")
 		}
 		b := len(args)
 		fmt.Fprintf(&sb, "($%d, '0', '0', '0', $%d, $%d, NULL, $%d, $%d, $%d, false, $%d)", b+1, b+2, b+3, b+4, b+5, b+6, b+7)
-		args = append(args, balance.BalanceID, key.Currency, ledgerID, key.Indicator, balance.CreatedAt, metaDataJSON, balance.AllocationStrategy)
-		planned[key] = balance
+		args = append(args, balance.BalanceID, key.Currency, balance.LedgerID, key.Indicator, balance.CreatedAt, metaDataJSON, balance.AllocationStrategy)
 	}
 	sb.WriteString(" ON CONFLICT (indicator, currency) DO NOTHING RETURNING indicator, currency")
 
-	rows, err := d.Conn.QueryContext(ctx, sb.String(), args...)
+	rows, err := conn.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, indicatorBalanceInsertError(err)
 	}
