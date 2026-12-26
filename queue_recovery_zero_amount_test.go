@@ -52,7 +52,7 @@ func TestRecoverZeroAmountQueuedTransactionWritesRejectedChild(t *testing.T) {
 	assert.Equal(t, "0", children[0].PreciseAmount.String())
 	assert.Equal(t, parent.TransactionID, children[0].ParentTransaction)
 
-	stuck, err := ds.GetStuckQueuedTransactions(ctx, 2*time.Hour, 100)
+	stuck, err := ds.GetStuckQueuedTransactions(ctx, 2*time.Hour, nil, 100)
 	require.NoError(t, err)
 	for _, txn := range stuck {
 		assert.NotEqual(t, parent.TransactionID, txn.TransactionID, "rejected zero-amount parent must leave the stuck set")

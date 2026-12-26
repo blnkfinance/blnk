@@ -155,6 +155,9 @@ func TestProcessStuckTransaction_RejectFailureRemainsRetryable(t *testing.T) {
 
 	stuckTxn := positiveStuckTxn()
 	stuckTxn.MetaData = map[string]interface{}{"recovery_attempts": 3}
+	processor.processQueuedTransaction = func(context.Context, *model.Transaction, bool) (transactionExecutionResult, error) {
+		return transactionExecutionResult{}, errors.New("insufficient funds in source balance")
+	}
 
 	mockDS.On("RecordTransaction", mock.Anything, mock.Anything).
 		Return(&model.Transaction{}, errors.New("db unavailable")).Once()
@@ -212,8 +215,9 @@ func TestRecoverWithThreshold_CountsOnlySuccessfulRecoveries(t *testing.T) {
 	failTxn.TransactionID = "txn_fail"
 	failTxn.Reference = "ref_fail"
 
-	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, 100).
+	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).
 		Return([]*model.Transaction{okTxn, failTxn}, nil).Once()
+	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).Return(nil, nil).Once()
 
 	processor.processQueuedTransaction = func(ctx context.Context, txn *model.Transaction, hotLane bool) (transactionExecutionResult, error) {
 		if txn.ParentTransaction == failTxn.TransactionID {

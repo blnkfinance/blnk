@@ -62,7 +62,7 @@ func TestTransactionQueriesScanNullParentAndScheduledFor(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, containsTxn(byCriteria, txnID))
 
-	stuck, err := ds.GetStuckQueuedTransactions(ctx, time.Hour, 100000)
+	stuck, err := ds.GetStuckQueuedTransactions(ctx, time.Hour, nil, 100000)
 	require.NoError(t, err)
 	require.True(t, containsTxn(stuck, txnID), "recovery scan must accept NULL parent_transaction and scheduled_for")
 }

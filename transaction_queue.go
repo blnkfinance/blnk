@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -153,21 +154,12 @@ func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transact
 		attribute.String("transaction.id", transaction.TransactionID),
 	))
 
-	if !transaction.InflightExpiryDate.IsZero() {
-		err = l.queue.QueueInflightExpiry(ctx, transaction)
-		if err != nil {
-			span.RecordError(err)
-			return nil, l.logAndRecordError(span, "failed to queue inflight expiry", err)
-		}
-	}
-
-	// Queue an automatic commit task if inflight_commit_date is set.
-	if !transaction.InflightCommitDate.IsZero() {
-		err = l.queue.QueueInflightCommit(ctx, transaction)
-		if err != nil {
-			span.RecordError(err)
-			return nil, l.logAndRecordError(span, "failed to queue inflight commit", err)
-		}
+	// Both dates are saved with the transaction, so a timer Redis did not take
+	// is late, not lost, and the accepted transaction is not reported as failed.
+	if err := errors.Join(l.queue.QueueInflightExpiry(ctx, transaction), l.queue.QueueInflightCommit(ctx, transaction)); err != nil {
+		span.RecordError(err)
+		logrus.WithError(err).WithField("transaction_id", transaction.TransactionID).
+			Warn("inflight timer saved but not enqueued; queue recovery will settle the hold when it is due")
 	}
 
 	return transaction, nil

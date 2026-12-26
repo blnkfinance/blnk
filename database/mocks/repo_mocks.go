@@ -179,8 +179,8 @@ func (m *MockDataSource) GetTransactionsByShadowFor(ctx context.Context, parentT
 	return args.Get(0).([]model.Transaction), args.Error(1)
 }
 
-func (m *MockDataSource) GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, batchSize int) ([]*model.Transaction, error) {
-	args := m.Called(ctx, threshold, batchSize)
+func (m *MockDataSource) GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, after *model.Transaction, batchSize int) ([]*model.Transaction, error) {
+	args := m.Called(ctx, threshold, after, batchSize)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}

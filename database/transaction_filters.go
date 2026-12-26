@@ -196,5 +196,7 @@ func (d Datasource) GetAllTransactionsWithFilterAndOptions(ctx context.Context, 
 	return transactions, totalCount, nil
 }
 
-// GetStuckQueuedTransactions retrieves QUEUED transactions that are older than the threshold
-// and have no child transactions, indicating they were never picked up by Redis processing.
+// GetStuckQueuedTransactions retrieves the work Redis should have done and did not, oldest first:
+// QUEUED transactions older than the threshold and SCHEDULED ones overdue by it, both with no
+// child transaction, and holds still open past their expiry or auto-commit date. Pass the last
+// transaction of a full page as after to read the next one.

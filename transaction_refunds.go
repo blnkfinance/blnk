@@ -247,8 +247,8 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 // transaction. It reuses the overdraft policy the original hold was created
 // with (kept in its meta_data), so a hold that was allowed to overdraw can be
 // reopened and one that was not cannot reserve money the source no longer has.
-// inflight_expiry_date is not stored in Postgres, so the reopened hold has no
-// expiry.
+// The original hold's expiry and auto-commit dates are not carried over, so the
+// reopened hold has neither.
 //
 // Lineage keys that were derived from the original hold's processing are
 // dropped so the reopened hold is allocated again from the source's current

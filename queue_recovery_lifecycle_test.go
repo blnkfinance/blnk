@@ -18,7 +18,7 @@ type recoveryScanDatasource struct {
 	scan func(context.Context, time.Duration, int) ([]*model.Transaction, error)
 }
 
-func (d *recoveryScanDatasource) GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, limit int) ([]*model.Transaction, error) {
+func (d *recoveryScanDatasource) GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, _ *model.Transaction, limit int) ([]*model.Transaction, error) {
 	return d.scan(ctx, threshold, limit)
 }
 
