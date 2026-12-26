@@ -74,5 +74,5 @@ not re-read merged `meta_data`.
   ID or transaction scope only). The index worker re-reads Postgres before
   upserting so queue ordering cannot leave Typesense on an older snapshot.
   Rows include `effective_date` and flags restored from `meta_data`.
-  `inflight_expiry_date` is not stored in Postgres today, so it cannot be
+  `inflight_expiry_date` is not read back from Postgres, so it is not
   restored on metadata-only reindex (same limitation as full DB reindex).

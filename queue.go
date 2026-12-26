@@ -60,6 +60,11 @@ const (
 	InflightActionVoid   = "void"
 )
 
+// InflightTimerActionID is the action id of every expiry and auto-commit. The
+// queue's task and queue recovery then settle a hold under one reference, and
+// the unique reference index stops the second even if a Redis lock is lost.
+const InflightTimerActionID = "timer"
+
 // ErrInflightActionQueued is returned by EnqueueInflightAction when a commit or
 // void for the same transaction is already queued (asynq TaskID conflict). The
 // API maps it to HTTP 409.
@@ -552,7 +557,7 @@ func (q *Queue) queueInflightCommit(transactionID string, commitAt time.Time) er
 		TransactionID: transactionID,
 		Action:        InflightActionCommit,
 		PreciseAmount: "0",
-		ActionID:      model.GenerateUUIDWithSuffix("act"),
+		ActionID:      InflightTimerActionID,
 	})
 	if err != nil {
 		return err

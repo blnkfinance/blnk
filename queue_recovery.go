@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"time"
 
@@ -152,14 +153,14 @@ func (b *Blnk) RecoverQueuedTransactions(ctx context.Context, threshold time.Dur
 	return processor.recoverWithThreshold(ctx, threshold)
 }
 
-// recoverWithThreshold loads currently stuck queued transactions and reprocesses them serially,
-// oldest first. When an item of a queued atomic batch fails, the batch's later items wait for
-// the next pass, so they are not applied before it.
+// recoverWithThreshold goes through every currently stuck transaction once, a page at a time, and
+// reprocesses them serially, oldest first. When an item of a queued atomic batch fails, the batch's
+// later items wait for the next pass, so they are not applied before it.
 func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Context, threshold time.Duration) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	stuckTxns, err := p.blnk.datasource.GetStuckQueuedTransactions(ctx, threshold, p.batchSize)
+	stuckTxns, err := p.blnk.datasource.GetStuckQueuedTransactions(ctx, threshold, nil, p.batchSize)
 	if err != nil {
 		logrus.Errorf("failed to get stuck queued transactions: %v", err)
 		return 0, err
@@ -171,31 +172,43 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 
 	logrus.Infof("Processing %d stuck queued transactions with %d workers (threshold=%v)", len(stuckTxns), p.maxWorkers, threshold)
 
-	var recovered int
+	var recovered, seen int
 	var failures []error
 	failedBatches := make(map[string]bool)
-	for _, txn := range stuckTxns {
-		if err := ctx.Err(); err != nil {
-			return recovered, errors.Join(append(failures, err)...)
-		}
-		restoreTransactionFlagsFromMetadata(txn)
-		batchID, atomicItem := queuedAtomicBatchID(txn)
-		if atomicItem && failedBatches[batchID] {
-			continue
-		}
-		if err := p.processStuckTransaction(ctx, txn); err != nil {
-			logrus.Errorf("failed to process stuck transaction %s: %v", txn.TransactionID, err)
-			failures = append(failures, fmt.Errorf("%s: %w", txn.TransactionID, err))
-			if atomicItem {
-				failedBatches[batchID] = true
+	for len(stuckTxns) > 0 {
+		seen += len(stuckTxns)
+		for _, txn := range stuckTxns {
+			if err := ctx.Err(); err != nil {
+				return recovered, errors.Join(append(failures, err)...)
 			}
-			continue
+			restoreTransactionFlagsFromMetadata(txn)
+			batchID, atomicItem := queuedAtomicBatchID(txn)
+			atomicItem = atomicItem && txn.Status != StatusInflight
+			if atomicItem && failedBatches[batchID] {
+				continue
+			}
+			if err := p.processStuckTransaction(ctx, txn); err != nil {
+				logrus.Errorf("failed to process stuck transaction %s: %v", txn.TransactionID, err)
+				failures = append(failures, fmt.Errorf("%s: %w", txn.TransactionID, err))
+				if atomicItem {
+					failedBatches[batchID] = true
+				}
+				continue
+			}
+			recovered++
 		}
-		recovered++
+		// Read on past this page, not from the start: transactions that failed
+		// are still stuck and must not hide the ones after them. A short page is
+		// not the last one, as rows with unreadable metadata are left out of it.
+		stuckTxns, err = p.blnk.datasource.GetStuckQueuedTransactions(ctx, threshold, stuckTxns[len(stuckTxns)-1], p.batchSize)
+		if err != nil {
+			failures = append(failures, err)
+			break
+		}
 	}
 
 	if len(failures) > 0 {
-		return recovered, fmt.Errorf("recovery failed for %d of %d stuck transactions: %w", len(failures), len(stuckTxns), errors.Join(failures...))
+		return recovered, fmt.Errorf("recovery failed for %d of %d stuck transactions: %w", len(failures), seen, errors.Join(failures...))
 	}
 	return recovered, nil
 }
@@ -205,10 +218,28 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 // An item of a queued atomic bulk request is replayed under its batch lock, as the worker runs it.
 func (p *QueuedTransactionRecoveryProcessor) processStuckTransaction(ctx context.Context, stuckTxn *model.Transaction) error {
 	restoreTransactionFlagsFromMetadata(stuckTxn)
+	if stuckTxn.Status == StatusInflight {
+		return p.settleOverdueHold(ctx, stuckTxn)
+	}
 	queueCopy := createQueueCopy(stuckTxn, stuckTxn.Reference)
 	return p.blnk.WithQueuedAtomicBatch(ctx, queueCopy, func(batchFailed bool) error {
 		return p.recoverStuckTransaction(ctx, stuckTxn, queueCopy, batchFailed)
 	})
+}
+
+// settleOverdueHold does what the hold's first timer should have done: commit what is left of it,
+// or void it. A hold settled since it was read is done.
+func (p *QueuedTransactionRecoveryProcessor) settleOverdueHold(ctx context.Context, hold *model.Transaction) error {
+	action := InflightActionVoid
+	if !hold.InflightCommitDate.IsZero() && (hold.InflightExpiryDate.IsZero() || !hold.InflightExpiryDate.Before(hold.InflightCommitDate)) {
+		action = InflightActionCommit
+	}
+	_, err := p.blnk.applyInflightActionToLeg(ctx, hold, action, new(big.Int), InflightTimerActionID, nil)
+	if err != nil && !p.blnk.isTerminalInflightError(err) {
+		return err
+	}
+	logrus.Infof("Recovered overdue %s of inflight transaction %s", action, hold.TransactionID)
+	return nil
 }
 
 func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context.Context, stuckTxn, queueCopy *model.Transaction, batchFailed bool) error {
@@ -228,11 +259,6 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 	if isZeroPreciseAmount(stuckTxn) {
 		logrus.Warnf("Stuck transaction %s has a zero amount, rejecting", stuckTxn.TransactionID)
 		return p.rejectStuckTransaction(ctx, stuckTxn, "zero amount")
-	}
-
-	if attempts > p.maxRecoveryAttempts {
-		logrus.Warnf("Stuck transaction %s exceeded max recovery attempts (%d), rejecting", stuckTxn.TransactionID, p.maxRecoveryAttempts)
-		return p.rejectStuckTransaction(ctx, stuckTxn, "exceeded max queued recovery attempts")
 	}
 
 	if batchFailed {
@@ -263,14 +289,12 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 			p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusAlreadyProcessed)
 			return nil
 		}
-		// Same handling as the queue worker: the limit will not change on a
-		// retry, so reject instead of leaving the transaction QUEUED.
-		if errors.Is(err, model.ErrOverdraftLimitExceeded) {
-			logrus.Warnf("Stuck transaction %s exceeds its overdraft limit, rejecting", stuckTxn.TransactionID)
-			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())
-		}
-		if errors.Is(err, model.ErrCurrencyMismatch) {
-			logrus.Warnf("Stuck transaction %s does not match its balances' currency, rejecting", stuckTxn.TransactionID)
+		// Same handling as the queue worker: an overdraft limit or currency will
+		// not change on a retry, other business failures get a few, and an
+		// infrastructure failure never rejects the transaction.
+		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) ||
+			(attempts > p.maxRecoveryAttempts && IsBusinessRejection(err)) {
+			logrus.Warnf("Stuck transaction %s cannot be posted, rejecting: %v", stuckTxn.TransactionID, err)
 			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())
 		}
 

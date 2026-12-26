@@ -48,6 +48,9 @@ const (
 // that this transaction can be settled.
 var ErrInflightPending = errors.New("inflight transaction is waiting for its queued hold to be recorded")
 
+// errInvalidQueuedCommit means a queued commit can never settle its hold.
+var errInvalidQueuedCommit = errors.New("invalid queued commit")
+
 // inflightSnapshotLimit lets parent actions read their complete candidate set
 // in one PostgreSQL snapshot through the existing paginated datasource method.
 const inflightSnapshotLimit = math.MaxInt32
@@ -348,12 +351,12 @@ func (l *Blnk) recordQueuedInflightCommit(ctx context.Context, transaction *mode
 	// A queued commit carries a specific amount and movement, including on
 	// redelivery. Check both before looking up an earlier posting by reference.
 	if transaction.PreciseAmount == nil || transaction.PreciseAmount.Sign() <= 0 {
-		return nil, fmt.Errorf("queued commit amount must be positive")
+		return nil, fmt.Errorf("%w: amount must be positive", errInvalidQueuedCommit)
 	}
 	if transaction.ParentTransaction != hold.TransactionID || transaction.Inflight ||
 		transaction.Source != hold.Source || transaction.Destination != hold.Destination ||
 		transaction.Currency != hold.Currency || transaction.Precision != hold.Precision {
-		return nil, fmt.Errorf("queued commitment does not match its inflight transaction")
+		return nil, fmt.Errorf("%w: it does not match its inflight transaction", errInvalidQueuedCommit)
 	}
 	locker := redlock.NewLocker(l.redis, "inflight-commit:"+hold.TransactionID, model.GenerateUUIDWithSuffix("loc"))
 	if err := locker.Lock(ctx, l.Config().Transaction.LockDuration); err != nil {

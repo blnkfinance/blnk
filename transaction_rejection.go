@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
 	"github.com/blnkfinance/blnk/internal/metrics"
 	"github.com/blnkfinance/blnk/model"
@@ -30,6 +31,29 @@ import (
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// IsBusinessRejection reports whether err is the ledger's answer to a
+// transaction, one that posting it again cannot change. Anything else (a held
+// lock, a lost connection, an error not known here) says nothing about the
+// transaction, which must stay pending rather than be REJECTED.
+func IsBusinessRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, errInvalidQueuedCommit) {
+		return true
+	}
+	var apiErr apierror.APIError
+	if errors.As(err, &apiErr) && apiErr.Code == apierror.ErrBalNotFound {
+		return true
+	}
+	switch classifyInflightError(err) {
+	case "ALREADY_COMMITTED", "ALREADY_VOIDED", "NOT_INFLIGHT", "INVALID_AMOUNT":
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "insufficient funds") || strings.Contains(msg, "insufficient inflight")
+}
 
 func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transaction, reason string) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "RejectTransaction")

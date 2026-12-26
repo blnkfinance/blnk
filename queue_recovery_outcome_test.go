@@ -89,12 +89,11 @@ func TestQueueRecoveryRetryLimitUsesPersistedJSONAttempts(t *testing.T) {
 			parent := positiveStuckTxn()
 			parent.MetaData["recovery_attempts"] = attempts
 			p.processQueuedTransaction = func(context.Context, *model.Transaction, bool) (transactionExecutionResult, error) {
-				t.Fatal("exhausted attempts must not execute another debit")
-				return transactionExecutionResult{}, nil
+				return transactionExecutionResult{}, errors.New("insufficient funds in source balance")
 			}
 			persistFailure := errors.New("terminal write unavailable")
 			ds.On("RecordTransaction", mock.Anything, mock.MatchedBy(func(txn *model.Transaction) bool {
-				return txn.Status == StatusRejected && txn.ParentTransaction == parent.TransactionID && txn.MetaData["blnk_rejection_reason"] == "exceeded max queued recovery attempts"
+				return txn.Status == StatusRejected && txn.ParentTransaction == parent.TransactionID && txn.MetaData["blnk_rejection_reason"] == "insufficient funds in source balance"
 			})).Return((*model.Transaction)(nil), persistFailure).Once()
 			require.ErrorIs(t, p.processStuckTransaction(context.Background(), parent), persistFailure)
 			ds.AssertNotCalled(t, "UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything)

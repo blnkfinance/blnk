@@ -34,7 +34,7 @@ import (
 
 // transactionInsertColumns is the column count of one transaction row in
 // RecordTransactions. It must match the VALUES tuple built there.
-const transactionInsertColumns = 16
+const transactionInsertColumns = 18
 
 // MaxRecordTransactionsBatch caps the rows of one RecordTransactions
 // statement, well under Postgres' 65535 bind parameter limit.
@@ -83,7 +83,7 @@ func (d Datasource) RecordTransactions(ctx context.Context, txns []*model.Transa
 // the batch, and RecordTransaction reports its error.
 func (d Datasource) insertTransactionRows(ctx context.Context, txns []*model.Transaction) (map[string]bool, error) {
 	var sb strings.Builder
-	sb.WriteString(`INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date) VALUES `)
+	sb.WriteString(`INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date, inflight_expiry_date, inflight_commit_date) VALUES `)
 	args := make([]interface{}, 0, len(txns)*transactionInsertColumns)
 	rows := 0
 	for _, txn := range txns {
@@ -108,7 +108,7 @@ func (d Datasource) insertTransactionRows(ctx context.Context, txns []*model.Tra
 		}
 		sb.WriteByte(')')
 		args = append(args,
-			txn.TransactionID, txn.ParentTransaction, txn.Source, txn.Reference, amount, preciseAmount, txn.Precision, txn.Currency, txn.Destination, txn.Description, txn.Status, txn.CreatedAt.UTC(), metaDataJSON, txn.ScheduledFor.UTC(), txn.Hash, utcOrNil(txn.EffectiveDate),
+			txn.TransactionID, txn.ParentTransaction, txn.Source, txn.Reference, amount, preciseAmount, txn.Precision, txn.Currency, txn.Destination, txn.Description, txn.Status, txn.CreatedAt.UTC(), metaDataJSON, txn.ScheduledFor.UTC(), txn.Hash, utcOrNil(txn.EffectiveDate), timeOrNil(txn.InflightExpiryDate), timeOrNil(txn.InflightCommitDate),
 		)
 		rows++
 	}

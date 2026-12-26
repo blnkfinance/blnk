@@ -191,7 +191,7 @@ func TestRecordTransaction(t *testing.T) {
 	// Expect transaction insertion within the same atomic transaction.
 	// RecordTransaction applies precision before persist, so amount is the
 	// materialised AmountString ("10"), not the empty value on the input txn.
-	expectedSQL := `INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+	expectedSQL := `INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date, inflight_expiry_date, inflight_commit_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
 	mock.ExpectExec(regexp.QuoteMeta(expectedSQL)).WithArgs(
 		sqlmock.AnyArg(), // transaction_id
 		sqlmock.AnyArg(), // parent_transaction
@@ -209,6 +209,7 @@ func TestRecordTransaction(t *testing.T) {
 		sqlmock.AnyArg(), // scheduled_for
 		sqlmock.AnyArg(), // hash
 		sqlmock.AnyArg(), // effective_date
+		nil, nil,
 	).WillReturnResult(sqlmock.NewResult(1, 1))
 
 	// Commit atomic transaction (balance updates + transaction insert)
@@ -291,12 +292,13 @@ func TestRecordTransaction_AtomicRollback_InsertFails(t *testing.T) {
 
 	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(source).AddRow(destination))
 
-	expectedSQL := `INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+	expectedSQL := `INSERT INTO blnk.transactions(transaction_id, parent_transaction, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date, inflight_expiry_date, inflight_commit_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
 	mock.ExpectExec(regexp.QuoteMeta(expectedSQL)).WithArgs(
 		sqlmock.AnyArg(), sqlmock.AnyArg(), source, reference,
 		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 		destination, sqlmock.AnyArg(), sqlmock.AnyArg(),
 		sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+		nil, nil,
 	).WillReturnError(fmt.Errorf("database connection lost - simulated failure"))
 
 	mock.ExpectRollback()

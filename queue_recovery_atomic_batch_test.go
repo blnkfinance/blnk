@@ -191,8 +191,9 @@ func TestRecoverWithThreshold_AtomicBatchWaitsForItsFailedItem(t *testing.T) {
 	}
 	batch, other := model.GenerateUUIDWithSuffix("bulk"), model.GenerateUUIDWithSuffix("bulk")
 	first, second, elsewhere := stuckItem(batch, "ref_first"), stuckItem(batch, "ref_second"), stuckItem(other, "ref_elsewhere")
-	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, 100).
+	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).
 		Return([]*model.Transaction{first, second, elsewhere}, nil).Once()
+	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).Return(nil, nil).Once()
 	mockDS.On("GetTransactionsByParent", mock.Anything, mock.Anything, 100, int64(0)).Return([]*model.Transaction{}, nil)
 	mockDS.On("UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockDS.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(false, nil)

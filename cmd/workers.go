@@ -66,12 +66,29 @@ func (b *blnkInstance) processTransaction(ctx context.Context, t *asynq.Task) er
 
 	// The items of a queued atomic bulk request run one at a time under the
 	// batch lock; once the batch has failed, the rest are rejected unapplied.
-	return b.blnk.WithQueuedAtomicBatch(ctx, &txn, func(batchFailed bool) error {
+	err := b.blnk.WithQueuedAtomicBatch(ctx, &txn, func(batchFailed bool) error {
 		if batchFailed {
 			return handleTransactionRejection(ctx, b, &txn, blnk.ErrAtomicBatchFailed)
 		}
 		return b.recordQueuedTransaction(ctx, span, t, &txn, startTime)
 	})
+	return keepPending(ctx, b.cnf, txn.TransactionID, err)
+}
+
+// errKeepPending marks a failure that must not use up the task's last retry.
+var errKeepPending = errors.New("transaction kept pending")
+
+// keepPending holds a task that keeps failing for a reason other than the
+// transaction itself at its second-to-last attempt, so asynq goes on retrying
+// it at that backoff instead of archiving it, and it is never rejected.
+func keepPending(ctx context.Context, cfg *config.Configuration, transactionID string, err error) error {
+	retryCount, _ := asynq.GetRetryCount(ctx)
+	if err == nil || blnk.IsBusinessRejection(err) || !hasReachedMaxRetryAttempt(cfg, retryCount+1) {
+		return err
+	}
+	logrus.WithError(err).WithField("transaction_id", transactionID).
+		Error("Transaction still failing after its retries; keeping it pending until the cause clears")
+	return fmt.Errorf("%w: %w", errKeepPending, err)
 }
 
 // processQueuedAtomicBatch runs the items of a queued atomic bulk request in
@@ -101,7 +118,7 @@ func (b *blnkInstance) processQueuedAtomicBatch(ctx context.Context, t *asynq.Ta
 			return b.recordQueuedTransaction(ctx, span, t, txn, startTime)
 		})
 		if err != nil {
-			return err
+			return keepPending(ctx, b.cnf, txn.TransactionID, err)
 		}
 	}
 	return nil
@@ -156,7 +173,7 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 		}
 
 		retryCount, _ := asynq.GetRetryCount(ctx)
-		if hasReachedMaxRetryAttempt(b.cnf, retryCount) {
+		if blnk.IsBusinessRejection(err) && hasReachedMaxRetryAttempt(b.cnf, retryCount) {
 			logrus.WithFields(logrus.Fields{
 				"transaction_id": txn.TransactionID,
 				"retry_count":    retryCount,
@@ -225,7 +242,7 @@ func searchBackpressureRetryDelay(retryInterval time.Duration) asynq.RetryDelayF
 }
 
 func isWorkerFailure(err error) bool {
-	return err != nil && !errors.Is(err, search.ErrMemoryBackpressure)
+	return err != nil && !errors.Is(err, search.ErrMemoryBackpressure) && !errors.Is(err, errKeepPending)
 }
 
 func markWorkerSearchBackpressure(ctx context.Context, err error) error {
@@ -384,9 +401,9 @@ func (b *blnkInstance) processInflightExpiry(ctx context.Context, t *asynq.Task)
 		return err
 	}
 
-	// txnID is the action id so a retry of this task replays the void it
-	// already wrote instead of releasing the amount again.
-	retryable, err := b.blnk.RunInflightActionByParent(ctx, txnID, blnk.InflightActionVoid, big.NewInt(0), txnID)
+	// The fixed action id lets a retry of this task replay the void it already
+	// wrote instead of releasing the amount again.
+	retryable, err := b.blnk.RunInflightActionByParent(ctx, txnID, blnk.InflightActionVoid, big.NewInt(0), blnk.InflightTimerActionID)
 	if err != nil && retryable {
 		return err
 	}
@@ -487,6 +504,7 @@ func initializeWorkerServer(conf *config.Configuration, queues map[string]int) (
 			Concurrency:     conf.Queue.TransactionWorkerConcurrency,
 			Queues:          queues,
 			ShutdownTimeout: 30 * time.Second,
+			IsFailure:       isWorkerFailure,
 		},
 	), nil
 }
@@ -503,6 +521,7 @@ func initializeHotWorkerServer(conf *config.Configuration, queues map[string]int
 			Concurrency:     conf.Queue.HotQueueConcurrency,
 			Queues:          queues,
 			ShutdownTimeout: 30 * time.Second,
+			IsFailure:       isWorkerFailure,
 		},
 	), nil
 }

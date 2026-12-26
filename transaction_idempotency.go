@@ -51,8 +51,7 @@ import (
 // the fund-lineage metadata keys.
 //
 // Not compared: description, other meta_data keys, skip_queue and dry_run.
-// scheduled_for, inflight_expiry_date and inflight_commit_date are not stored
-// on the transaction row, so they cannot be compared either.
+// Neither are scheduled_for, inflight_expiry_date and inflight_commit_date.
 //
 // The unique reference index remains the only guard against double booking:
 // a request that loses a race on it looks the winner up and replays it.
