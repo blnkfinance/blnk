@@ -1099,15 +1099,29 @@ func (s *Blnk) findMatchingInternalTransactionWithClaims(ctx context.Context, ex
 
 	minAmount, maxAmount, minDate, maxDate, currency := s.calculateMatchingBounds(externalTxn, matchingRules)
 
+	fetchCandidates := func(ctx context.Context, id string, limit int, offset int64) ([]*model.Transaction, error) {
+		return s.datasource.GetTransactionsByCriteria(ctx, minAmount, maxAmount, currency, minDate, maxDate, limit, offset)
+	}
+	if rulesRequireExactReference(matchingRules) && isASCII(externalTxn.Reference) {
+		fetchCandidates = func(ctx context.Context, id string, limit int, offset int64) ([]*model.Transaction, error) {
+			if offset > 0 {
+				return nil, nil
+			}
+			candidates, err := s.datasource.GetTransactionsByReference(ctx, externalTxn.Reference)
+			if err != nil {
+				return nil, err
+			}
+			return filterTransactionsByBounds(candidates, minAmount, maxAmount, minDate, maxDate, currency), nil
+		}
+	}
+
 	_, err = s.ProcessTransactionInBatches(
 		searchCtx,
 		externalTxn.TransactionID,
 		big.NewInt(int64(externalTxn.Amount)),
 		conf.Transaction.MaxWorkers,
 		false, // Stream mode
-		func(ctx context.Context, id string, limit int, offset int64) ([]*model.Transaction, error) {
-			return s.datasource.GetTransactionsByCriteria(ctx, minAmount, maxAmount, currency, minDate, maxDate, limit, offset)
-		},
+		fetchCandidates,
 
 		func(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
 			defer wg.Done()
@@ -1734,4 +1748,64 @@ func (s *Blnk) calculateMatchingBounds(externalTxn *model.Transaction, matchingR
 	}
 
 	return minAmount, maxAmount, minDate, maxDate, currency
+}
+
+// rulesRequireExactReference reports whether every matching rule requires a
+// case-insensitive reference equals check. Those runs can look the reference
+// up directly instead of paging the ledger.
+func rulesRequireExactReference(matchingRules []model.MatchingRule) bool {
+	if len(matchingRules) == 0 {
+		return false
+	}
+	for _, rule := range matchingRules {
+		hasEquals := false
+		for _, criteria := range rule.Criteria {
+			if criteria.Field == "reference" && criteria.Operator == "equals" {
+				hasEquals = true
+				break
+			}
+		}
+		if !hasEquals {
+			return false
+		}
+	}
+	return true
+}
+
+func filterTransactionsByBounds(txns []*model.Transaction, minAmount, maxAmount *float64, minDate, maxDate *time.Time, currency *string) []*model.Transaction {
+	filtered := make([]*model.Transaction, 0, len(txns))
+	for _, txn := range txns {
+		if txn == nil {
+			continue
+		}
+		if currency != nil && *currency != "" && txn.Currency != *currency {
+			continue
+		}
+		if minAmount != nil && txn.Amount < *minAmount {
+			continue
+		}
+		if maxAmount != nil && txn.Amount > *maxAmount {
+			continue
+		}
+		if minDate != nil && txn.CreatedAt.Before(*minDate) {
+			continue
+		}
+		if maxDate != nil && txn.CreatedAt.After(*maxDate) {
+			continue
+		}
+		filtered = append(filtered, txn)
+	}
+	return filtered
+}
+
+// isASCII reports whether s contains only ASCII bytes. Postgres lower() agrees
+// with Go strings.EqualFold on ASCII regardless of database locale; non-ASCII
+// references fall back to the criteria scan so EqualFold semantics stay intact.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }

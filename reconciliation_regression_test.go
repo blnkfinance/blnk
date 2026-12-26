@@ -43,12 +43,17 @@ func reconRegressionEnv(t *testing.T) (*Blnk, database.IDataSource, *sql.DB) {
 	if err != nil {
 		t.Skipf("test database unavailable: %v", err)
 	}
-	raw, err := sql.Open("postgres", dsn)
-	require.NoError(t, err)
+	var raw *sql.DB
+	if pg, ok := ds.(*database.Datasource); ok && pg.Conn != nil {
+		raw = pg.Conn
+	} else {
+		raw, err = sql.Open("postgres", dsn)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = raw.Close() })
+	}
 	if err := raw.Ping(); err != nil {
 		t.Skipf("test database unavailable: %v", err)
 	}
-	t.Cleanup(func() { _ = raw.Close() })
 	core, err := NewBlnk(ds)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = core.Close() })
@@ -169,4 +174,87 @@ func TestReconRegression_BackToBackUploadsUseTheirOwnRows(t *testing.T) {
 		require.Len(t, seen, len(up.ids), "every external row of the upload should be unmatched exactly once")
 		require.Equal(t, len(up.ids), rec.UnmatchedTransactions)
 	}
+}
+
+// Exact-reference one_to_one matching must keep case-insensitive equals, queued
+// _q copies, currency filtering, and one-claim-per-internal semantics.
+func TestReconRegression_ExactReferenceLookupPreservesMatchSemantics(t *testing.T) {
+	core, ds, raw := reconRegressionEnv(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("rx%d", time.Now().UnixNano())
+
+	src, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: GeneralLedgerID, Indicator: prefix + "-src"})
+	require.NoError(t, err)
+	dst, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: GeneralLedgerID, Indicator: prefix + "-dst"})
+	require.NoError(t, err)
+	eurSrc, err := ds.CreateBalance(model.Balance{Currency: "EUR", LedgerID: GeneralLedgerID, Indicator: prefix + "-eursrc"})
+	require.NoError(t, err)
+	eurDst, err := ds.CreateBalance(model.Balance{Currency: "EUR", LedgerID: GeneralLedgerID, Indicator: prefix + "-eurdst"})
+	require.NoError(t, err)
+
+	post := func(ref, currency, source, dest string, amount float64, skipQueue bool) *model.Transaction {
+		txn, err := core.QueueTransaction(ctx, &model.Transaction{
+			Reference: ref, Source: source, Destination: dest, Amount: amount, Currency: currency,
+			AllowOverdraft: true, Precision: 100, SkipQueue: skipQueue,
+		})
+		require.NoError(t, err)
+		return txn
+	}
+
+	applied := post(prefix+"-Pay", "USD", src.BalanceID, dst.BalanceID, 10, true)
+	queued := post(prefix+"-queued", "USD", src.BalanceID, dst.BalanceID, 11, false)
+	queuedCopy := post(prefix+"-queued_q", "USD", src.BalanceID, dst.BalanceID, 11, true)
+	joined := post(prefix+"-part1 | "+prefix+"-part2", "USD", src.BalanceID, dst.BalanceID, 13, true)
+	nonASCII := post(prefix+"-οδος", "USD", src.BalanceID, dst.BalanceID, 14, true)
+	post(prefix+"-eur", "EUR", eurSrc.BalanceID, eurDst.BalanceID, 12, true)
+
+	rule, err := core.CreateMatchingRule(ctx, model.MatchingRule{Name: prefix, Criteria: []model.MatchingCriteria{{Field: "reference", Operator: "equals"}}})
+	require.NoError(t, err)
+
+	upload := model.GenerateUUIDWithSuffix("upload")
+	rows := []model.ExternalTransaction{
+		{ID: prefix + "-ext-case", Reference: prefix + "-pay", Amount: 10, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-q", Reference: queuedCopy.Reference, Amount: 11, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-plain-vs-q", Reference: prefix + "-queued", Amount: 11, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-eur", Reference: prefix + "-eur", Amount: 12, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-dup", Reference: prefix + "-PAY", Amount: 10, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-joined-part", Reference: prefix + "-PART2", Amount: 13, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-joined-whole", Reference: joined.Reference, Amount: 13, Currency: "USD", Date: time.Now(), Source: "test"},
+		{ID: prefix + "-ext-nonascii", Reference: prefix + "-ΟΔΟΣ", Amount: 14, Currency: "USD", Date: time.Now(), Source: "test"},
+	}
+	for i := range rows {
+		require.NoError(t, ds.RecordExternalTransaction(ctx, &rows[i], upload))
+	}
+
+	id, err := core.StartReconciliation(ctx, upload, "one_to_one", "", []string{rule.RuleID}, false)
+	require.NoError(t, err)
+	rec := reconWaitCompleted(t, ds, id)
+
+	matched := map[string]string{}
+	q, err := raw.Query(`SELECT external_transaction_id, internal_transaction_id FROM blnk.matches WHERE reconciliation_id = $1`, id)
+	require.NoError(t, err)
+	for q.Next() {
+		var ext, internal string
+		require.NoError(t, q.Scan(&ext, &internal))
+		matched[ext] = internal
+	}
+	require.NoError(t, q.Err())
+	require.NoError(t, q.Close())
+
+	caseMatched, caseOK := matched[prefix+"-ext-case"]
+	dupMatched, dupOK := matched[prefix+"-ext-dup"]
+	require.True(t, caseOK != dupOK, "exactly one of the two case-variant external rows may claim the same internal transaction")
+	if caseOK {
+		require.Equal(t, applied.TransactionID, caseMatched, "equals must ignore reference case")
+	} else {
+		require.Equal(t, applied.TransactionID, dupMatched, "equals must ignore reference case")
+	}
+	require.Equal(t, queuedCopy.TransactionID, matched[prefix+"-ext-q"], "an external _q reference must match the queued copy")
+	require.Equal(t, queued.TransactionID, matched[prefix+"-ext-plain-vs-q"], "equals must match the original reference, not the _q copy")
+	require.Equal(t, joined.TransactionID, matched[prefix+"-ext-joined-part"], "equals must match any part of a joined reference ignoring case")
+	require.NotContains(t, matched, prefix+"-ext-joined-whole", "equals compares against split parts, not the whole joined string")
+	require.Equal(t, nonASCII.TransactionID, matched[prefix+"-ext-nonascii"], "non-ASCII reference must preserve Go EqualFold semantics")
+	require.NotContains(t, matched, prefix+"-ext-eur", "currency prefilter must still reject a different currency")
+	require.Equal(t, 5, rec.MatchedTransactions)
+	require.Equal(t, 3, rec.UnmatchedTransactions)
 }

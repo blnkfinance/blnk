@@ -18,6 +18,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/blnkfinance/blnk/internal/request"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func setupHookRouter(t *testing.T, isMaster bool) *gin.Engine {
@@ -111,6 +113,16 @@ func TestRegisterHook(t *testing.T) {
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
 		assert.Equal(t, http.StatusCreated, resp.Code)
+
+		var created hooks.Hook
+		require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &created))
+		require.NotEmpty(t, created.ID)
+		t.Cleanup(func() {
+			del := httptest.NewRequest("DELETE", "/hooks/"+created.ID, nil)
+			delResp := httptest.NewRecorder()
+			router.ServeHTTP(delResp, del)
+			assert.Equal(t, http.StatusOK, delResp.Code)
+		})
 	})
 }
 
