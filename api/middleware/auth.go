@@ -102,6 +102,34 @@ type authzFailure struct {
 	message string
 }
 
+func missingIncludeReadPermission(route string, includes []string, scopes []string) Resource {
+	if route != "/balances/:id" && route != "/accounts/:id" {
+		return ""
+	}
+
+	for _, include := range includes {
+		var resource Resource
+		switch include {
+		case "identity":
+			resource = ResourceIdentities
+		case "ledger":
+			resource = ResourceLedgers
+		case "balance":
+			if route != "/accounts/:id" {
+				continue
+			}
+			resource = ResourceBalances
+		default:
+			continue
+		}
+
+		if !HasPermission(scopes, resource, http.MethodGet) {
+			return resource
+		}
+	}
+	return ""
+}
+
 func searchCollectionFromPath(path string) (string, bool) {
 	collection, ok := strings.CutPrefix(path, "/search/")
 	if !ok || collection == "" || collection == "reindex" || strings.Contains(collection, "/") {
@@ -407,6 +435,7 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 		// Check if API key has permission for this resource and method
 		action := methodToAction[c.Request.Method]
 		allowed := HasPermission(apiKey.Scopes, resource, c.Request.Method)
+
 		if c.Request.Method == http.MethodPost && isReadQueryPath(c.Request.URL.Path) {
 			action = ActionRead
 			allowed = allowed || HasPermission(apiKey.Scopes, resource, http.MethodGet)
@@ -414,6 +443,15 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 		if !allowed {
 			abortWithCode(c, apierror.ErrAuthInsufficientPermissions, "Insufficient permissions for "+string(resource)+":"+string(action))
 			return
+		}
+
+		if c.Request.Method == http.MethodGet {
+			missing := missingIncludeReadPermission(c.FullPath(), c.QueryArray("include"), apiKey.Scopes)
+			if missing != "" {
+				abortWithCode(c, apierror.ErrAuthInsufficientPermissions,
+					"Insufficient permissions for "+BuildScope(missing, ActionRead))
+				return
+			}
 		}
 
 		if failure := authorizeSearchCollections(c, apiKey.Scopes); failure != nil {
