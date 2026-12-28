@@ -273,6 +273,18 @@ func TestSchemaMigrationFields(t *testing.T) {
 	config.Schema.Name = CollectionLedgers
 	customRate := api.Field{Name: "rate", Type: "float"}
 	assert.Empty(t, schemaMigrationFields(config, []api.Field{amount, description, customRate}))
+
+	facet := true
+	sort := true
+	intField := api.Field{Name: "meta_data.rate_factor", Type: "int64", Facet: &facet, Optional: &optional, Sort: &sort}
+	arrayField := api.Field{Name: "meta_data.tags", Type: "int64[]", Optional: &optional}
+	floatField := api.Field{Name: "meta_data.rate_factor", Type: "float", Facet: &facet, Optional: &optional, Sort: &sort}
+	floatArray := api.Field{Name: "meta_data.tags", Type: "float[]", Optional: &optional}
+	assert.Equal(t, []api.Field{
+		{Name: "meta_data.rate_factor", Drop: &drop}, floatField,
+		{Name: "meta_data.tags", Drop: &drop}, floatArray,
+	}, schemaMigrationFields(config, []api.Field{amount, description, intField, arrayField}))
+	assert.Empty(t, schemaMigrationFields(config, []api.Field{amount, description, floatField, floatArray}))
 }
 
 func TestRequiredLegacyArrayFields(t *testing.T) {

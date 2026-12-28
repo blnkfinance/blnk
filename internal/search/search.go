@@ -325,7 +325,7 @@ func (t *TypesenseClient) processMetadata(data map[string]interface{}) error {
 			// If metadata is null, provide an empty object for object type schemas
 			data["meta_data"] = make(map[string]interface{})
 		} else if metaDataMap, ok := metaData.(map[string]interface{}); ok {
-			data["meta_data"] = metaDataMap
+			data["meta_data"] = coerceMetadataNumbers(metaDataMap)
 		} else {
 			// For backward compatibility, convert to string for old schemas
 			jsonString, err := json.Marshal(metaData)
@@ -521,6 +521,7 @@ func schemaMigrationFields(config CollectionConfig, existing []api.Field) []api.
 			changes = append(changes, api.Field{Name: field.Name, Drop: &drop}, field)
 		}
 	}
+	changes = append(changes, metadataIntegerFieldMigration(existing)...)
 	return changes
 }
 
