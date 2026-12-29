@@ -554,7 +554,8 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 		return
 	}
 
-	amount := model.ApplyPrecisionWithDBLookup(&model.Transaction{Amount: req.Amount, TransactionID: id}, ds.Conn)
+	requested := &model.Transaction{Amount: req.Amount, TransactionID: id}
+	amount := model.ApplyPrecisionWithDBLookup(requested, ds.Conn)
 
 	if req.PreciseAmount != nil {
 		if req.PreciseAmount.Sign() <= 0 {
@@ -562,6 +563,12 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
 			return
 		}
 		amount = req.PreciseAmount
+	} else if status == blnk.InflightActionCommit {
+		// ApplyPrecisionWithDBLookup set the hold's precision on requested.
+		if err := model.CheckAmountPrecision(req.Amount, requested.Precision); err != nil {
+			respondError(c, err)
+			return
+		}
 	}
 
 	if req.DryRun {
@@ -987,7 +994,12 @@ func (a Api) BulkCommitInflight(c *gin.Context) {
 		if it.PreciseAmount != nil {
 			amount = it.PreciseAmount
 		} else {
-			amount = model.ApplyPrecisionWithDBLookup(&model.Transaction{Amount: it.Amount, TransactionID: it.TransactionID}, ds.Conn)
+			requested := &model.Transaction{Amount: it.Amount, TransactionID: it.TransactionID}
+			amount = model.ApplyPrecisionWithDBLookup(requested, ds.Conn)
+			if err := model.CheckAmountPrecision(it.Amount, requested.Precision); err != nil {
+				respondError(c, fmt.Errorf("transactions[%d]: %w", i, err))
+				return
+			}
 		}
 		items[i] = blnk.BulkInflightItem{TransactionID: it.TransactionID, Amount: amount}
 	}

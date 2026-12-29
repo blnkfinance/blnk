@@ -40,7 +40,8 @@ func IsBusinessRejection(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, errInvalidQueuedCommit) {
+	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) ||
+		errors.Is(err, model.ErrPrecisionMismatch) || errors.Is(err, model.ErrInexactAmount) || errors.Is(err, errInvalidQueuedCommit) {
 		return true
 	}
 	var apiErr apierror.APIError

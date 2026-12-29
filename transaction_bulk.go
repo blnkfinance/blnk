@@ -719,9 +719,9 @@ func (l *Blnk) createBulkTransactions(ctx context.Context, req *model.BulkTransa
 	}
 
 	// An atomic batch is all or nothing, so refuse it up front when any item
-	// names a balance in a different currency, before anything is queued.
+	// names a balance in a different currency or precision, before anything is queued.
 	if req.Atomic {
-		if err := l.validateTransactionCurrencies(ctx, req.Transactions...); err != nil {
+		if err := l.validateTransactionUnits(ctx, req.Transactions...); err != nil {
 			span.RecordError(err)
 			failed()
 			return nil, err

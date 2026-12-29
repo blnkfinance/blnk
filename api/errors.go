@@ -199,6 +199,10 @@ func classifySentinel(err error) (apierror.ErrorCode, bool) {
 		return apierror.ErrGenResourceLocked, true
 	case errors.Is(err, coremodel.ErrCurrencyMismatch):
 		return apierror.ErrTxnCurrencyMismatch, true
+	case errors.Is(err, coremodel.ErrPrecisionMismatch):
+		return apierror.ErrTxnPrecisionMismatch, true
+	case errors.Is(err, coremodel.ErrInexactAmount):
+		return apierror.ErrTxnInvalidAmount, true
 	case errors.Is(err, model2.ErrPrecisionMustBeInteger):
 		return apierror.ErrTxnPrecisionNotInteger, true
 	case errors.Is(err, blnk.ErrEntityNotFound):
@@ -228,6 +232,7 @@ type messagePattern struct {
 var messagePatterns = []messagePattern{
 	// Transactions
 	{[]string{"currency mismatch"}, apierror.ErrTxnCurrencyMismatch},
+	{[]string{"precision mismatch"}, apierror.ErrTxnPrecisionMismatch},
 	{[]string{"transaction", "not found"}, apierror.ErrTxnNotFound},
 	{[]string{"not in inflight status"}, apierror.ErrTxnNotInflight},
 	{[]string{"Transaction already committed"}, apierror.ErrTxnAlreadyCommitted},

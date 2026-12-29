@@ -174,7 +174,7 @@ func TestGetBalanceByID_Success(t *testing.T) {
 
 	// Use the exact query in your code and fix the typo for 'indicator'
 	query := `
-		SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy
+		SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, ` + balancePrecisionColumn + `
 		FROM ( SELECT * FROM blnk.balances WHERE balance_id = $1 ) AS b
 	`
 
@@ -182,8 +182,8 @@ func TestGetBalanceByID_Success(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(query)).
 		WithArgs("bln1").
 		WillReturnRows(sqlmock.NewRows([]string{
-			"balance_id", "balance", "credit_balance", "debit_balance", "currency", "ledger_id", "identity_id", "created_at", "meta_data", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "version", "indicator", "track_fund_lineage", "allocation_strategy",
-		}).AddRow(balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.Currency, balance.LedgerID, "", time.Now(), metaDataJSON, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO"))
+			"balance_id", "balance", "credit_balance", "debit_balance", "currency", "ledger_id", "identity_id", "created_at", "meta_data", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "version", "indicator", "track_fund_lineage", "allocation_strategy", "precision",
+		}).AddRow(balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.Currency, balance.LedgerID, "", time.Now(), metaDataJSON, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO", 100))
 
 	retrievedBalance, err := ds.GetBalanceByID("bln1", []string{}, false)
 	assert.NoError(t, err)
@@ -449,19 +449,19 @@ func TestGetBalanceByID_WithQueuedTransactions(t *testing.T) {
 
 	// First, expect the balance query
 	mock.ExpectQuery(regexp.QuoteMeta(`
-        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy
+        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, ` + balancePrecisionColumn + `
         FROM ( SELECT * FROM blnk.balances WHERE balance_id = $1 ) AS b
     `)).WithArgs("bln1").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"balance_id", "balance", "credit_balance", "debit_balance", "currency",
 			"ledger_id", "identity_id", "created_at", "meta_data",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"version", "indicator", "track_fund_lineage", "allocation_strategy",
+			"version", "indicator", "track_fund_lineage", "allocation_strategy", "precision",
 		}).AddRow(
 			balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(),
 			balance.DebitBalance.String(), balance.Currency,
 			balance.LedgerID, "", time.Now(), metaDataJSON, balance.Balance.String(),
-			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO",
+			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO", 100,
 		))
 
 	queuedTxn := model.Transaction{
@@ -536,19 +536,19 @@ func TestGetBalanceByID_WithoutQueuedTransactions(t *testing.T) {
 
 	// Only expect the balance query, not the queued transactions query
 	mock.ExpectQuery(regexp.QuoteMeta(`
-        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy
+        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, ` + balancePrecisionColumn + `
         FROM ( SELECT * FROM blnk.balances WHERE balance_id = $1 ) AS b
     `)).WithArgs("bln1").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"balance_id", "balance", "credit_balance", "debit_balance", "currency",
 			"ledger_id", "identity_id", "created_at", "meta_data",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"version", "indicator", "track_fund_lineage", "allocation_strategy",
+			"version", "indicator", "track_fund_lineage", "allocation_strategy", "precision",
 		}).AddRow(
 			balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(),
 			balance.DebitBalance.String(), balance.Currency,
 			balance.LedgerID, "", time.Now(), metaDataJSON, balance.Balance.String(),
-			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO",
+			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO", 100,
 		))
 
 	// Execute GetBalanceByID with withQueued=false
@@ -598,19 +598,19 @@ func TestGetBalanceByID_WithQueuedTransactions_HasAppliedChild(t *testing.T) {
 
 	// Expect the balance query
 	mock.ExpectQuery(regexp.QuoteMeta(`
-        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy
+        SELECT b.balance_id, b.balance, b.credit_balance, b.debit_balance, b.currency, b.ledger_id, COALESCE(b.identity_id, '') as identity_id, b.created_at, b.meta_data, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.version, b.indicator, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, ` + balancePrecisionColumn + `
         FROM ( SELECT * FROM blnk.balances WHERE balance_id = $1 ) AS b
     `)).WithArgs("bln1").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"balance_id", "balance", "credit_balance", "debit_balance", "currency",
 			"ledger_id", "identity_id", "created_at", "meta_data",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"version", "indicator", "track_fund_lineage", "allocation_strategy",
+			"version", "indicator", "track_fund_lineage", "allocation_strategy", "precision",
 		}).AddRow(
 			balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(),
 			balance.DebitBalance.String(), balance.Currency,
 			balance.LedgerID, "", time.Now(), metaDataJSON, balance.Balance.String(),
-			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO",
+			balance.CreditBalance.String(), balance.DebitBalance.String(), 1, balance.Indicator, false, "FIFO", 100,
 		))
 
 	// All QUEUED transactions have APPLIED children, so sums are zero
@@ -642,7 +642,7 @@ func TestGetBalanceByIDLite_Success(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE balance_id = $1
     `
@@ -656,12 +656,12 @@ func TestGetBalanceByIDLite_Success(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "precision",
 		}).AddRow(
 			"bln_123", "ACC001", "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "", metaDataJSON,
+			time.Now(), 1, false, "FIFO", "", metaDataJSON, 100,
 		))
 
 	balance, err := ds.GetBalanceByIDLite("bln_123")
@@ -691,7 +691,7 @@ func TestGetBalanceByIDLite_NilMetaData(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE balance_id = $1
     `
@@ -702,12 +702,12 @@ func TestGetBalanceByIDLite_NilMetaData(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "precision",
 		}).AddRow(
 			"bln_123", "ACC001", "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "", nil,
+			time.Now(), 1, false, "FIFO", "", nil, 100,
 		))
 
 	balance, err := ds.GetBalanceByIDLite("bln_123")
@@ -727,7 +727,7 @@ func TestGetBalanceByIDLite_NotFound(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE balance_id = $1
     `
@@ -755,7 +755,7 @@ func TestGetBalanceByIDLite_NullIndicator(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE balance_id = $1
     `
@@ -766,12 +766,12 @@ func TestGetBalanceByIDLite_NullIndicator(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "precision",
 		}).AddRow(
 			"bln_123", nil, "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "", nil,
+			time.Now(), 1, false, "FIFO", "", nil, 100,
 		))
 
 	balance, err := ds.GetBalanceByIDLite("bln_123")
@@ -791,7 +791,7 @@ func TestGetBalancesByIDsLite_Success(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, ` + balancePrecisionColumn + `
 		FROM blnk.balances
 		WHERE balance_id = ANY($1)
 	`
@@ -802,17 +802,17 @@ func TestGetBalancesByIDsLite_Success(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "precision",
 		}).AddRow(
 			"bln_123", "ACC001", "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "",
+			time.Now(), 1, false, "FIFO", "", 100,
 		).AddRow(
 			"bln_456", "ACC002", "USD", "ldg_001",
 			"200000", "120000", "80000",
 			"10000", "6000", "4000",
-			time.Now(), 2, true, "LIFO", "idt_001",
+			time.Now(), 2, true, "LIFO", "idt_001", 100,
 		))
 
 	ctx := context.Background()
@@ -858,7 +858,7 @@ func TestGetBalancesByIDsLite_PartialResults(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, ` + balancePrecisionColumn + `
 		FROM blnk.balances
 		WHERE balance_id = ANY($1)
 	`
@@ -870,12 +870,12 @@ func TestGetBalancesByIDsLite_PartialResults(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "precision",
 		}).AddRow(
 			"bln_123", "ACC001", "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "",
+			time.Now(), 1, false, "FIFO", "", 100,
 		))
 
 	ctx := context.Background()
@@ -897,7 +897,7 @@ func TestGetBalanceByIndicator_Success(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE indicator = $1 AND currency = $2
     `
@@ -908,12 +908,12 @@ func TestGetBalanceByIndicator_Success(t *testing.T) {
 			"balance_id", "indicator", "currency", "ledger_id",
 			"balance", "credit_balance", "debit_balance",
 			"inflight_balance", "inflight_credit_balance", "inflight_debit_balance",
-			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id",
+			"created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "precision",
 		}).AddRow(
 			"bln_123", "ACC001", "USD", "ldg_001",
 			"100000", "60000", "40000",
 			"5000", "3000", "2000",
-			time.Now(), 1, false, "FIFO", "",
+			time.Now(), 1, false, "FIFO", "", 100,
 		))
 
 	balance, err := ds.GetBalanceByIndicator("ACC001", "USD")
@@ -936,7 +936,7 @@ func TestGetBalanceByIndicator_NotFound(t *testing.T) {
 	ds := Datasource{Conn: db}
 
 	query := `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, ` + balancePrecisionColumn + `
        FROM blnk.balances
        WHERE indicator = $1 AND currency = $2
     `

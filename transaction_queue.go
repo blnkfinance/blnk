@@ -85,6 +85,10 @@ func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transact
 
 	// Initialize transaction metadata and status
 	originalRef := transaction.Reference
+	if err := transaction.ValidateAmountPrecision(); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 	setTransactionMetadata(transaction)
 	if err := transaction.ValidateAmount(); err != nil {
 		span.RecordError(err)
@@ -111,7 +115,7 @@ func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transact
 	var err error
 	if len(transaction.Sources) > 0 || len(transaction.Destinations) > 0 {
 		// Refuse the whole split before any leg is saved or applied.
-		if err = l.validateTransactionCurrencies(ctx, transaction); err != nil {
+		if err = l.validateTransactionUnits(ctx, transaction); err != nil {
 			span.RecordError(err)
 			return nil, err
 		}
@@ -432,7 +436,7 @@ func (l *Blnk) validateSplitLegs(ctx context.Context, legs []*model.Transaction)
 			}
 			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
 		}
-		if err := l.checkTransactionCurrencyBeforeResolving(leg); err != nil {
+		if err := l.checkTransactionUnitsBeforeResolving(leg); err != nil {
 			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
 		}
 		if err := l.ensureSplitBalanceExists(leg.Source, leg.Currency); err != nil {
@@ -581,7 +585,7 @@ func (l *Blnk) applySplitLegs(ctx context.Context, span trace.Span, legs []*mode
 		if err != nil {
 			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
 		}
-		if err := checkTransactionCurrency(txn, sourceBalance, destinationBalance); err != nil {
+		if err := checkTransactionUnits(txn, sourceBalance, destinationBalance); err != nil {
 			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
 		}
 

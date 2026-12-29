@@ -289,10 +289,10 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 			p.updateRecoveryMetadata(ctx, stuckTxn, attempts, recoveryStatusAlreadyProcessed)
 			return nil
 		}
-		// Same handling as the queue worker: an overdraft limit or currency will
-		// not change on a retry, other business failures get a few, and an
-		// infrastructure failure never rejects the transaction.
-		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) ||
+		// Same handling as the queue worker: an overdraft limit, currency or
+		// precision will not change on a retry, other business failures get a
+		// few, and an infrastructure failure never rejects the transaction.
+		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) ||
 			(attempts > p.maxRecoveryAttempts && IsBusinessRejection(err)) {
 			logrus.Warnf("Stuck transaction %s cannot be posted, rejecting: %v", stuckTxn.TransactionID, err)
 			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())

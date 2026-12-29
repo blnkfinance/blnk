@@ -499,6 +499,10 @@ func (transaction *Transaction) validate() error {
 // UpdateBalances updates the balances for both the source and destination based on the transaction details.
 // It ensures precision is applied and checks for overdraft before updating.
 func UpdateBalances(transaction *Transaction, source, destination *Balance) error {
+	if err := transaction.ValidateAmountPrecision(); err != nil {
+		return err
+	}
+
 	// Apply precision to get precise amount
 	transaction.PreciseAmount = ApplyPrecision(transaction)
 	err := transaction.validate()
@@ -525,6 +529,9 @@ func UpdateBalances(transaction *Transaction, source, destination *Balance) erro
 	// hold but the un-rated amount on commit.)
 	destination.addCredit(transaction.PreciseAmount, transaction.Inflight)
 	destination.computeBalance(transaction.Inflight)
+
+	// The first posting fixes the precision each balance is held in.
+	source.Precision, destination.Precision = transaction.Precision, transaction.Precision
 
 	return nil
 }

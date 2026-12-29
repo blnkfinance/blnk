@@ -193,6 +193,8 @@ func TestIsBusinessRejection(t *testing.T) {
 		(&model.Balance{}).CommitInflightDebit(&model.Transaction{PreciseAmount: big.NewInt(1), Precision: 1}),
 		model.ErrOverdraftLimitExceeded,
 		model.ErrCurrencyMismatch,
+		model.ErrPrecisionMismatch,
+		model.ErrInexactAmount,
 		apierror.NewAPIError(apierror.ErrBalNotFound, "Balance with ID 'x' not found", nil),
 		(&Blnk{}).checkTransactionCommitStatus(new(big.Int)),
 		errInvalidQueuedCommit,

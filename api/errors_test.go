@@ -113,6 +113,8 @@ func TestRespondErrorSentinels(t *testing.T) {
 		{redlock.ErrLockWaitTimeout, apierror.ErrGenResourceLocked, http.StatusLocked},
 		{model2.ErrPrecisionMustBeInteger, apierror.ErrTxnPrecisionNotInteger, http.StatusBadRequest},
 		{&coremodel.CurrencyMismatchError{TransactionCurrency: "USD", Role: "source", BalanceID: "bln_1", BalanceCurrency: "NGN"}, apierror.ErrTxnCurrencyMismatch, http.StatusBadRequest},
+		{coremodel.ErrPrecisionMismatch, apierror.ErrTxnPrecisionMismatch, http.StatusBadRequest},
+		{coremodel.ErrInexactAmount, apierror.ErrTxnInvalidAmount, http.StatusBadRequest},
 		{sql.ErrNoRows, apierror.ErrGenNotFound, http.StatusNotFound},
 	}
 	for _, tt := range tests {

@@ -34,8 +34,8 @@ func TestUpdateBalancePair_OneStatementInBalanceIDOrder(t *testing.T) {
 	defer done()
 	src, dst := pairBalance("bln_b", 4), pairBalance("bln_a", 9)
 	mock.ExpectQuery(regexp.QuoteMeta("UPDATE blnk.balances AS b")).
-		WithArgs("bln_a", "1", "1", "0", "0", "0", "0", "", sqlmock.AnyArg(), int64(9),
-			"bln_b", "1", "1", "0", "0", "0", "0", "", sqlmock.AnyArg(), int64(4)).
+		WithArgs("bln_a", "1", "1", "0", "0", "0", "0", "", sqlmock.AnyArg(), int64(9), int64(0),
+			"bln_b", "1", "1", "0", "0", "0", "0", "", sqlmock.AnyArg(), int64(4), int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow("bln_a").AddRow("bln_b"))
 
 	require.NoError(t, updateBalancePair(context.Background(), tx, src, dst))
