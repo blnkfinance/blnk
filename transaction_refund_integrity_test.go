@@ -197,3 +197,54 @@ func TestRefundRetryRecognizesHistoricalVoidReversals(t *testing.T) {
 		})
 	}
 }
+
+// A refund counts from the day it is made: past balances keep showing the
+// payment. The rollback of a failed batch is dated to the item it reverses, so
+// that no past balance shows a payment that never stood.
+func TestRefundCountsInPastBalancesFromTheDayItIsMade(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	ctx := context.Background()
+	paidOn, between := time.Now().AddDate(0, 0, -10), time.Now().AddDate(0, 0, -5)
+	pay := func(t *testing.T, parent string, on time.Time) (paid *model.Transaction, destination string) {
+		src, dst := newBalancePair(t, ds)
+		paid, err := b.QueueTransaction(ctx, &model.Transaction{
+			Reference: model.GenerateUUIDWithSuffix("ref"), ParentTransaction: parent,
+			Source: src.BalanceID, Destination: dst.BalanceID, Amount: 100, Precision: 100, Currency: "USD",
+			AllowOverdraft: true, SkipQueue: true, EffectiveDate: &on,
+		})
+		require.NoError(t, err)
+		return paid, dst.BalanceID
+	}
+	requireBalances := func(t *testing.T, id, past, now string) {
+		t.Helper()
+		at, err := ds.GetBalanceAtTime(ctx, id, between, false)
+		require.NoError(t, err)
+		require.Equal(t, past, at.Balance.String(), "balance between the payment and its reversal")
+		require.Equal(t, now, balanceOf(t, ds, id), "balance now")
+	}
+
+	t.Run("refund", func(t *testing.T) {
+		paid, destination := pay(t, "", paidOn)
+		requireBalances(t, destination, "10000", "10000")
+		_, err := b.RefundTransaction(ctx, paid.TransactionID, true)
+		require.NoError(t, err)
+		requireBalances(t, destination, "10000", "0")
+	})
+	t.Run("batch rollback", func(t *testing.T) {
+		batch := model.GenerateUUIDWithSuffix("bulk")
+		_, destination := pay(t, batch, paidOn)
+		refunded, err := b.refundBatchTransactions(ctx, batch)
+		require.NoError(t, err)
+		require.Equal(t, 1, refunded)
+		requireBalances(t, destination, "0", "0")
+	})
+	t.Run("refund of a payment dated ahead", func(t *testing.T) {
+		dueOn := time.Now().AddDate(0, 0, 10)
+		paid, destination := pay(t, "", dueOn)
+		_, err := b.RefundTransaction(ctx, paid.TransactionID, true)
+		require.NoError(t, err)
+		at, err := ds.GetBalanceAtTime(ctx, destination, time.Now().AddDate(0, 0, 5), false)
+		require.NoError(t, err)
+		require.Equal(t, "0", at.Balance.String(), "the refund does not count before the payment does")
+	})
+}

@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"time"
 
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
@@ -195,6 +196,10 @@ type RefundOptions struct {
 	// struct fields when it is queued, so a value in this map does not change
 	// those controls.
 	MetaData map[string]interface{}
+
+	// keepEffectiveDate dates the reversal to the original. The rollback of a
+	// failed batch sets it, so that the batch leaves no trace in past balances.
+	keepEffectiveDate bool
 }
 
 // prepareRefundTransaction creates and configures a new transaction object for the refund.
@@ -213,6 +218,12 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	newTransaction.Reference = model.RefundReference(originalTxn.TransactionID)
 	newTransaction.ParentTransaction = originalTxn.TransactionID
 	newTransaction.SkipQueue = opts.SkipQueue
+	// A refund happens when it is made. Dated to the original, it would erase
+	// the payment from the balances of every day in between. The refund of a
+	// payment dated ahead still cancels it on that date.
+	if !opts.keepEffectiveDate && originalTxn.GetEffectiveDate().Before(time.Now()) {
+		newTransaction.EffectiveDate = nil
+	}
 
 	if opts.Description != "" {
 		newTransaction.Description = opts.Description
