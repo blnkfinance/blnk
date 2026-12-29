@@ -18,11 +18,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/blnkfinance/blnk"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/brianvoe/gofakeit/v6"
 	"github.com/hibiken/asynq"
@@ -192,5 +194,142 @@ func TestWorker_AtomicBatchRejectionRollsBackEarlierItemsAndRejectsLaterOnes(t *
 			assert.Equal(t, 2, bt.underBatch(t, `status = 'REJECTED'`))
 			assert.Len(t, bulkFailedWebhooks(t, bt.inspector, bt.b.cnf.Queue.WebhookQueue, bt.id), 1)
 		})
+	}
+}
+
+// A leg the worker refuses fails a queued atomic split: what the split paid
+// before it is rolled back, and the legs after it are rejected without being
+// applied. A split that is not atomic keeps the legs that can be paid.
+func TestWorker_AtomicSplitRejectionRollsBackEarlierLegsAndRejectsLaterOnes(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		atomic, inflight bool
+	}{
+		{name: "atomic", atomic: true},
+		{name: "atomic inflight", atomic: true, inflight: true},
+		{name: "not atomic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCmdTestInstance(t)
+			b.cnf.Queue.TransactionQueue = "transaction_queue_cmd_test_split_" + strings.ToLower(gofakeit.LetterN(8))
+			ctx := context.Background()
+			ds := b.blnk.GetDataSource()
+			payer, _ := createBalancePair(t, b)
+			first, second := createBalancePair(t, b)
+			third, destination := createBalancePair(t, b)
+
+			// The second source stays empty.
+			for _, source := range []string{first.BalanceID, third.BalanceID} {
+				funding := queuedTransaction(payer.BalanceID, source, 100, true)
+				funding.SkipQueue = true
+				_, err := b.blnk.QueueTransaction(ctx, funding)
+				require.NoError(t, err)
+			}
+			_, err := b.blnk.QueueTransaction(ctx, &model.Transaction{
+				Reference: "ref_" + gofakeit.UUID(), Destination: destination.BalanceID,
+				Amount: 300, Precision: 100, Currency: "USD", Atomic: tc.atomic, Inflight: tc.inflight,
+				Sources: []model.Distribution{
+					{Identifier: first.BalanceID, Distribution: "100"},
+					{Identifier: second.BalanceID, Distribution: "100"},
+					{Identifier: third.BalanceID, Distribution: "100"},
+				},
+			})
+			require.NoError(t, err)
+
+			inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: b.cnf.Redis.Dns})
+			queue := b.cnf.Queue.TransactionQueue + "_1"
+			t.Cleanup(func() {
+				_ = inspector.DeleteQueue(queue, true)
+				_ = inspector.Close()
+			})
+			queued, err := inspector.ListPendingTasks(queue)
+			require.NoError(t, err)
+			require.Len(t, queued, 3)
+			legs := make(map[string]model.Transaction, len(queued))
+			tasks := make(map[string]*asynq.Task, len(queued))
+			for _, info := range queued {
+				var leg model.Transaction
+				require.NoError(t, json.Unmarshal(info.Payload, &leg))
+				legs[leg.Source], tasks[leg.Source] = leg, asynq.NewTask(info.Type, info.Payload)
+			}
+			for _, source := range []string{first.BalanceID, second.BalanceID, third.BalanceID} {
+				require.NoError(t, b.processTransaction(ctx, tasks[source]))
+			}
+
+			paid := "0"
+			if !tc.atomic {
+				paid = "20000"
+			}
+			got, err := ds.GetBalanceByIDLite(destination.BalanceID)
+			require.NoError(t, err)
+			assert.Equal(t, paid, got.Balance.String(), "paid to the destination")
+			assert.Equal(t, "0", got.InflightBalance.String(), "held for the destination")
+
+			last, err := ds.GetTransactionByRef(ctx, legs[third.BalanceID].Reference)
+			require.NoError(t, err)
+			if tc.atomic {
+				assert.Equal(t, "REJECTED", last.Status, "the leg after the refused one")
+				assert.Contains(t, last.MetaData["blnk_rejection_reason"], "another transaction in this atomic batch was rejected")
+			} else {
+				assert.Equal(t, "APPLIED", last.Status)
+			}
+		})
+	}
+}
+
+// A leg that rounds to zero has nothing to move, so it does not fail the atomic
+// split: the other legs are paid in full, and a retry is answered as a replay.
+func TestWorker_AtomicSplitZeroLegDoesNotFailTheSplit(t *testing.T) {
+	b := newCmdTestInstance(t)
+	b.cnf.Queue.TransactionQueue = "transaction_queue_cmd_test_zero_leg_" + strings.ToLower(gofakeit.LetterN(8))
+	ctx := context.Background()
+	payer, source := createBalancePair(t, b)
+	first, second := createBalancePair(t, b)
+	third, _ := createBalancePair(t, b)
+
+	funding := queuedTransaction(payer.BalanceID, source.BalanceID, 100, true)
+	funding.SkipQueue = true
+	_, err := b.blnk.QueueTransaction(ctx, funding)
+	require.NoError(t, err)
+	reference := "ref_" + gofakeit.UUID()
+	send := func() bool {
+		_, replayed, err := b.blnk.QueueTransactionIdempotent(ctx, &model.Transaction{
+			Reference: reference, Source: source.BalanceID,
+			Amount: 100, Precision: 100, Currency: "USD", Atomic: true,
+			Destinations: []model.Distribution{
+				{Identifier: first.BalanceID, Distribution: "60"},
+				{Identifier: second.BalanceID, Distribution: "left"},
+				{Identifier: third.BalanceID, Distribution: "40"},
+			},
+		}, blnk.IdempotencyAccess{ReadAll: true})
+		require.NoError(t, err)
+		return replayed
+	}
+	require.False(t, send())
+	require.True(t, send(), "a retry is a replay")
+
+	inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: b.cnf.Redis.Dns})
+	queue := b.cnf.Queue.TransactionQueue + "_1"
+	t.Cleanup(func() {
+		_ = inspector.DeleteQueue(queue, true)
+		_ = inspector.Close()
+	})
+	queued, err := inspector.ListPendingTasks(queue)
+	require.NoError(t, err)
+	require.Len(t, queued, 2)
+	legs := make(map[string]*asynq.Task, len(queued))
+	for _, info := range queued {
+		var leg model.Transaction
+		require.NoError(t, json.Unmarshal(info.Payload, &leg))
+		legs[leg.Destination] = asynq.NewTask(info.Type, info.Payload)
+	}
+	for _, leg := range []struct{ destination, paid string }{
+		{first.BalanceID, "6000"},
+		{third.BalanceID, "4000"},
+	} {
+		require.NoError(t, b.processTransaction(ctx, legs[leg.destination]))
+		got, err := b.blnk.GetDataSource().GetBalanceByIDLite(leg.destination)
+		require.NoError(t, err)
+		assert.Equal(t, leg.paid, got.Balance.String())
 	}
 }

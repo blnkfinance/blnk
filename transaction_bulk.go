@@ -403,23 +403,23 @@ func atomicBatchProgressKey(batchID string) string { return "atomic-batch-progre
 func atomicBatchPendingKey(batchID string) string  { return "atomic-batch-pending:" + batchID }
 
 // queuedAtomicBatchID returns the batch id of txn when it is a queued item of
-// an atomic bulk request. A refund of such an item copies its metadata, but
-// the rollback applies its refunds directly, and a queued refund gets its own
-// QUEUED_PARENT_TRANSACTION, so a refund is not taken for a batch item.
+// an atomic bulk request, or a queued leg of an atomic split, whose batch id is
+// the id of the split. For a single payment it is the payment's own id. A refund
+// is not atomic, so it is not taken for a batch item.
 func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 	if !txn.Atomic || txn.MetaData == nil {
 		return "", false
 	}
 	batchID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
-	if !strings.HasPrefix(batchID, "bulk_") {
+	if batchID == "" {
 		return "", false
 	}
 	return batchID, true
 }
 
 // WithQueuedAtomicBatch runs process for a queued item of an atomic bulk
-// request while holding the batch lock, and tells it whether the batch has
-// already failed. The items of one batch are thus applied one at a time: when
+// request or split while holding the batch lock, and tells it whether the batch
+// has already failed. The items of one batch are thus applied one at a time: when
 // one is rejected, the rollback sees every item applied before it, and no item
 // is applied after it. When the item has landed, it reports the batch if that
 // was the last item an async request was waiting for. Any other transaction
@@ -427,6 +427,10 @@ func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 func (l *Blnk) WithQueuedAtomicBatch(ctx context.Context, txn *model.Transaction, process func(batchFailed bool) error) error {
 	batchID, ok := queuedAtomicBatchID(txn)
 	if !ok {
+		return process(false)
+	}
+	// A single payment is its own batch, and its queue copy has it as parent.
+	if batchID == txn.ParentTransaction && !strings.HasPrefix(batchID, "bulk_") {
 		return process(false)
 	}
 

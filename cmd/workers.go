@@ -64,8 +64,8 @@ func (b *blnkInstance) processTransaction(ctx context.Context, t *asynq.Task) er
 		return err
 	}
 
-	// The items of a queued atomic bulk request run one at a time under the
-	// batch lock; once the batch has failed, the rest are rejected unapplied.
+	// The items of a queued atomic bulk request or split run one at a time under
+	// the batch lock; once the batch has failed, the rest are rejected unapplied.
 	err := b.blnk.WithQueuedAtomicBatch(ctx, &txn, func(batchFailed bool) error {
 		if batchFailed {
 			return handleTransactionRejection(ctx, b, &txn, blnk.ErrAtomicBatchFailed)

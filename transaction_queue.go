@@ -362,6 +362,12 @@ func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*mod
 		return nil, err
 	}
 
+	// A leg that rounds to zero is not recorded, as on the direct path. The
+	// worker would reject it, and that would fail the whole atomic split.
+	if transactions[0].Atomic {
+		transactions = slices.DeleteFunc(slices.Clone(transactions), isZeroPreciseAmount)
+	}
+
 	// Resolve every leg before writing any. Saving the legs one at a time left
 	// the earlier legs QUEUED when a later one failed (an unknown balance, a
 	// reused reference), and recovery would then post part of the payment.

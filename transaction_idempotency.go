@@ -507,8 +507,10 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 	expected, recorded := 0, 0
 	parent := ""
 	for i, leg := range legs {
-		// A leg that rounds to zero is not recorded by the direct path.
-		if !queued && leg.PreciseAmount != nil && leg.PreciseAmount.Sign() == 0 {
+		// A leg that rounds to zero is recorded only by the queued path, and
+		// not in an atomic split.
+		_, legStored := existing[legRef(i)]
+		if !legStored && leg.PreciseAmount != nil && leg.PreciseAmount.Sign() == 0 {
 			continue
 		}
 		expected++

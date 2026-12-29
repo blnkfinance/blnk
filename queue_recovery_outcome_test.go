@@ -109,7 +109,9 @@ func TestQueueRecoveryAtomicSiblingLookupFailureRemainsRetryable(t *testing.T) {
 	parent.MetaData["QUEUED_PARENT_TRANSACTION"] = "txn_atomic_parent"
 	failure := errors.New("sibling read unavailable")
 	ds.On("BatchHasRejectedTransaction", mock.Anything, "txn_atomic_parent").Return(false, failure).Once()
-	p := NewQueuedTransactionRecoveryProcessor(&Blnk{datasource: ds})
+	b, _, _ := setupMetadataQueuesBlnk(t, ds, "")
+	b.Config().Transaction.LockDuration = time.Minute
+	p := NewQueuedTransactionRecoveryProcessor(b)
 	p.processQueuedTransaction = func(context.Context, *model.Transaction, bool) (transactionExecutionResult, error) {
 		t.Fatal("uncertain atomic state must not execute a debit")
 		return transactionExecutionResult{}, nil
