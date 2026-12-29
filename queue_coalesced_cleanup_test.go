@@ -329,11 +329,13 @@ func TestSplitLegsGetTheirOwnTasksAndAreCleanedUp(t *testing.T) {
 	updateSplitTransactions(legs, original.TransactionID, original.Reference)
 	copies := make([]*model.Transaction, 0, len(legs))
 	for _, leg := range legs {
-		// processSplitTransactions saves each leg as its own row, then copies it.
+		// saveQueuedLegs saves each leg as its own row, then copies it.
 		c := createQueueCopy(leg, leg.Reference)
 		copies = append(copies, c)
 	}
-	require.NoError(t, enqueueTransactions(ctx, q, original, copies))
+	for _, c := range copies {
+		require.NoError(t, q.Enqueue(ctx, c))
+	}
 	require.NotEqual(t, queuedTaskID(copies[0]), queuedTaskID(copies[1]))
 
 	queue := q.balanceQueueName("bln_src")

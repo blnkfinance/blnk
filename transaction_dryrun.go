@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/blnkfinance/blnk/internal/apierror"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/model"
 	"go.opentelemetry.io/otel/attribute"
@@ -150,15 +151,9 @@ func (l *Blnk) PreviewRefund(ctx context.Context, transactionID string) (*model.
 			return nil, err
 		}
 
-		if err := sameBalanceErr(source, destination); err != nil {
+		if err := l.moveBetweenBalances(ctx, refund, source.balance, destination.balance); err != nil {
 			preview.WouldApply = false
 			legErrors = append(legErrors, err)
-			continue
-		}
-
-		if applyErr := l.processBalances(ctx, refund, source.balance, destination.balance); applyErr != nil {
-			preview.WouldApply = false
-			legErrors = append(legErrors, applyErr)
 			continue
 		}
 
@@ -268,9 +263,7 @@ func (l *Blnk) previewSingleTransaction(ctx context.Context, transaction *model.
 	sourceAfter, destinationAfter := source.balance, destination.balance
 	if preview.Rejection == nil {
 		sourceCopy, destinationCopy := source.balance.Clone(), destination.balance.Clone()
-		if err := l.processBalances(ctx, transaction, sourceCopy, destinationCopy); err != nil {
-			preview.Rejection = previewRejection(err)
-		} else if err := sameBalanceErr(source, destination); err != nil {
+		if err := l.moveBetweenBalances(ctx, transaction, sourceCopy, destinationCopy); err != nil {
 			preview.Rejection = previewRejection(err)
 		} else {
 			preview.WouldApply = true
@@ -298,12 +291,9 @@ func (l *Blnk) previewSingleTransaction(ctx context.Context, transaction *model.
 // How the split would really execute decides how it is projected, mirroring
 // the same distinction the bulk endpoint makes:
 //
-//	skip_queue: true   processTxns records each leg synchronously, one after
-//	                    another, and stops at the first one that fails —
-//	                    later legs are never attempted. The projection
-//	                    carries balances forward across legs and stops
-//	                    projecting as soon as one fails, for the same
-//	                    reason: it never really ran either.
+//	skip_queue: true   the legs apply in order as one posting. The projection
+//	                    carries balances forward across legs, and a leg that
+//	                    fails leaves every balance as it was.
 //
 //	skip_queue: false  each leg is persisted and queued for independent
 //	                    async processing with no ordering guarantee, so one
@@ -337,6 +327,7 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 	// into another's the way it could for legs that will really run at
 	// different, uncoordinated times.
 	shared := newPreviewBalanceSet(l)
+	undo := shared.checkpoint()
 
 	for _, leg := range legs {
 		normalizePreviewStatus(leg)
@@ -359,16 +350,10 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 		}
 
 		failed := false
-		if err := sameBalanceErr(source, destination); err != nil {
+		if err := l.moveBetweenBalances(ctx, leg, source.balance, destination.balance); err != nil {
 			preview.WouldApply = false
 			if preview.Rejection == nil {
 				preview.Rejection = previewRejection(err)
-			}
-			failed = true
-		} else if applyErr := l.processBalances(ctx, leg, source.balance, destination.balance); applyErr != nil {
-			preview.WouldApply = false
-			if preview.Rejection == nil {
-				preview.Rejection = previewRejection(applyErr)
 			}
 			failed = true
 		}
@@ -391,8 +376,9 @@ func (l *Blnk) previewSplitTransaction(ctx context.Context, transaction *model.T
 		if !cumulative {
 			preview.Balances = append(preview.Balances, set.projections()...)
 		} else if failed {
-			// Mirrors processTxns: a real skip_queue: true split stops at
-			// the first failing leg and never attempts the rest.
+			// The legs post together or not at all.
+			undo()
+			preview.Legs = nil
 			break
 		}
 	}
@@ -431,7 +417,7 @@ func (l *Blnk) readLockedPreviewBalances(ctx context.Context, transaction *model
 	}
 
 	for {
-		locker, err := l.acquireLock(ctx, keys[0], keys[1])
+		locker, err := l.acquireBalanceSetLock(ctx, keys[:])
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to acquire lock: %w", err)
 		}
@@ -509,7 +495,7 @@ func (l *Blnk) resolveBalanceForPreview(ctx context.Context, identifier, currenc
 	return &previewBalance{balance: balance, role: role}, nil
 }
 
-// fetchBalanceForPreview mirrors the fetch getSourceAndDestination performs,
+// fetchBalanceForPreview mirrors the fetch a posting performs,
 // including the queued-checks variant.
 //
 // This has to match: queued debits are only loaded by the withQueued fetch, and
@@ -605,6 +591,21 @@ func (s *previewBalanceSet) resolve(ctx context.Context, identifier, currency, r
 	return resolved, nil
 }
 
+// checkpoint returns a function that undoes every movement made after it.
+func (s *previewBalanceSet) checkpoint() func() {
+	saved := make(map[*previewBalance]*model.Balance, len(s.order))
+	for _, entry := range s.order {
+		saved[entry] = entry.balance.Clone()
+	}
+	return func() {
+		for _, entry := range s.order {
+			if entry.balance = saved[entry]; entry.balance == nil {
+				entry.balance = entry.before.Clone()
+			}
+		}
+	}
+}
+
 func (s *previewBalanceSet) projections() []model.BalanceProjection {
 	projections := make([]model.BalanceProjection, 0, len(s.order))
 	for _, entry := range s.order {
@@ -622,32 +623,6 @@ func newPreviewFor(transaction *model.Transaction) *model.TransactionPreview {
 		Currency:  transaction.Currency,
 		Precision: transaction.Precision,
 	}
-}
-
-// sameBalanceErr reports the error a real post would fail with when source
-// and destination resolve to the same balance row, or nil if they don't.
-//
-// A real post fetches and updates source and destination as two
-// independent balance reads, each guarded by optimistic locking. When
-// they're the same row, the first update advances its version and the
-// second's WHERE version=<stale> clause matches nothing — a guaranteed
-// conflict every single time, not a rare race. In-memory preview
-// arithmetic has no such check, so without this a self-transfer would
-// always preview as would_apply: true for a transfer that can never
-// actually apply.
-func sameBalanceErr(source, destination *previewBalance) error {
-	if source.balance.BalanceID != destination.balance.BalanceID {
-		return nil
-	}
-	// ST1005 is suppressed rather than satisfied: this string is not written
-	// for this call site, it reproduces database.updateBalance's message
-	// verbatim so a projected rejection reads identically to the real
-	// failure. That message reaches the client through
-	// apierror.NewAPIError, whose message field the linter does not inspect,
-	// so lower-casing it here would make the preview and the real response
-	// disagree on the one field this projection exists to predict.
-	//nolint:staticcheck // ST1005: mirrors the real path's message verbatim
-	return fmt.Errorf("Optimistic locking failure: balance with ID '%s' may have been updated or deleted by another transaction", source.balance.BalanceID)
 }
 
 // notePreviewCaveats checks reference eligibility and records advisory notes.
@@ -681,6 +656,10 @@ func (l *Blnk) notePreviewCaveats(ctx context.Context, preview *model.Transactio
 // here would let the two drift.
 func previewRejection(err error) *model.PreviewRejection {
 	message := err.Error()
+	// A real response carries the message of an API error without its code.
+	if apiErr, ok := err.(apierror.APIError); ok {
+		message = apiErr.Message
+	}
 	return &model.PreviewRejection{
 		Reason:  categorizeRejectionReason(message),
 		Message: message,

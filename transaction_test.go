@@ -179,8 +179,8 @@ func TestRecordTransaction(t *testing.T) {
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
 	// Expect balance queries with the source/destination IDs (order can vary)
-	// Source and destination load in one query (GetBalancePairLite).
-	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{source, destination})).WillReturnRows(sourceBalanceRows)
+	// Source and destination load in one query (GetBalancesByIDsLite).
+	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{destination, source})).WillReturnRows(sourceBalanceRows)
 
 	// Start atomic transaction for balance updates AND transaction insert
 	mock.ExpectBegin()
@@ -285,8 +285,8 @@ func TestRecordTransaction_AtomicRollback_InsertFails(t *testing.T) {
 	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
-	// Source and destination load in one query (GetBalancePairLite).
-	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{source, destination})).WillReturnRows(sourceBalanceRows)
+	// Source and destination load in one query (GetBalancesByIDsLite).
+	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{destination, source})).WillReturnRows(sourceBalanceRows)
 
 	mock.ExpectBegin()
 
@@ -368,8 +368,8 @@ func TestRecordTransaction_AtomicRollback_SecondBalanceUpdateFails(t *testing.T)
 	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
-	// Source and destination load in one query (GetBalancePairLite).
-	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{source, destination})).WillReturnRows(sourceBalanceRows)
+	// Source and destination load in one query (GetBalancesByIDsLite).
+	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{destination, source})).WillReturnRows(sourceBalanceRows)
 
 	mock.ExpectBegin()
 
@@ -442,8 +442,8 @@ func TestRecordTransaction_AtomicRollback_FirstBalanceUpdateFails(t *testing.T) 
 	balanceQuery := `SELECT b\.balance_id, .* AS has_monitors FROM blnk\.balances b WHERE b\.balance_id = ANY\(\$1\)`
 	balanceQueryPattern := regexp.MustCompile(`\s+`).ReplaceAllString(balanceQuery, `\s*`)
 
-	// Source and destination load in one query (GetBalancePairLite).
-	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{source, destination})).WillReturnRows(sourceBalanceRows)
+	// Source and destination load in one query (GetBalancesByIDsLite).
+	mock.ExpectQuery(balanceQueryPattern).WithArgs(pq.Array([]string{destination, source})).WillReturnRows(sourceBalanceRows)
 
 	mock.ExpectBegin()
 

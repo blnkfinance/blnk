@@ -823,7 +823,7 @@ func TestGetTotalCommittedTransactions_Error(t *testing.T) {
 	assert.Equal(t, apierror.ErrInternalServer, apiErr.Code)
 }
 
-func TestRecordTransactionWithBalances_AtomicSuccess_Integration(t *testing.T) {
+func TestRecordPosting_AtomicSuccess_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -911,9 +911,8 @@ func TestRecordTransactionWithBalances_AtomicSuccess_Integration(t *testing.T) {
 		MetaData:      map[string]interface{}{"test": "atomicity"},
 	}
 
-	result, err := ds.RecordTransactionWithBalances(ctx, txn, source, dest)
-	assert.NoError(t, err, "RecordTransactionWithBalances should succeed")
-	assert.NotNil(t, result)
+	err = ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{source, dest}, nil)
+	assert.NoError(t, err, "RecordPosting should succeed")
 
 	finalSource, err := ds.GetBalanceByIDLite(source.BalanceID)
 	assert.NoError(t, err)
@@ -931,7 +930,7 @@ func TestRecordTransactionWithBalances_AtomicSuccess_Integration(t *testing.T) {
 	assert.Equal(t, "APPLIED", savedTxn.Status)
 }
 
-func TestRecordTransactionWithBalances_DuplicateTxnID_Rollback_Integration(t *testing.T) {
+func TestRecordPosting_DuplicateTxnID_Rollback_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -1016,7 +1015,7 @@ func TestRecordTransactionWithBalances_DuplicateTxnID_Rollback_Integration(t *te
 	firstDest.CreditBalance = new(big.Int).Add(firstDest.CreditBalance, big.NewInt(10000))
 	firstDest.Balance = new(big.Int).Add(firstDest.Balance, big.NewInt(10000))
 
-	_, err = ds.RecordTransactionWithBalances(ctx, firstTxn, firstSource, firstDest)
+	err = ds.RecordPosting(ctx, []*model.Transaction{firstTxn}, nil, []*model.Balance{firstSource, firstDest}, nil)
 	if err != nil {
 		t.Fatalf("First transaction should succeed: %v", err)
 	}
@@ -1060,7 +1059,7 @@ func TestRecordTransactionWithBalances_DuplicateTxnID_Rollback_Integration(t *te
 	secondDest.CreditBalance = new(big.Int).Add(secondDest.CreditBalance, big.NewInt(20000))
 	secondDest.Balance = new(big.Int).Add(secondDest.Balance, big.NewInt(20000))
 
-	_, err = ds.RecordTransactionWithBalances(ctx, secondTxn, secondSource, secondDest)
+	err = ds.RecordPosting(ctx, []*model.Transaction{secondTxn}, nil, []*model.Balance{secondSource, secondDest}, nil)
 	assert.Error(t, err, "Second transaction with duplicate ID should fail")
 
 	finalSource, err := ds.GetBalanceByIDLite(source.BalanceID)
@@ -2144,7 +2143,7 @@ func TestGetTransactionsByParent_EmptyResults(t *testing.T) {
 	assert.Len(t, txns, 0)
 }
 
-func TestRecordTransactionWithBalances_Success(t *testing.T) {
+func TestRecordPosting_Success(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2200,16 +2199,14 @@ func TestRecordTransactionWithBalances_Success(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
-	result, err := ds.RecordTransactionWithBalances(ctx, txn, sourceBalance, destBalance)
+	err = ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{sourceBalance, destBalance}, nil)
 	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, txn.TransactionID, result.TransactionID)
 
 	err = mock.ExpectationsWereMet()
 	assert.NoError(t, err)
 }
 
-func TestRecordTransactionWithBalances_BeginError(t *testing.T) {
+func TestRecordPosting_BeginError(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2226,15 +2223,14 @@ func TestRecordTransactionWithBalances_BeginError(t *testing.T) {
 
 	mock.ExpectBegin().WillReturnError(sql.ErrConnDone)
 
-	result, err := ds.RecordTransactionWithBalances(ctx, txn, sourceBalance, destBalance)
+	err = ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{sourceBalance, destBalance}, nil)
 	assert.Error(t, err)
-	assert.Nil(t, result)
 	apiErr, ok := err.(apierror.APIError)
 	assert.True(t, ok)
 	assert.Equal(t, apierror.ErrInternalServer, apiErr.Code)
 }
 
-func TestRecordTransactionWithBalances_SourceUpdateError(t *testing.T) {
+func TestRecordPosting_SourceUpdateError(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2263,12 +2259,11 @@ func TestRecordTransactionWithBalances_SourceUpdateError(t *testing.T) {
 		WillReturnError(sql.ErrConnDone)
 	mock.ExpectRollback()
 
-	result, err := ds.RecordTransactionWithBalances(ctx, txn, sourceBalance, destBalance)
+	err = ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{sourceBalance, destBalance}, nil)
 	assert.Error(t, err)
-	assert.Nil(t, result)
 }
 
-func TestRecordTransactionWithBalances_CommitError(t *testing.T) {
+func TestRecordPosting_CommitError(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2321,17 +2316,16 @@ func TestRecordTransactionWithBalances_CommitError(t *testing.T) {
 	mock.ExpectExec("INSERT INTO blnk.transactions").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit().WillReturnError(sql.ErrConnDone)
-	mock.ExpectRollback()
+	expectNotRecorded(mock, txn.TransactionID)
 
-	result, err := ds.RecordTransactionWithBalances(ctx, txn, sourceBalance, destBalance)
+	err = ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{sourceBalance, destBalance}, nil)
 	assert.Error(t, err)
-	assert.Nil(t, result)
 	apiErr, ok := err.(apierror.APIError)
 	assert.True(t, ok)
 	assert.Equal(t, apierror.ErrInternalServer, apiErr.Code)
 }
 
-func TestRecordTransactionsWithBalancesAndOutboxes_UsesCopyIn(t *testing.T) {
+func TestRecordPosting_UsesCopyIn(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2443,15 +2437,11 @@ func TestRecordTransactionsWithBalancesAndOutboxes_UsesCopyIn(t *testing.T) {
 	copyPrepare.WillBeClosed()
 	mock.ExpectCommit()
 
-	result, err := ds.RecordTransactionsWithBalancesAndOutboxes(ctx, txns, sourceBalance, destBalance, nil)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-	assert.Equal(t, "txn_1", result[0].TransactionID)
-	assert.Equal(t, "txn_2", result[1].TransactionID)
+	assert.NoError(t, ds.RecordPosting(ctx, txns, nil, []*model.Balance{sourceBalance, destBalance}, nil))
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestRecordTransactionsWithBalancesAndOutboxes_BatchesLineageOutboxes(t *testing.T) {
+func TestRecordPosting_InsertsOneRowWithItsOutbox(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -2511,49 +2501,16 @@ func TestRecordTransactionsWithBalancesAndOutboxes_BatchesLineageOutboxes(t *tes
 		MaxAttempts:          5,
 	}
 
-	copySQL := pq.CopyInSchema(
-		"blnk",
-		"transactions",
-		"transaction_id",
-		"parent_transaction",
-		"source",
-		"reference",
-		"amount",
-		"precise_amount",
-		"precision",
-		"currency",
-		"destination",
-		"description",
-		"status",
-		"created_at",
-		"meta_data",
-		"scheduled_for",
-		"hash",
-		"effective_date",
-		"inflight_expiry_date",
-		"inflight_commit_date",
-	)
-
 	mock.ExpectBegin()
 	mock.ExpectQuery("UPDATE blnk.balances AS b").
 		WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow("bln_source").AddRow("bln_dest"))
-	copyPrepare := mock.ExpectPrepare(regexp.QuoteMeta(copySQL))
-	copyPrepare.ExpectExec().
-		WithArgs(
-			"txn_1", "", "bln_source", "ref_1_q", "10.00", "1000", float64(100), "USD", "bln_dest", "first", "APPLIED", now, sqlmock.AnyArg(), time.Time{}, "hash_1", &now, nil, nil,
-		).
+	mock.ExpectExec("INSERT INTO blnk.transactions").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	copyPrepare.ExpectExec().
-		WithArgs().
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	copyPrepare.WillBeClosed()
 	mock.ExpectQuery("INSERT INTO blnk.lineage_outbox").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "transaction_id"}).AddRow(int64(1), "txn_1"))
 	mock.ExpectCommit()
 
-	result, err := ds.RecordTransactionsWithBalanceSetAndOutboxes(ctx, []*model.Transaction{txn}, []*model.Balance{sourceBalance, destBalance}, []*model.LineageOutbox{outbox})
-	assert.NoError(t, err)
-	assert.Len(t, result, 1)
+	assert.NoError(t, ds.RecordPosting(ctx, []*model.Transaction{txn}, nil, []*model.Balance{sourceBalance, destBalance}, []*model.LineageOutbox{outbox}))
 	assert.Equal(t, int64(1), outbox.ID)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }

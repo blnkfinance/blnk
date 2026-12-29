@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/filter"
@@ -38,43 +39,6 @@ func (m *MockDataSource) RecordTransaction(ctx context.Context, txn *model.Trans
 	return args.Get(0).(*model.Transaction), args.Error(1)
 }
 
-func (m *MockDataSource) RecordTransactionWithBalances(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance) (*model.Transaction, error) {
-	args := m.Called(ctx, txn, sourceBalance, destinationBalance)
-	return args.Get(0).(*model.Transaction), args.Error(1)
-}
-
-func (m *MockDataSource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) {
-	args := m.Called(ctx, txn, sourceBalance, destinationBalance, outbox)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*model.Transaction), args.Error(1)
-}
-
-func (m *MockDataSource) RecordTransactionsWithBalancesAndOutboxes(ctx context.Context, txns []*model.Transaction, sourceBalance, destinationBalance *model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
-	args := m.Called(ctx, txns, sourceBalance, destinationBalance, outboxes)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).([]*model.Transaction), args.Error(1)
-}
-
-func (m *MockDataSource) RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Context, txns []*model.Transaction, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
-	args := m.Called(ctx, txns, balances, outboxes)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).([]*model.Transaction), args.Error(1)
-}
-
-func (m *MockDataSource) RecordTransactionsWithNewBalances(ctx context.Context, txns []*model.Transaction, newBalances, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error) {
-	args := m.Called(ctx, txns, newBalances, balances, outboxes)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).([]*model.Transaction), args.Error(1)
-}
-
 func (m *MockDataSource) GetTransaction(ctx context.Context, id string) (*model.Transaction, error) {
 	args := m.Called(ctx, id)
 	if args.Get(0) == nil {
@@ -83,12 +47,9 @@ func (m *MockDataSource) GetTransaction(ctx context.Context, id string) (*model.
 	return args.Get(0).(*model.Transaction), args.Error(1)
 }
 
-func (m *MockDataSource) GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error) {
+func (m *MockDataSource) GetPendingAtomicBatchTransactions(ctx context.Context, batchID string) ([]*model.Transaction, error) {
 	args := m.Called(ctx, batchID)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*model.Transaction), args.Error(1)
+	return args.Get(0).([]*model.Transaction), args.Error(1)
 }
 
 func (m *MockDataSource) IsParentTransactionVoid(ctx context.Context, parentID string) (bool, error) {
@@ -339,21 +300,25 @@ func (m *MockDataSource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 	return args.Get(0).(*model.Balance), args.Error(1)
 }
 
-// GetBalancePairLite behaves like two GetBalanceByIDLite calls, source first,
-// so tests that set up GetBalanceByIDLite expectations keep working.
-func (m *MockDataSource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
-	source, err := m.GetBalanceByIDLite(sourceID)
-	if err != nil {
-		return nil, nil, err
-	}
-	destination, err := m.GetBalanceByIDLite(destinationID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return source, destination, nil
+func (m *MockDataSource) RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error {
+	return m.Called(ctx, txns, created, balances, outboxes).Error(0)
 }
 
+// GetBalancesByIDsLite answers from GetBalanceByIDLite's expectations unless
+// it has its own.
 func (m *MockDataSource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map[string]*model.Balance, error) {
+	own := func(call *mock.Call) bool { return call.Method == "GetBalancesByIDsLite" }
+	if !slices.ContainsFunc(m.ExpectedCalls, own) {
+		balances := make(map[string]*model.Balance, len(ids))
+		for _, id := range ids {
+			balance, err := m.GetBalanceByIDLite(id)
+			if err != nil {
+				return nil, err
+			}
+			balances[id] = balance
+		}
+		return balances, nil
+	}
 	args := m.Called(ctx, ids)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)

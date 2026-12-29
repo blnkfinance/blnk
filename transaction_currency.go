@@ -52,23 +52,6 @@ func (l *Blnk) peekBalanceForUnitsCheck(identifier, currency string) *model.Bala
 	return balance
 }
 
-// checkTransactionUnitsBeforeResolving rejects a currency or precision mismatch
-// before the source or destination @indicator is resolved, so a rejected request
-// creates no balance.
-func (l *Blnk) checkTransactionUnitsBeforeResolving(transaction *model.Transaction) error {
-	if transaction.Status == StatusVoid {
-		return nil
-	}
-	if !strings.HasPrefix(transaction.Source, "@") && !strings.HasPrefix(transaction.Destination, "@") {
-		// No indicator can be created, so the check after loading is enough.
-		return nil
-	}
-	return checkTransactionUnits(transaction,
-		l.peekBalanceForUnitsCheck(transaction.Source, transaction.Currency),
-		l.peekBalanceForUnitsCheck(transaction.Destination, transaction.Currency),
-	)
-}
-
 // checkTransactionUnits rejects a transaction whose currency or precision
 // differs from that of its source or destination balance, so money never moves
 // between balances held in different units.

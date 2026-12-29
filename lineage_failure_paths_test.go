@@ -58,7 +58,7 @@ func TestLineageCreditPreparationFailureDoesNotPost(t *testing.T) {
 				require.ErrorIs(t, err, cause)
 			}
 			ds.AssertNotCalled(t, "UpsertLineageMapping", mock.Anything, mock.Anything)
-			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertExpectations(t)
 		})
 	}

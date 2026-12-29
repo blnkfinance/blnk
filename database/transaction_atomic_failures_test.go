@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -63,10 +64,11 @@ func TestAtomicSinglePersistenceFailuresRollBack(t *testing.T) {
 						if stage == step {
 							expect.WillReturnError(fault)
 						} else {
-							expect.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+							expect.WillReturnRows(sqlmock.NewRows([]string{"id", "transaction_id"}).AddRow(1, txn.TransactionID))
 						}
 					case "commit":
 						mock.ExpectCommit().WillReturnError(fault)
+						expectNotRecorded(mock, txn.TransactionID)
 					}
 					if step == stage {
 						break
@@ -76,9 +78,8 @@ func TestAtomicSinglePersistenceFailuresRollBack(t *testing.T) {
 					mock.ExpectRollback()
 				}
 			}
-			result, err := (Datasource{Conn: db}).RecordTransactionWithBalancesAndOutbox(context.Background(), txn, balances[0], balances[1], outbox)
+			err = (Datasource{Conn: db}).RecordPosting(context.Background(), []*model.Transaction{txn}, nil, balances, []*model.LineageOutbox{outbox})
 			require.Error(t, err)
-			require.Nil(t, result, "a failed atomic write must not return an applied transaction")
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
@@ -111,6 +112,7 @@ func TestAtomicBatchPersistenceFailuresRollBack(t *testing.T) {
 							row.WillReturnError(fault)
 						} else {
 							row.WillReturnResult(sqlmock.NewResult(0, 1))
+							copy.ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
 							flush := copy.ExpectExec().WithArgs()
 							if stage == "copy flush" {
 								flush.WillReturnError(fault)
@@ -127,6 +129,7 @@ func TestAtomicBatchPersistenceFailuresRollBack(t *testing.T) {
 								case "commit":
 									insert.WillReturnRows(sqlmock.NewRows([]string{"id", "transaction_id"}).AddRow(1, txn.TransactionID))
 									mock.ExpectCommit().WillReturnError(fault)
+									expectNotRecorded(mock, txn.TransactionID)
 								}
 							}
 						}
@@ -136,10 +139,46 @@ func TestAtomicBatchPersistenceFailuresRollBack(t *testing.T) {
 					mock.ExpectRollback()
 				}
 			}
-			result, err := (Datasource{Conn: db}).RecordTransactionsWithBalanceSetAndOutboxes(context.Background(), []*model.Transaction{txn}, balances, []*model.LineageOutbox{outbox})
+			sibling := *txn
+			sibling.TransactionID, sibling.Reference = "txn_sibling", "ref_sibling"
+			err = (Datasource{Conn: db}).RecordPosting(context.Background(), []*model.Transaction{txn, &sibling}, nil, balances, []*model.LineageOutbox{outbox})
 			require.Error(t, err)
-			require.Nil(t, result, "a failed batch must never acknowledge any payment")
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+// One lineage row takes ten parameters and one statement at most 65,535, so a
+// large atomic batch writes its lineage work in chunks of one transaction.
+func TestRecordPostingChunksLineageOutboxes(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	outboxes := make([]*model.LineageOutbox, maxLineageOutboxesPerInsert+1)
+	first := sqlmock.NewRows([]string{"id", "transaction_id"})
+	for i := range outboxes {
+		outboxes[i] = &model.LineageOutbox{TransactionID: fmt.Sprintf("txn_%d", i), Payload: []byte("{}")}
+		if i < maxLineageOutboxesPerInsert {
+			first.AddRow(i+1, outboxes[i].TransactionID)
+		}
+	}
+	last := outboxes[maxLineageOutboxesPerInsert]
+	mock.ExpectBegin()
+	mock.ExpectQuery("INSERT INTO blnk.lineage_outbox").WillReturnRows(first)
+	mock.ExpectQuery("INSERT INTO blnk.lineage_outbox").WillReturnRows(sqlmock.NewRows([]string{"id", "transaction_id"}).AddRow(len(outboxes), last.TransactionID))
+	mock.ExpectCommit()
+
+	require.NoError(t, (Datasource{Conn: db}).RecordPosting(context.Background(), nil, nil, nil, outboxes))
+	require.Equal(t, int64(len(outboxes)), last.ID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// expectNotRecorded answers the check made after a failed commit.
+func expectNotRecorded(mock sqlmock.Sqlmock, transactionID string) {
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO blnk.transactions").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectRollback()
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(transactionID).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 }

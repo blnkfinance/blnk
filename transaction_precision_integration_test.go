@@ -187,12 +187,12 @@ func TestSplitAndAtomicBulkPrecisionMismatchMovesNothing(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrPrecisionMismatch)
 	f.assertBalance(t, b, 0, 0)
 
-	// Items that disagree on a new balance: the first applies, the second is
-	// refused, and the batch rolls back.
+	// Items that disagree on a new balance: the batch refuses the mismatch and
+	// saves nothing, so the balance stays unset.
 	_, err = f.blnk.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{Atomic: true, SkipQueue: true,
 		Transactions: []*model.Transaction{f.txn(a, b, 10, 100), f.txn(a, b, 10, 1000)}})
-	require.Error(t, err)
-	f.assertBalance(t, b, 0, 100)
+	require.ErrorIs(t, err, model.ErrPrecisionMismatch)
+	f.assertBalance(t, b, 0, 0)
 
 	split = f.txn(a, "", 10.01, 100)
 	split.Destinations = []model.Distribution{{Identifier: b, Distribution: "50%"}, {Identifier: f.newBalance(t), Distribution: "left"}}

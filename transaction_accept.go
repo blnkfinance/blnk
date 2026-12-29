@@ -334,7 +334,7 @@ func (c *acceptBalanceCache) forget(ids ...string) {
 // acceptCacheCovers reports whether both balances of a plain transaction are
 // already cached, so accepting it reads nothing and creates no balance.
 func (l *Blnk) acceptCacheCovers(transaction *model.Transaction) bool {
-	if transaction == nil || l.acceptBalanceCacheDisabled() || transaction.Source == "" || transaction.Destination == "" {
+	if transaction == nil || transaction.Source == "" || transaction.Destination == "" {
 		return false
 	}
 	if _, ok := l.acceptBalances.get(transaction.Source, transaction.Currency); !ok {
@@ -344,24 +344,14 @@ func (l *Blnk) acceptCacheCovers(transaction *model.Transaction) bool {
 	return ok
 }
 
-// acceptBalanceCacheDisabled is true when queued checks are on: those need
-// the queued amounts of each balance, read fresh on every request.
-func (l *Blnk) acceptBalanceCacheDisabled() bool {
-	return l.config != nil && l.config.Transaction.EnableQueuedChecks
-}
-
 // resolveQueuedSourceAndDestination resolves the source and destination of a
-// transaction that is about to be saved as QUEUED. It gives the same answers
-// and errors as getSourceAndDestination, but reads each balance at most once
-// per process and creates a missing @indicator balance with one statement.
+// transaction that is about to be saved as QUEUED. It reads each balance at most
+// once per process and creates a missing @indicator balance with one statement.
 // Balances named by id are resolved first, so a currency mismatch or an
 // unknown id is refused before any @indicator balance is created.
 //
 // The returned balances carry only id, indicator, currency, precision and ledger.
 func (l *Blnk) resolveQueuedSourceAndDestination(ctx context.Context, transaction *model.Transaction) (*model.Balance, *model.Balance, error) {
-	if l.acceptBalanceCacheDisabled() {
-		return l.getSourceAndDestination(ctx, transaction)
-	}
 	ctx, span := tracer.Start(ctx, "ResolveQueuedSourceAndDestination")
 	defer span.End()
 
@@ -552,7 +542,7 @@ func (l *Blnk) saveQueuedTransaction(ctx context.Context, transaction *model.Tra
 		return nil, err
 	}
 	persisted, err := l.recordQueuedTransaction(ctx, prepared)
-	if err == nil || !isMissingBalanceError(err) || l.acceptBalanceCacheDisabled() {
+	if err == nil || !isMissingBalanceError(err) {
 		return persisted, err
 	}
 	l.acceptBalances.forget(prepared.Source, prepared.Destination)

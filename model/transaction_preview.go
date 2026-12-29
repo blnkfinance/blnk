@@ -122,7 +122,7 @@ type BulkTransactionPreview struct {
 
 	// Cumulative reports whether items were projected against each other's
 	// effects. That mirrors how the batch would really run: items are applied
-	// one after another only when skip_queue is set, and are otherwise
+	// one after another when skip_queue or atomic is set, and are otherwise
 	// dispatched concurrently with no guaranteed order.
 	Cumulative bool `json:"cumulative"`
 	Atomic     bool `json:"atomic"`

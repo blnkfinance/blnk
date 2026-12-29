@@ -109,14 +109,8 @@ func (l *Blnk) PreviewInflightAction(ctx context.Context, txID, action string, a
 			return nil, err
 		}
 
-		if err := sameBalanceErr(source, destination); err != nil {
-			preview.WouldApply = false
-			legErrors = append(legErrors, err)
-			continue
-		}
-
 		sourceBefore, destinationBefore := source.balance.Clone(), destination.balance.Clone()
-		if applyErr := l.processBalances(ctx, settlement, source.balance, destination.balance); applyErr != nil {
+		if applyErr := l.moveBetweenBalances(ctx, settlement, source.balance, destination.balance); applyErr != nil {
 			// A real settlement persists both sides atomically. A destination
 			// failure must not leave the attempted source debit in this working
 			// snapshot or affect subsequent legs.

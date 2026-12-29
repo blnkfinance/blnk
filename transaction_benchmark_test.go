@@ -97,8 +97,7 @@ func setupMockDataSource() *mocks.MockDataSource {
 	mockDS.On("GetBalanceByIDLite", "source-balance-001").Return(sourceBalance, nil)
 	mockDS.On("GetBalanceByIDLite", "dest-balance-001").Return(destBalance, nil)
 	mockDS.On("GetBalanceByID", mock.Anything, mock.Anything, mock.Anything).Return(sourceBalance, nil)
-	mockDS.On("RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&model.Transaction{TransactionID: "txn-001", Status: "APPLIED"}, nil)
+	mockDS.On("RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockDS.On("RecordTransaction", mock.Anything, mock.Anything).
 		Return(&model.Transaction{TransactionID: "txn-001", Status: "QUEUED"}, nil)
 	mockDS.On("GetBalanceMonitors", mock.Anything).Return([]model.BalanceMonitor{}, nil)

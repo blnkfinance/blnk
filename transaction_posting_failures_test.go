@@ -124,7 +124,7 @@ func TestPostingLockFailuresDoNotReachHooksOrPersistence(t *testing.T) {
 			require.NoError(t, server.Set(txn.Destination, "other-worker"))
 			var err error
 			if batch {
-				err = b.persistQueuedTransactionBatch(context.Background(), []*model.Transaction{txn, postingTxn("sibling", 20)})
+				err = b.persistQueuedTransactionBatch(context.Background(), []*model.Transaction{txn, postingTxn("sibling", 20)}, nil)
 			} else {
 				_, err = b.RecordTransaction(context.Background(), txn)
 			}
@@ -166,16 +166,20 @@ func TestPostingOptimisticFailureRetryReloadsBalances(t *testing.T) {
 		ds.On("GetBalanceByIDLite", txn.Source).Return(source, nil).Once()
 		ds.On("GetBalanceByIDLite", txn.Destination).Return(postingBalance(txn.Destination, 0), nil).Once()
 	}
-	ds.On("RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	ds.On("RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			posted := args.Get(1).(*model.Transaction)
-			source, destination := args.Get(2).(*model.Balance), args.Get(3).(*model.Balance)
+			posted := args.Get(1).([]*model.Transaction)[0]
+			balances := args.Get(3).([]*model.Balance)
+			source, destination := balances[0], balances[1]
+			if source.BalanceID != txn.Source {
+				source, destination = destination, source
+			}
 			assert.Equal(t, StatusApplied, posted.Status)
 			assert.Equal(t, "70", source.Balance.String())
 			assert.Equal(t, "30", source.DebitBalance.String())
 			assert.Equal(t, "30", destination.Balance.String())
-			assert.NotNil(t, args.Get(4).(*model.LineageOutbox), "lineage must be part of the same failed atomic write")
-		}).Return((*model.Transaction)(nil), failure).Twice()
+			assert.Len(t, args.Get(4).([]*model.LineageOutbox), 1, "lineage must be part of the same failed atomic write")
+		}).Return(failure).Twice()
 	for attempt := 0; attempt < 2; attempt++ {
 		result, err := b.RecordTransaction(context.Background(), txn)
 		require.ErrorIs(t, err, failure)
