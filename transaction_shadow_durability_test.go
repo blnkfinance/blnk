@@ -65,11 +65,11 @@ type settlementOutboxFailureSource struct {
 	failure error
 }
 
-func (d settlementOutboxFailureSource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, source, destination *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) {
-	if outbox != nil && (outbox.LineageType == model.LineageTypeShadowCommit || outbox.LineageType == model.LineageTypeShadowVoid) {
-		return nil, d.failure
+func (d settlementOutboxFailureSource) RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error {
+	if len(outboxes) == 1 && (outboxes[0].LineageType == model.LineageTypeShadowCommit || outboxes[0].LineageType == model.LineageTypeShadowVoid) {
+		return d.failure
 	}
-	return d.IDataSource.RecordTransactionWithBalancesAndOutbox(ctx, txn, source, destination, outbox)
+	return d.IDataSource.RecordPosting(ctx, txns, created, balances, outboxes)
 }
 
 func TestSettlementShadowRecoverySurvivesExitAfterMainPosting(t *testing.T) {
@@ -178,7 +178,7 @@ func TestLegacySettlementReplayRepairsShadowRecovery(t *testing.T) {
 					require.NoError(t, err)
 				}
 			}
-			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertExpectations(t)
 		})
 	}

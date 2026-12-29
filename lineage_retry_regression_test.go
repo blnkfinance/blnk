@@ -27,11 +27,12 @@ type lineageRetryFailureDatasource struct {
 	failed           atomic.Bool
 }
 
-func (d *lineageRetryFailureDatasource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, source, destination *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) {
+func (d *lineageRetryFailureDatasource) RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error {
+	txn := txns[0]
 	if !d.failMapping && txn.Reference == d.receiveRef && d.failed.CompareAndSwap(false, true) {
-		return nil, errors.New("injected lineage receive persistence failure")
+		return errors.New("injected lineage receive persistence failure")
 	}
-	return d.IDataSource.RecordTransactionWithBalancesAndOutbox(ctx, txn, source, destination, outbox)
+	return d.IDataSource.RecordPosting(ctx, txns, created, balances, outboxes)
 }
 
 func (d *lineageRetryFailureDatasource) UpsertLineageMapping(ctx context.Context, mapping model.LineageMapping) error {

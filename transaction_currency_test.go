@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/blnkfinance/blnk/config"
 	dbmocks "github.com/blnkfinance/blnk/database/mocks"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/stretchr/testify/assert"
@@ -88,19 +87,6 @@ func TestApplyTransactionToBalancesRejectsCurrencyMismatch(t *testing.T) {
 		require.NoError(t, l.applyTransactionToBalances(context.Background(), []*model.Balance{source, destination}, txn))
 		assert.Equal(t, "1000", destination.Balance.String())
 	})
-}
-
-func TestGetSourceAndDestinationRejectsCurrencyMismatch(t *testing.T) {
-	ds := new(dbmocks.MockDataSource)
-	l := &Blnk{datasource: ds, config: &config.Configuration{}}
-
-	ds.On("GetBalanceByIDLite", "bln_src").Return(currencyTestBalance("bln_src", "USD"), nil)
-	ds.On("GetBalanceByIDLite", "bln_dst").Return(currencyTestBalance("bln_dst", "NGN"), nil)
-
-	_, _, err := l.getSourceAndDestination(context.Background(), &model.Transaction{
-		Source: "bln_src", Destination: "bln_dst", Currency: "USD", Status: StatusQueued,
-	})
-	require.ErrorIs(t, err, model.ErrCurrencyMismatch)
 }
 
 func TestValidateTransactionCurrencies(t *testing.T) {

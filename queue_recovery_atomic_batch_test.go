@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // lostAtomicBulk is a queued atomic bulk request whose items' tasks were
@@ -173,42 +175,179 @@ func TestRecovery_LastItemOfAsyncAtomicBatchReportsTheBatch(t *testing.T) {
 	assert.Equal(t, []string{"bulk_transaction.applied"}, bulk.bulkEvents(t), "the batch is reported once its last item lands")
 }
 
-// Recovery replays stuck rows oldest first. When an item of an atomic batch
-// fails, the batch's later items wait for the next pass instead of being
-// applied before it; rows of other batches are still recovered.
-func TestRecoverWithThreshold_AtomicBatchWaitsForItsFailedItem(t *testing.T) {
+// One stuck item recovers its whole batch, once per pass, whether that works or
+// not. Rows of other batches are still recovered.
+func TestRecoverWithThreshold_RecoversEachAtomicBatchOnce(t *testing.T) {
 	b, _ := newCoreTestBlnk(t)
-	mockDS := &dbmocks.MockDataSource{}
-	b.datasource = mockDS
-	processor := NewQueuedTransactionRecoveryProcessor(b)
-
-	stuckItem := func(batchID, ref string) *model.Transaction {
+	ds := new(dbmocks.MockDataSource)
+	b.datasource = ds
+	stuckItem := func(batchID string) *model.Transaction {
 		txn := positiveStuckTxn()
-		txn.TransactionID = model.GenerateUUIDWithSuffix("txn")
-		txn.Reference = ref
 		txn.MetaData = map[string]interface{}{"atomic": true, "QUEUED_PARENT_TRANSACTION": batchID}
 		return txn
 	}
-	batch, other := model.GenerateUUIDWithSuffix("bulk"), model.GenerateUUIDWithSuffix("bulk")
-	first, second, elsewhere := stuckItem(batch, "ref_first"), stuckItem(batch, "ref_second"), stuckItem(other, "ref_elsewhere")
-	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).
-		Return([]*model.Transaction{first, second, elsewhere}, nil).Once()
-	mockDS.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).Return(nil, nil).Once()
-	mockDS.On("GetTransactionsByParent", mock.Anything, mock.Anything, 100, int64(0)).Return([]*model.Transaction{}, nil)
-	mockDS.On("UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	mockDS.On("BatchHasRejectedTransaction", mock.Anything, mock.Anything).Return(false, nil)
+	ds.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).
+		Return([]*model.Transaction{stuckItem("bulk_a"), stuckItem("bulk_b"), stuckItem("bulk_a"), stuckItem("bulk_b")}, nil).Once()
+	ds.On("GetStuckQueuedTransactions", mock.Anything, mock.Anything, mock.Anything, 100).Return(nil, nil).Once()
+	ds.On("GetPendingAtomicBatchTransactions", mock.Anything, "bulk_a").Return([]*model.Transaction(nil), errors.New("unavailable")).Once()
+	ds.On("GetPendingAtomicBatchTransactions", mock.Anything, "bulk_b").Return([]*model.Transaction{}, nil).Once()
 
-	var replayed []string
-	processor.processQueuedTransaction = func(ctx context.Context, txn *model.Transaction, hotLane bool) (transactionExecutionResult, error) {
-		replayed = append(replayed, txn.Reference)
-		if txn.ParentTransaction == first.TransactionID {
-			return transactionExecutionResult{}, errors.New("lock contention")
-		}
-		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: txn}, nil
+	recovered, err := NewQueuedTransactionRecoveryProcessor(b).recoverWithThreshold(context.Background(), time.Hour)
+	require.ErrorContains(t, err, "failed for 1 of 4")
+	assert.Equal(t, 2, recovered)
+	ds.AssertExpectations(t)
+}
+
+// An atomic batch whose task was lost is applied as one posting, in the order
+// sent: the second item spends what the first brought in.
+func TestRecovery_AppliesLostAtomicBatchTogether(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	ctx := context.Background()
+	bulk := queueLostAtomicBulk(t, b, ds, true, 60, 30, 10)
+
+	require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, bulk.rows[2]))
+
+	requireBalance(t, ds, bulk.src, "0")
+	for i, want := range []string{"6000", "3000", "1000"} {
+		requireBalance(t, ds, bulk.dsts[i], want)
+		row, err := ds.GetTransaction(ctx, bulk.rows[i].TransactionID)
+		require.NoError(t, err)
+		require.Equal(t, recoveryStatusRecovered, row.MetaData["recovery_status"])
 	}
+	require.Equal(t, []string{"bulk_transaction.applied"}, bulk.bulkEvents(t))
+}
 
-	recovered, err := processor.recoverWithThreshold(context.Background(), time.Hour)
-	require.Error(t, err)
-	assert.Equal(t, 1, recovered)
-	assert.Equal(t, []string{"ref_first_q", "ref_elsewhere_q"}, replayed, "the second item must wait for the first")
+// A lost batch that cannot be applied whole applies nothing while it is
+// retried, and is then rejected whole. With partApplied, an older worker had
+// applied the first item on its own: it is undone with the rejection.
+func TestRecovery_RejectsLostAtomicBatchTogether(t *testing.T) {
+	for _, partApplied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("part applied=%t", partApplied), func(t *testing.T) {
+			b, ds := newCoreTestBlnk(t)
+			ctx := context.Background()
+			bulk := queueLostAtomicBulk(t, b, ds, true, 50, 30, 500)
+			paid := "0"
+			if partApplied {
+				paid = "5000"
+				require.NoError(t, b.WithQueuedAtomicBatch(ctx, bulk.tasks[0], func(bool) error {
+					_, err := b.ProcessQueuedTransaction(ctx, bulk.tasks[0], false)
+					return err
+				}))
+			}
+
+			p := NewQueuedTransactionRecoveryProcessor(b)
+			for range p.maxRecoveryAttempts {
+				require.ErrorContains(t, p.processStuckTransaction(ctx, bulk.rows[2]), "insufficient funds")
+				requireBalance(t, ds, bulk.dsts[0], paid)
+				requireBalance(t, ds, bulk.dsts[1], "0")
+			}
+			require.NoError(t, p.processStuckTransaction(ctx, bulk.rows[2]))
+
+			requireBalance(t, ds, bulk.src, "10000")
+			for _, dst := range bulk.dsts {
+				requireBalance(t, ds, dst, "0")
+			}
+			for i, task := range bulk.tasks {
+				recorded, err := ds.GetTransactionByRef(ctx, task.Reference)
+				require.NoError(t, err)
+				if i == 0 && partApplied {
+					require.Equal(t, StatusApplied, recorded.Status, "an applied item is refunded, not rewritten")
+					continue
+				}
+				require.Equal(t, StatusRejected, recorded.Status)
+			}
+			require.Equal(t, []string{"bulk_transaction.failed"}, bulk.bulkEvents(t))
+		})
+	}
+}
+
+// The task was late, not lost: workers and recovery run the same batch at once.
+func TestRecovery_RacingWorkersApplyAtomicBatchOnce(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	b.Config().Transaction.LockWaitTimeout = 10 * time.Second
+	ctx := context.Background()
+	bulk := queueLostAtomicBulk(t, b, ds, true, 60, 30, 10)
+	p := NewQueuedTransactionRecoveryProcessor(b)
+
+	var group errgroup.Group
+	for range 6 {
+		tasks := cloneTransactions(bulk.tasks)
+		row := cloneTransaction(bulk.rows[0])
+		group.Go(func() error {
+			return b.ProcessQueuedAtomicBatch(ctx, bulk.id, tasks, func(_ *model.Transaction, err error) error { return err })
+		})
+		group.Go(func() error { return p.processStuckTransaction(ctx, row) })
+	}
+	require.NoError(t, group.Wait())
+
+	requireBalance(t, ds, bulk.src, "0")
+	for i, want := range []string{"6000", "3000", "1000"} {
+		requireBalance(t, ds, bulk.dsts[i], want)
+		children, err := ds.GetTransactionsByParent(ctx, bulk.rows[i].TransactionID, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, children, 1)
+	}
+	require.Equal(t, []string{"bulk_transaction.applied"}, bulk.bulkEvents(t))
+}
+
+// A worker that gives up on a batch after losing the reply to its commit must
+// not refund it: every item is recorded, and nothing says the batch failed.
+func TestRejectTransaction_LeavesLandedAtomicBatchAlone(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	ctx := context.Background()
+	bulk := queueLostAtomicBulk(t, b, ds, true, 50, 10)
+	require.NoError(t, b.ProcessQueuedAtomicBatch(ctx, bulk.id, bulk.tasks, func(_ *model.Transaction, err error) error { return err }))
+
+	for _, task := range bulk.tasks {
+		recorded, err := b.RejectTransaction(ctx, task, "too many retries")
+		require.NoError(t, err)
+		require.Equal(t, StatusApplied, recorded.Status)
+	}
+	requireBalance(t, ds, bulk.src, "4000")
+	requireBalance(t, ds, bulk.dsts[0], "5000")
+	require.Equal(t, []string{"bulk_transaction.applied"}, bulk.bulkEvents(t))
+}
+
+// A held lock or a failing database says nothing about the batch, so recovery
+// keeps it past its attempt limit instead of rejecting it.
+func TestRecovery_InfrastructureFailureNeverRejectsAtomicBatch(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	b.Config().Transaction.LockWaitTimeout = 20 * time.Millisecond
+	ctx := context.Background()
+	bulk := queueLostAtomicBulk(t, b, ds, true, 60, 30)
+	require.NoError(t, b.redis.Set(ctx, bulk.src, "another holder", time.Minute).Err())
+
+	p := NewQueuedTransactionRecoveryProcessor(b)
+	for range p.maxRecoveryAttempts + 2 {
+		row, err := ds.GetTransaction(ctx, bulk.rows[0].TransactionID)
+		require.NoError(t, err)
+		require.Error(t, p.processStuckTransaction(ctx, row))
+	}
+	require.Empty(t, bulk.bulkEvents(t))
+
+	require.NoError(t, b.redis.Del(ctx, bulk.src).Err())
+	require.NoError(t, p.processStuckTransaction(ctx, bulk.rows[0]))
+	requireBalance(t, ds, bulk.src, "1000")
+	require.Equal(t, []string{"bulk_transaction.applied"}, bulk.bulkEvents(t))
+}
+
+// A scheduled item whose own task was lost is applied once it is due, and left
+// alone until then.
+func TestRecovery_AppliesOverdueScheduledAtomicItem(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	ctx := context.Background()
+	src, dst := newBalancePair(t, ds)
+	item := func(at time.Time) *model.Transaction {
+		return &model.Transaction{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 10, Precision: 100, Currency: "USD", AllowOverdraft: true, Atomic: true, ScheduledFor: at}
+	}
+	due, later := item(time.Now().Add(-time.Hour)), item(time.Now().Add(time.Hour))
+	require.NoError(t, b.queueAtomicBulk(ctx, []*model.Transaction{due, later}, model.GenerateUUIDWithSuffix("bulk"), false))
+
+	row, err := ds.GetTransaction(ctx, due.TransactionID)
+	require.NoError(t, err)
+	require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, row))
+	requireBalance(t, ds, dst.BalanceID, "1000")
+	exists, err := ds.TransactionExistsByRef(ctx, later.Reference+"_q")
+	require.NoError(t, err)
+	require.False(t, exists)
 }

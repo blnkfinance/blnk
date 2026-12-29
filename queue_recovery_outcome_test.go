@@ -30,6 +30,8 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	// sibling is durable evidence that remaining queued items must terminate.
 	require.NoError(t, b.redis.Set(ctx, atomicBatchReportedKey("bulk_recovery"), "reported", time.Hour).Err())
 	ds.On("BatchHasRejectedTransaction", mock.Anything, "bulk_recovery").Return(true, nil).Once()
+	parent.Status = StatusQueued
+	ds.On("GetPendingAtomicBatchTransactions", mock.Anything, "bulk_recovery").Return([]*model.Transaction{parent}, nil)
 	var rejected *model.Transaction
 	ds.On("TransactionExistsByRef", mock.Anything, "ref_1_q").Return(false, nil).Once()
 	ds.On("RecordTransaction", mock.Anything, mock.Anything).
@@ -54,7 +56,7 @@ func TestQueueRecoveryFailedAtomicSiblingPersistsTerminalChild(t *testing.T) {
 	ds.On("GetTransactionByRef", mock.Anything, "ref_1_q").Return(*rejected, nil).Once()
 	require.NoError(t, p.processStuckTransaction(ctx, parent))
 	ds.AssertNumberOfCalls(t, "RecordTransaction", 1)
-	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertNotCalled(t, "UpdateTransactionMetadata", mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertNotCalled(t, "GetTransactionsByParent", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)

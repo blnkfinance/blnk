@@ -296,10 +296,9 @@ func (d Datasource) CreateBalance(balance model.Balance) (model.Balance, error) 
 	return balance, nil
 }
 
-// insertBalance inserts one balance row on its own or as part of a database
-// transaction.
-func insertBalance(ctx context.Context, exec interface {
-	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+// insertBalance inserts a balance as given, with zero for any missing amount.
+func insertBalance(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }, balance *model.Balance) error {
 	// Marshal metadata into JSON
 	metaDataJSON, err := json.Marshal(balance.MetaData)
@@ -345,7 +344,7 @@ func insertBalance(ctx context.Context, exec interface {
 	}
 
 	// Insert the balance into the database
-	_, err = exec.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO blnk.balances (balance_id, balance, credit_balance, debit_balance, currency, ledger_id, identity_id, indicator, created_at, meta_data, track_fund_lineage, allocation_strategy)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`, balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.Currency, balance.LedgerID, identityID, indicator, balance.CreatedAt, &metaDataJSON, balance.TrackFundLineage, allocationStrategy)
@@ -457,77 +456,6 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 	return balance, nil
 }
 
-// GetBalancePairLite loads a transaction's source and destination balances in
-// one round trip, with the same columns and errors as two GetBalanceByIDLite
-// calls: when either is missing it returns the ErrBalNotFound API error for the
-// source first, then the destination. Each balance is its own object, even when
-// source and destination are the same balance.
-func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
-	rows, err := d.Conn.QueryContext(ctx, `
-       SELECT b.balance_id, b.indicator, b.currency, b.ledger_id, b.balance, b.credit_balance, b.debit_balance, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.created_at, b.version, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(b.identity_id, '') as identity_id, b.meta_data, `+balancePrecisionColumn+`,
-              EXISTS (SELECT 1 FROM blnk.balance_monitors m WHERE m.balance_id = b.balance_id) AS has_monitors
-       FROM blnk.balances b
-       WHERE b.balance_id = ANY($1)
-    `, pq.Array([]string{sourceID, destinationID}))
-	if err != nil {
-		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to query balances", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var source, destination *model.Balance
-	for rows.Next() {
-		var hasMonitors bool
-		balance, err := scanBalanceLite(rows, &hasMonitors)
-		if err != nil {
-			var scanErr balanceLiteScanError
-			if errors.As(err, &scanErr) {
-				err = apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", scanErr.err)
-			}
-			return nil, nil, err
-		}
-		balance.MonitorsLoaded = true
-		balance.HasMonitors = hasMonitors
-		if balance.BalanceID == sourceID {
-			source = balance
-		}
-		if balance.BalanceID == destinationID {
-			if source == balance {
-				copied := *balance
-				copied.MetaData = cloneBalanceMetaData(balance.MetaData)
-				balance = &copied
-			}
-			destination = balance
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
-	}
-	_ = rows.Close()
-	if source == nil {
-		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", sourceID), sql.ErrNoRows)
-	}
-	if destination == nil {
-		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", destinationID), sql.ErrNoRows)
-	}
-	if err := d.fillLegacyPrecision(ctx, source, destination); err != nil {
-		return nil, nil, err
-	}
-	return source, destination, nil
-}
-
-// cloneBalanceMetaData returns a copy of a balance's metadata map, so two
-// balance objects loaded from one row never share it.
-func cloneBalanceMetaData(m map[string]interface{}) map[string]interface{} {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
 // balanceLiteScanError is a failure of the row scan itself, as opposed to
 // parsing the scanned values, so callers can map sql.ErrNoRows.
 type balanceLiteScanError struct{ err error }
@@ -600,87 +528,32 @@ func (d Datasource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map
 	}
 
 	rows, err := d.Conn.QueryContext(ctx, `
-		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, `+balancePrecisionColumn+`
-		FROM blnk.balances
-		WHERE balance_id = ANY($1)
+		SELECT b.balance_id, b.indicator, b.currency, b.ledger_id, b.balance, b.credit_balance, b.debit_balance, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.created_at, b.version, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(b.identity_id, '') as identity_id, b.meta_data, `+balancePrecisionColumn+`,
+		       EXISTS (SELECT 1 FROM blnk.balance_monitors m WHERE m.balance_id = b.balance_id) AS has_monitors
+		FROM blnk.balances b
+		WHERE b.balance_id = ANY($1)
 	`, pq.Array(ids))
 	if err != nil {
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to query balances", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	result := make(map[string]*model.Balance)
-
+	result := make(map[string]*model.Balance, len(ids))
 	for rows.Next() {
-		var balance model.Balance
-		var balanceValue, creditBalanceValue, debitBalanceValue string
-		var inflightBalanceValue, inflightCreditBalanceValue, inflightDebitBalanceValue string
-		var indicator sql.NullString
-		var allocationStrategy sql.NullString
-
-		err := rows.Scan(
-			&balance.BalanceID,
-			&indicator,
-			&balance.Currency,
-			&balance.LedgerID,
-			&balanceValue,
-			&creditBalanceValue,
-			&debitBalanceValue,
-			&inflightBalanceValue,
-			&inflightCreditBalanceValue,
-			&inflightDebitBalanceValue,
-			&balance.CreatedAt,
-			&balance.Version,
-			&balance.TrackFundLineage,
-			&allocationStrategy,
-			&balance.IdentityID,
-			&balance.Precision,
-		)
+		var hasMonitors bool
+		balance, err := scanBalanceLite(rows, &hasMonitors)
 		if err != nil {
-			logrus.WithError(err).Error("balance batch scan failed")
-			continue
+			var scanErr balanceLiteScanError
+			if errors.As(err, &scanErr) {
+				err = apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", scanErr.err)
+			}
+			return nil, err
 		}
-
-		if indicator.Valid {
-			balance.Indicator = indicator.String
-		}
-		if allocationStrategy.Valid {
-			balance.AllocationStrategy = allocationStrategy.String
-		} else {
-			balance.AllocationStrategy = "FIFO"
-		}
-
-		// Parse big.Int values
-		var parseErr error
-		balance.Balance, parseErr = parseBigInt(balanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse balance", balance.BalanceID), parseErr)
-		}
-		balance.CreditBalance, parseErr = parseBigInt(creditBalanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse credit_balance", balance.BalanceID), parseErr)
-		}
-		balance.DebitBalance, parseErr = parseBigInt(debitBalanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse debit_balance", balance.BalanceID), parseErr)
-		}
-		balance.InflightBalance, parseErr = parseBigInt(inflightBalanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse inflight_balance", balance.BalanceID), parseErr)
-		}
-		balance.InflightCreditBalance, parseErr = parseBigInt(inflightCreditBalanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse inflight_credit_balance", balance.BalanceID), parseErr)
-		}
-		balance.InflightDebitBalance, parseErr = parseBigInt(inflightDebitBalanceValue)
-		if parseErr != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, fmt.Sprintf("balance %s: failed to parse inflight_debit_balance", balance.BalanceID), parseErr)
-		}
-
-		result[balance.BalanceID] = &balance
+		balance.MonitorsLoaded = true
+		balance.HasMonitors = hasMonitors
+		result[balance.BalanceID] = balance
 	}
-
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating over balances", err)
 	}
 	_ = rows.Close()
@@ -1011,7 +884,7 @@ func (d Datasource) UpdateBalances(ctx context.Context, sourceBalance, destinati
 	}(tx)
 
 	// Update both balances in one statement
-	if err := updateBalancePair(ctx, tx, sourceBalance, destinationBalance); err != nil {
+	if err := updateBalanceSet(ctx, tx, []*model.Balance{sourceBalance, destinationBalance}); err != nil {
 		return err
 	}
 
@@ -1022,78 +895,6 @@ func (d Datasource) UpdateBalances(ctx context.Context, sourceBalance, destinati
 	}
 
 	// Return nil if the transaction was successful
-	return nil
-}
-
-// updateBalance updates a balance entry in the database.
-// This function handles the logic of updating all balance-related fields while ensuring data consistency using optimistic locking.
-// The version field is incremented after a successful update to maintain control over concurrent modifications.
-//
-// Parameters:
-// - ctx: The context for managing the operation's lifecycle and cancellation.
-// - tx: The database transaction in which the update is performed.
-// - balance: A pointer to the balance object containing the updated balance information.
-//
-// Returns:
-// - error: Returns an error if the update operation fails at any point, including issues with metadata marshalling, query execution, or optimistic locking.
-func updateBalance(ctx context.Context, tx *sql.Tx, balance *model.Balance) error {
-	// currency is omitted. It is part of unique_indicator_currency, and the BEFORE UPDATE
-	// trigger makes Postgres lock the row FOR UPDATE whenever a key column is named in
-	// SET. That lock deadlocks with the FOR KEY SHARE taken by transaction inserts.
-	query := `
-        UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1, precision = COALESCE(precision, NULLIF($11::bigint, 0))
-        WHERE balance_id = $1 AND version = $10
-    `
-
-	// Execute the update query within the provided transaction context
-	result, err := tx.ExecContext(ctx, query, balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.InflightBalance.String(), balance.InflightCreditBalance.String(), balance.InflightDebitBalance.String(), balance.LedgerID, balance.CreatedAt, balance.Version, int64(balance.Precision))
-	if err != nil {
-		// Return an error if the query execution fails
-		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to update balance", err)
-	}
-
-	// Check if any rows were affected by the update
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		// Return an error if unable to get affected rows
-		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to get rows affected", err)
-	}
-
-	// If no rows were updated, return an optimistic locking error
-	if rowsAffected == 0 {
-		return apierror.NewAPIError(apierror.ErrConflict, fmt.Sprintf("Optimistic locking failure: balance with ID '%s' may have been updated or deleted by another transaction", balance.BalanceID), nil)
-	}
-
-	// Increment the version number after a successful update
-	balance.Version++
-
-	// Return nil indicating a successful update
-	return nil
-}
-
-// updateBalancePair writes the source and destination balances of one
-// transaction with a single UPDATE, using the same optimistic version check as
-// updateBalance. The rows are listed in balance_id order so two transactions
-// over the same pair always lock the rows in the same order. A transaction
-// whose source and destination are the same balance keeps the two sequential
-// updates, since the second one has to see the first one's version.
-func updateBalancePair(ctx context.Context, tx *sql.Tx, sourceBalance, destinationBalance *model.Balance) error {
-	if sourceBalance == nil || destinationBalance == nil || sourceBalance.BalanceID == destinationBalance.BalanceID {
-		if err := updateBalance(ctx, tx, sourceBalance); err != nil {
-			return err
-		}
-		return updateBalance(ctx, tx, destinationBalance)
-	}
-	pair := []*model.Balance{sourceBalance, destinationBalance}
-	if destinationBalance.BalanceID < sourceBalance.BalanceID {
-		pair[0], pair[1] = destinationBalance, sourceBalance
-	}
-	if err := updateBalanceChunk(ctx, tx, pair); err != nil {
-		return err
-	}
-	sourceBalance.Version++
-	destinationBalance.Version++
 	return nil
 }
 

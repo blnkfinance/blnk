@@ -60,7 +60,7 @@ func TestAtomicBatchReportRetrySurvivesRedisAndWebhookFailures(t *testing.T) {
 					require.NoError(t, b.trackQueuedAtomicBatch(ctx, batchID, 1))
 					require.NoError(t, b.redis.HSet(ctx, atomicBatchProgressKey(batchID), "queued", 1).Err())
 					require.NoError(t, b.redis.SAdd(ctx, atomicBatchPendingKey(batchID), transaction.Reference).Err())
-					report = func() error { return b.reportLandedQueuedAtomicBatch(ctx, batchID, transaction) }
+					report = func() error { return b.reportLandedQueuedAtomicBatch(ctx, batchID, []*model.Transaction{transaction}) }
 				}
 				switch stage {
 				case "state read":

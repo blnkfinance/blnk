@@ -154,8 +154,7 @@ func (b *Blnk) RecoverQueuedTransactions(ctx context.Context, threshold time.Dur
 }
 
 // recoverWithThreshold goes through every currently stuck transaction once, a page at a time, and
-// reprocesses them serially, oldest first. When an item of a queued atomic batch fails, the batch's
-// later items wait for the next pass, so they are not applied before it.
+// reprocesses them serially, oldest first. The items of a queued atomic batch are recovered together.
 func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Context, threshold time.Duration) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -174,7 +173,7 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 
 	var recovered, seen int
 	var failures []error
-	failedBatches := make(map[string]bool)
+	batches := make(map[string]error) // outcome of the atomic batches recovered in this pass
 	for len(stuckTxns) > 0 {
 		seen += len(stuckTxns)
 		for _, txn := range stuckTxns {
@@ -184,15 +183,20 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 			restoreTransactionFlagsFromMetadata(txn)
 			batchID, atomicItem := queuedAtomicBatchID(txn)
 			atomicItem = atomicItem && txn.Status != StatusInflight
-			if atomicItem && failedBatches[batchID] {
+			if batchErr, done := batches[batchID]; atomicItem && done {
+				// Recovering its first stuck item settled the whole batch.
+				if batchErr == nil {
+					recovered++
+				}
 				continue
 			}
-			if err := p.processStuckTransaction(ctx, txn); err != nil {
+			err := p.processStuckTransaction(ctx, txn)
+			if atomicItem {
+				batches[batchID] = err
+			}
+			if err != nil {
 				logrus.Errorf("failed to process stuck transaction %s: %v", txn.TransactionID, err)
 				failures = append(failures, fmt.Errorf("%s: %w", txn.TransactionID, err))
-				if atomicItem {
-					failedBatches[batchID] = true
-				}
 				continue
 			}
 			recovered++
@@ -215,16 +219,16 @@ func (p *QueuedTransactionRecoveryProcessor) recoverWithThreshold(ctx context.Co
 
 // processStuckTransaction replays one stuck queued transaction, preserving the existing recovery
 // attempt tracking and rejection semantics while preferring the shared queued executor path.
-// An item of a queued atomic bulk request is replayed under its batch lock, as the worker runs it.
+// An item of a queued atomic bulk request is recovered together with the rest of its batch.
 func (p *QueuedTransactionRecoveryProcessor) processStuckTransaction(ctx context.Context, stuckTxn *model.Transaction) error {
 	restoreTransactionFlagsFromMetadata(stuckTxn)
 	if stuckTxn.Status == StatusInflight {
 		return p.settleOverdueHold(ctx, stuckTxn)
 	}
-	queueCopy := createQueueCopy(stuckTxn, stuckTxn.Reference)
-	return p.blnk.WithQueuedAtomicBatch(ctx, queueCopy, func(batchFailed bool) error {
-		return p.recoverStuckTransaction(ctx, stuckTxn, queueCopy, batchFailed)
-	})
+	if batchID, ok := queuedAtomicBatchID(stuckTxn); ok {
+		return p.recoverQueuedAtomicBatch(ctx, batchID)
+	}
+	return p.recoverStuckTransaction(ctx, stuckTxn, createQueueCopy(stuckTxn, stuckTxn.Reference))
 }
 
 // settleOverdueHold does what the hold's first timer should have done: commit what is left of it,
@@ -242,35 +246,84 @@ func (p *QueuedTransactionRecoveryProcessor) settleOverdueHold(ctx context.Conte
 	return nil
 }
 
-func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context.Context, stuckTxn, queueCopy *model.Transaction, batchFailed bool) error {
-	attempts := 0
-	if stuckTxn.MetaData != nil {
-		if v, ok := stuckTxn.MetaData["recovery_attempts"]; ok {
-			switch val := v.(type) {
-			case float64:
-				attempts = int(val)
-			case int:
-				attempts = val
-			}
-		}
+// recoverQueuedAtomicBatch applies every item of a queued atomic batch that is still waiting as
+// one posting, or rejects them all. Items a worker applied one by one before its task was lost
+// are kept when the rest can be applied, and rolled back when it cannot. A worker that still has
+// the batch's task takes the same batch lock, and whichever comes second finds the items recorded.
+func (p *QueuedTransactionRecoveryProcessor) recoverQueuedAtomicBatch(ctx context.Context, batchID string) error {
+	pending, err := p.blnk.datasource.GetPendingAtomicBatchTransactions(ctx, batchID)
+	if err != nil {
+		return err
 	}
-	attempts++
+	attempts := 0
+	var originals, copies []*model.Transaction
+	for _, original := range pending {
+		if original.Status == StatusScheduled && original.ScheduledFor.After(time.Now()) {
+			continue
+		}
+		restoreTransactionFlagsFromMetadata(original)
+		attempts = max(attempts, nextRecoveryAttempt(original))
+		originals = append(originals, original)
+		copies = append(copies, createQueueCopy(original, original.Reference))
+	}
+	if len(copies) == 0 {
+		return nil
+	}
+
+	rejected := false
+	err = p.blnk.ProcessQueuedAtomicBatch(ctx, batchID, copies, func(item *model.Transaction, err error) error {
+		// As for a single transaction: retry what may pass, and never reject
+		// for an infrastructure failure.
+		if !errors.Is(err, ErrAtomicBatchFailed) && !cannotPostOnRetry(err) &&
+			(attempts <= p.maxRecoveryAttempts || !IsBusinessRejection(err)) {
+			return err
+		}
+		logrus.WithError(err).WithField("batch_id", batchID).Warnf("Rejecting stuck transaction %s of an atomic batch", item.ParentTransaction)
+		rejected = true
+		_, rejectErr := p.blnk.RejectTransaction(ctx, item, err.Error())
+		return rejectErr
+	})
+	if rejected {
+		return err
+	}
+	status := recoveryStatusRecovered
+	if err != nil {
+		status = recoveryStatusFailed
+	}
+	for _, original := range originals {
+		p.updateRecoveryMetadata(ctx, original, attempts, status)
+	}
+	return err
+}
+
+// nextRecoveryAttempt numbers the recovery attempt about to be made.
+func nextRecoveryAttempt(txn *model.Transaction) int {
+	switch attempts := txn.MetaData["recovery_attempts"].(type) {
+	case float64:
+		return int(attempts) + 1
+	case int:
+		return attempts + 1
+	}
+	return 1
+}
+
+// cannotPostOnRetry reports a refusal that depends only on the transaction, so it is final at once.
+func cannotPostOnRetry(err error) bool {
+	return errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) || errors.Is(err, ErrZeroAmount)
+}
+
+func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context.Context, stuckTxn, queueCopy *model.Transaction) error {
+	attempts := nextRecoveryAttempt(stuckTxn)
 
 	if isZeroPreciseAmount(stuckTxn) {
 		logrus.Warnf("Stuck transaction %s has a zero amount, rejecting", stuckTxn.TransactionID)
 		return p.rejectStuckTransaction(ctx, stuckTxn, "zero amount")
 	}
 
-	if batchFailed {
-		logrus.Warnf("Stuck transaction %s belongs to a failed atomic batch, rejecting", stuckTxn.TransactionID)
-		return p.rejectStuckTransaction(ctx, stuckTxn, ErrAtomicBatchFailed.Error())
-	}
-
 	if stuckTxn.Atomic {
 		if parentID, ok := stuckTxn.MetaData["QUEUED_PARENT_TRANSACTION"].(string); ok && parentID != "" {
-			// Redis markers may expire or be lost. Use durable rejection
-			// evidence, including the children of queued siblings, rather than
-			// a cached first page of the immutable QUEUED originals.
+			// A leg of an atomic split, whose legs have a task each. Redis
+			// markers may expire or be lost, so use durable rejection evidence.
 			rejected, err := p.blnk.datasource.BatchHasRejectedTransaction(ctx, parentID)
 			if err != nil {
 				return err
@@ -292,7 +345,7 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 		// Same handling as the queue worker: an overdraft limit, currency or
 		// precision will not change on a retry, other business failures get a
 		// few, and an infrastructure failure never rejects the transaction.
-		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) ||
+		if cannotPostOnRetry(err) ||
 			(attempts > p.maxRecoveryAttempts && IsBusinessRejection(err)) {
 			logrus.Warnf("Stuck transaction %s cannot be posted, rejecting: %v", stuckTxn.TransactionID, err)
 			return p.rejectStuckTransaction(ctx, stuckTxn, err.Error())

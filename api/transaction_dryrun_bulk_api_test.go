@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -135,37 +134,40 @@ func TestDryRunBulkWritesNothing(t *testing.T) {
 	assert.Equal(t, "50000", after.Balance.String(), "a bulk dry run must not move balances")
 }
 
-// TestDryRunBulkAtomicNotesCompensation checks the response says what atomic
-// really does, rather than implying a rollback the ledger does not perform.
-func TestDryRunBulkAtomicNotesCompensation(t *testing.T) {
+// TestDryRunBulkQueuedAtomicIsAllOrNothing checks that a queued atomic batch is
+// projected the way the worker applies it: in order, and whole or not at all.
+func TestDryRunBulkQueuedAtomicIsAllOrNothing(t *testing.T) {
 	router, b, err := setupRouter()
 	require.NoError(t, err)
-
 	source, destination := newDryRunFixture(t, b)
 
-	req := model2.BulkTransactionRequest{
-		DryRun:       true,
-		SkipQueue:    true,
-		Atomic:       true,
-		Transactions: []*model2.RecordTransaction{bulkItem(source, destination, 100, "bulkatomic_"+model.GenerateUUIDWithSuffix("ref"))},
-	}
-
-	body, err := request.ToJsonReq(&req)
-	require.NoError(t, err)
-
-	var preview model.BulkTransactionPreview
-	_, err = SetUpTestRequest(TestRequest{
-		Payload: body, Response: &preview, Method: http.MethodPost,
-		Route: "/transactions/bulk", Router: router,
-	})
-	require.NoError(t, err)
-
-	assert.True(t, preview.Atomic)
-	found := false
-	for _, note := range preview.Notes {
-		if strings.Contains(note, "compensates") {
-			found = true
+	run := func(amounts ...float64) model.BulkTransactionPreview {
+		req := model2.BulkTransactionRequest{DryRun: true, Atomic: true}
+		for _, amount := range amounts {
+			req.Transactions = append(req.Transactions, bulkItem(source, destination, amount, "bulkatomic_"+model.GenerateUUIDWithSuffix("ref")))
 		}
+		body, err := request.ToJsonReq(&req)
+		require.NoError(t, err)
+		var preview model.BulkTransactionPreview
+		_, err = SetUpTestRequest(TestRequest{
+			Payload: body, Response: &preview, Method: http.MethodPost,
+			Route: "/transactions/bulk", Router: router,
+		})
+		require.NoError(t, err)
+		assert.True(t, preview.Atomic)
+		assert.True(t, preview.Cumulative)
+		assert.Empty(t, preview.Notes, "nothing about the projection is uncertain")
+		return preview
 	}
-	assert.True(t, found, "an atomic batch must be described as compensating, not rolling back")
+
+	// The fixture holds 500: each item fits on its own, but not after the other.
+	refused := run(450, 100)
+	assert.False(t, refused.WouldApply)
+	require.Len(t, refused.Results, 2)
+	assert.Equal(t, "TXN_INSUFFICIENT_FUNDS", refused.Results[1].Rejection.Code)
+	for _, balance := range refused.Balances {
+		assert.Equal(t, balance.CurrentBalance, balance.ResultingBalance, "a refused batch moves nothing")
+	}
+
+	assert.True(t, run(450, 50).WouldApply)
 }

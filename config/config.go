@@ -199,11 +199,8 @@ type TransactionConfig struct {
 	// DisableIdempotentReplay restores the old answer to a create that repeats
 	// a recorded reference: a duplicate-reference error, even when the payload
 	// is the same. By default such a retry gets the recorded transaction back.
-	DisableIdempotentReplay bool `json:"disable_idempotent_replay" envconfig:"BLNK_TRANSACTION_DISABLE_IDEMPOTENT_REPLAY"`
-	// AtomicRollbackTimeout bounds compensation of a failed atomic bulk
-	// request. Zero scales it with the batch size (30s plus 25ms per item).
-	AtomicRollbackTimeout time.Duration   `json:"atomic_rollback_timeout" envconfig:"BLNK_TRANSACTION_ATOMIC_ROLLBACK_TIMEOUT"`
-	HashChain             HashChainConfig `json:"hash_chain"`
+	DisableIdempotentReplay bool            `json:"disable_idempotent_replay" envconfig:"BLNK_TRANSACTION_DISABLE_IDEMPOTENT_REPLAY"`
+	HashChain               HashChainConfig `json:"hash_chain"`
 
 	// QueuedSaveConcurrency caps how many queued transactions are being saved
 	// at once before the API answers. Zero means 100.
@@ -499,9 +496,6 @@ func (cnf *Configuration) setTransactionDefaults() {
 		cnf.Transaction.LockWaitTimeout = defaultTransaction.LockWaitTimeout
 	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second {
 		cnf.Transaction.LockWaitTimeout = cnf.Transaction.LockWaitTimeout * time.Second
-	}
-	if cnf.Transaction.AtomicRollbackTimeout > 0 && cnf.Transaction.AtomicRollbackTimeout < time.Second {
-		cnf.Transaction.AtomicRollbackTimeout = cnf.Transaction.AtomicRollbackTimeout * time.Second
 	}
 	if cnf.Transaction.IndexQueuePrefix == "" {
 		cnf.Transaction.IndexQueuePrefix = defaultTransaction.IndexQueuePrefix

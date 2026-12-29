@@ -81,7 +81,7 @@ func TestQueuedChecksConsumeReservationsAcrossCoalescedBatch(t *testing.T) {
 		require.NoError(t, err)
 		batch = append(batch, createQueueCopy(pending, pending.Reference))
 	}
-	require.NoError(t, b.persistQueuedTransactionBatch(ctx, batch))
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, batch, nil))
 	after, err := ds.GetBalanceByID(source.BalanceID, nil, true)
 	require.NoError(t, err)
 	require.Zero(t, after.Balance.Sign())

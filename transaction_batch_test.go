@@ -14,6 +14,7 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTryRecordQueuedTransactionBatchSkipsWithoutSiblingTransactions(t *testing.T) {
@@ -309,31 +310,19 @@ func TestCallerMetadataCannotSetOverdraftLimit(t *testing.T) {
 	assert.Equal(t, 50.0, limited.MetaData["overdraft_limit"])
 }
 
-func TestValidateQueuedBatchTransactionReferenceUsesPrefetchedSet(t *testing.T) {
-	blnkInstance := &Blnk{}
-	prefetched := map[string]struct{}{
-		"ref_1_q": {},
-	}
-	existing := map[string]struct{}{}
-	batch := make(map[string]struct{})
+func TestReferenceCheckUsesOneLookupForSeveralLegs(t *testing.T) {
+	legs := []*model.Transaction{{Reference: "new_q"}, {Reference: "new_q"}, {Reference: "used_q"}}
+	ds := new(mocks.MockDataSource)
+	ds.On("GetExistingTransactionReferences", mock.Anything, []string{"new_q", "used_q"}).
+		Return(map[string]struct{}{"used_q": {}}, nil).Once()
+	b := &Blnk{datasource: ds, config: &config.Configuration{}}
 
-	err := blnkInstance.validateQueuedBatchTransactionReference(context.Background(), &model.Transaction{
-		Reference: "ref_1_q",
-	}, prefetched, existing, batch)
-	assert.NoError(t, err)
-	assert.Contains(t, batch, "ref_1_q")
-
-	err = blnkInstance.validateQueuedBatchTransactionReference(context.Background(), &model.Transaction{
-		Reference: "ref_1_q",
-	}, prefetched, existing, batch)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "already been used")
-
-	err = blnkInstance.validateQueuedBatchTransactionReference(context.Background(), &model.Transaction{
-		Reference: "ref_existing_q",
-	}, prefetched, map[string]struct{}{"ref_existing_q": {}}, map[string]struct{}{})
-	assert.Error(t, err)
-	assert.True(t, IsDuplicateReferenceError(err))
+	check, err := b.referenceCheck(context.Background(), legs)
+	require.NoError(t, err)
+	require.NoError(t, check(context.Background(), legs[0]))
+	require.True(t, IsDuplicateReferenceError(check(context.Background(), legs[1])), "an earlier leg used it")
+	require.True(t, IsDuplicateReferenceError(check(context.Background(), legs[2])), "the database has it")
+	ds.AssertExpectations(t)
 }
 
 func TestIsDuplicateReferenceError(t *testing.T) {
@@ -391,16 +380,16 @@ func TestIsDuplicateReferenceError(t *testing.T) {
 	}
 }
 
-func TestBatchReferenceCheckEnabled(t *testing.T) {
-	blnkInstance := &Blnk{
-		config: &config.Configuration{
-			Transaction: config.TransactionConfig{
-				DisableBatchReferenceCheck: false,
-			},
-		},
-	}
-	assert.True(t, blnkInstance.batchReferenceCheckEnabled())
+func TestReferenceCheckLooksUpEachLegWhenBatchLookupIsDisabled(t *testing.T) {
+	ds := new(mocks.MockDataSource)
+	ds.On("TransactionExistsByRef", mock.Anything, "one_q").Return(false, nil).Once()
+	ds.On("TransactionExistsByRef", mock.Anything, "two_q").Return(true, nil).Once()
+	b := &Blnk{datasource: ds, config: &config.Configuration{Transaction: config.TransactionConfig{DisableBatchReferenceCheck: true}}}
+	legs := []*model.Transaction{{Reference: "one_q"}, {Reference: "two_q"}}
 
-	blnkInstance.config.Transaction.DisableBatchReferenceCheck = true
-	assert.False(t, blnkInstance.batchReferenceCheckEnabled())
+	check, err := b.referenceCheck(context.Background(), legs)
+	require.NoError(t, err)
+	require.NoError(t, check(context.Background(), legs[0]))
+	require.True(t, IsDuplicateReferenceError(check(context.Background(), legs[1])))
+	ds.AssertExpectations(t)
 }

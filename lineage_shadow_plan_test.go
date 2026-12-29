@@ -120,11 +120,12 @@ func TestShadowSettlementLockAndCompletionBoundaries(t *testing.T) {
 	})
 }
 
-func (d *shadowPlanFailureSource) RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, source, destination *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) {
+func (d *shadowPlanFailureSource) RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error {
+	txn := txns[0]
 	if d.fail && txn.Status == StatusApplied && txn.MetaData["_provider"] == "b" {
-		return nil, errors.New("provider b settlement unavailable")
+		return errors.New("provider b settlement unavailable")
 	}
-	return d.IDataSource.RecordTransactionWithBalancesAndOutbox(ctx, txn, source, destination, outbox)
+	return d.IDataSource.RecordPosting(ctx, txns, created, balances, outboxes)
 }
 
 func TestShadowCommitPlanSurvivesPartialWrites(t *testing.T) {

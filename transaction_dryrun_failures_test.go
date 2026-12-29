@@ -44,15 +44,18 @@ func TestDryRunSplitHonorsExecutionOrderAndPreservesInput(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, before, txn, "splitting a preview must not write leg ids into caller distributions")
 			assert.Equal(t, !cumulative, preview.WouldApply)
-			assert.Equal(t, "10", dryRunProjected(t, preview, "source").ResultingBalance)
-			assert.Equal(t, "60", dryRunProjected(t, preview, "first").ResultingBalance)
 			if cumulative {
-				require.Len(t, preview.Legs, 1)
+				// The legs post together, so the refused second leg undoes the first.
+				require.Empty(t, preview.Legs)
+				assert.Equal(t, "70", dryRunProjected(t, preview, "source").ResultingBalance)
+				assert.Equal(t, "0", dryRunProjected(t, preview, "first").ResultingBalance)
 				assert.Equal(t, "0", dryRunProjected(t, preview, "second").ResultingBalance)
 				require.NotNil(t, preview.Rejection)
 				assert.Equal(t, "insufficient_funds", preview.Rejection.Reason)
 			} else {
 				require.Len(t, preview.Legs, 2)
+				assert.Equal(t, "10", dryRunProjected(t, preview, "source").ResultingBalance)
+				assert.Equal(t, "60", dryRunProjected(t, preview, "first").ResultingBalance)
 				assert.Equal(t, "40", dryRunProjected(t, preview, "second").ResultingBalance)
 			}
 		})

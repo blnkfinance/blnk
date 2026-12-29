@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,35 +36,20 @@ func TestBatchHasRejectedTransactionReadFailureIsNotHealthyState(t *testing.T) {
 }
 
 func TestPendingAtomicBatchLookupDistinguishesNoWorkFromFailure(t *testing.T) {
-	for _, stage := range []string{"empty", "lookup failure", "original read failure"} {
-		t.Run(stage, func(t *testing.T) {
-			db, mock, err := sqlmock.New()
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = db.Close() })
-			failure := errors.New("database unavailable")
-			lookup := mock.ExpectQuery("SELECT t.transaction_id FROM blnk.transactions t").WithArgs("bulk_test")
-			switch stage {
-			case "empty":
-				lookup.WillReturnRows(sqlmock.NewRows([]string{"transaction_id"}))
-			case "lookup failure":
-				lookup.WillReturnError(failure)
-			case "original read failure":
-				lookup.WillReturnRows(sqlmock.NewRows([]string{"transaction_id"}).AddRow("queued"))
-				mock.ExpectQuery("SELECT transaction_id, source").WithArgs("queued").WillReturnError(failure)
-			}
-			original, err := (Datasource{Conn: db}).GetPendingAtomicBatchTransaction(context.Background(), "bulk_test")
-			require.Nil(t, original)
-			switch stage {
-			case "empty":
-				require.NoError(t, err)
-			case "original read failure":
-				var apiErr apierror.APIError
-				require.ErrorAs(t, err, &apiErr)
-				require.Equal(t, failure, apiErr.Details)
-			default:
-				require.ErrorIs(t, err, failure, "an unreadable batch must not be mistaken for completed work")
-			}
-			require.NoError(t, mock.ExpectationsWereMet())
-		})
+	failure := errors.New("database unavailable")
+	for _, lookupErr := range []error{nil, failure} {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		lookup := mock.ExpectQuery("SELECT t.transaction_id").WithArgs("bulk_test")
+		if lookupErr != nil {
+			lookup.WillReturnError(lookupErr)
+		} else {
+			lookup.WillReturnRows(sqlmock.NewRows([]string{"transaction_id"}))
+		}
+		pending, err := (Datasource{Conn: db}).GetPendingAtomicBatchTransactions(context.Background(), "bulk_test")
+		require.Empty(t, pending)
+		require.ErrorIs(t, err, lookupErr, "an unreadable batch must not be mistaken for completed work")
+		require.NoError(t, mock.ExpectationsWereMet())
 	}
 }

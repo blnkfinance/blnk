@@ -11,7 +11,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBulkEnqueueAbortSurvivesRedisLossForWorkersAndRecovery(t *testing.T) {
+// failQueuedAtomicBatchOf fails a queued batch as a worker does, by rejecting
+// its first item.
+func failQueuedAtomicBatchOf(t *testing.T, b *Blnk, batchID string) {
+	t.Helper()
+	pending, err := b.datasource.GetPendingAtomicBatchTransactions(context.Background(), batchID)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	restoreTransactionFlagsFromMetadata(pending[0])
+	_, err = b.RejectTransaction(context.Background(), createQueueCopy(pending[0], pending[0].Reference), "insufficient funds")
+	require.NoError(t, err)
+}
+
+func TestFailedAtomicBatchSurvivesRedisLossForWorkersAndRecovery(t *testing.T) {
 	for _, split := range []bool{false, true} {
 		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
 			ctx := context.Background()
@@ -40,14 +52,16 @@ func TestBulkEnqueueAbortSurvivesRedisLossForWorkersAndRecovery(t *testing.T) {
 					{Identifier: destinations[1], Distribution: "50%"},
 				}
 			}
-			items = append(items, &model.Transaction{Source: source.BalanceID, Destination: destinations[0],
-				Reference: model.GenerateUUIDWithSuffix("invalid"), Amount: 0, Precision: 100, Currency: "USD"})
-			result, err := b.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{Atomic: true, Transactions: items})
-			require.Error(t, err)
-			require.Equal(t, "failed", result.Status)
-			rejected, err := ds.BatchHasRejectedTransaction(ctx, result.BatchID)
+			for _, item := range items {
+				item.Atomic = true
+			}
+			batchID := model.GenerateUUIDWithSuffix("bulk")
+			err := b.queueAtomicBulk(ctx, items, batchID, false)
 			require.NoError(t, err)
-			require.True(t, rejected, "enqueue failure must persist evidence before reporting a completed rollback")
+			failQueuedAtomicBatchOf(t, b, batchID)
+			rejected, err := ds.BatchHasRejectedTransaction(ctx, batchID)
+			require.NoError(t, err)
+			require.True(t, rejected, "the failure must be durable")
 			firstID := items[0].TransactionID
 			if split {
 				firstID = items[0].Destinations[0].TransactionID
@@ -56,50 +70,43 @@ func TestBulkEnqueueAbortSurvivesRedisLossForWorkersAndRecovery(t *testing.T) {
 			require.NoError(t, err)
 			firstChild, err := ds.GetTransactionByRef(ctx, first.Reference+"_q")
 			require.NoError(t, err)
-			require.Equal(t, StatusRejected, firstChild.Status, "the oldest accepted original supplies the durable abort")
+			require.Equal(t, StatusRejected, firstChild.Status, "the rejected item is the durable evidence")
 			require.Equal(t, first.TransactionID, firstChild.ParentTransaction)
 			if split {
-				require.NotEqual(t, result.BatchID, first.ParentTransaction, "split lookup must follow batch metadata")
+				require.NotEqual(t, batchID, first.ParentTransaction, "split lookup must follow batch metadata")
 			}
-			// A worker and then recovery must both rediscover the abort after
+			// A worker and then recovery must both rediscover the failure after
 			// losing Redis state, before executing two other accepted payments.
-			for _, recover := range []bool{false, true} {
-				pending, err := ds.GetPendingAtomicBatchTransaction(ctx, result.BatchID)
-				require.NoError(t, err)
-				require.NotNil(t, pending, "terminal children must be excluded while other queued originals remain")
-				require.NoError(t, b.redis.Del(ctx, atomicBatchFailedKey(result.BatchID)).Err())
-				if recover {
-					require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, pending))
-				} else {
-					restoreTransactionFlagsFromMetadata(pending)
-					copy := createQueueCopy(pending, pending.Reference)
-					require.NoError(t, b.WithQueuedAtomicBatch(ctx, copy, func(failed bool) error {
-						if failed {
-							_, err := b.RejectTransaction(ctx, copy, ErrAtomicBatchFailed.Error())
-							return err
-						}
-						_, err := b.ProcessQueuedTransaction(ctx, copy, false)
-						return err
-					}))
-				}
-				child, err := ds.GetTransactionByRef(ctx, pending.Reference+"_q")
+			pending, err := ds.GetPendingAtomicBatchTransactions(ctx, batchID)
+			require.NoError(t, err)
+			legs := len(items)
+			if split {
+				legs++
+			}
+			require.Len(t, pending, legs-1, "only the item with a terminal child is excluded")
+			require.NoError(t, b.redis.Del(ctx, atomicBatchFailedKey(batchID)).Err())
+			restoreTransactionFlagsFromMetadata(pending[0])
+			worked := createQueueCopy(pending[0], pending[0].Reference)
+			require.NoError(t, b.WithQueuedAtomicBatch(ctx, worked, func(failed bool) error {
+				require.True(t, failed)
+				_, err := b.RejectTransaction(ctx, worked, ErrAtomicBatchFailed.Error())
+				return err
+			}))
+			require.NoError(t, b.redis.Del(ctx, atomicBatchFailedKey(batchID)).Err())
+			require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, pending[1]))
+
+			for _, original := range pending {
+				child, err := ds.GetTransactionByRef(ctx, original.Reference+"_q")
 				require.NoError(t, err)
 				require.Equal(t, StatusRejected, child.Status)
-				require.Equal(t, "10000", balanceOf(t, ds, source.BalanceID))
-				for _, destination := range destinations {
-					require.Equal(t, "0", balanceOf(t, ds, destination), "an aborted batch must not move money after marker loss")
-				}
 			}
-			// Finish any remaining split original and prove the authoritative
-			// query returns nil once all accepted work has terminal children.
-			for {
-				pending, err := ds.GetPendingAtomicBatchTransaction(ctx, result.BatchID)
-				require.NoError(t, err)
-				if pending == nil {
-					break
-				}
-				require.NoError(t, NewQueuedTransactionRecoveryProcessor(b).processStuckTransaction(ctx, pending))
+			require.Equal(t, "10000", balanceOf(t, ds, source.BalanceID))
+			for _, destination := range destinations {
+				require.Equal(t, "0", balanceOf(t, ds, destination), "an aborted batch must not move money after marker loss")
 			}
+			pending, err = ds.GetPendingAtomicBatchTransactions(ctx, batchID)
+			require.NoError(t, err)
+			require.Empty(t, pending, "all accepted work has terminal children")
 		})
 	}
 }
@@ -118,7 +125,9 @@ func TestAtomicAbortKeepsPendingPaymentsRejectedAfterMarkerLoss(t *testing.T) {
 			if scenario == "scheduled payment" {
 				item.ScheduledFor = time.Now().Add(-time.Minute)
 			}
-			_, err := b.processBulkTransactions(ctx, []*model.Transaction{item}, batchID, false, false)
+			sibling := item.Clone()
+			sibling.Reference, sibling.ScheduledFor = model.GenerateUUIDWithSuffix("sibling"), time.Time{}
+			err := b.queueAtomicBulk(ctx, []*model.Transaction{sibling, item}, batchID, false)
 			require.NoError(t, err)
 			if scenario == "queued payment with unrelated child" {
 				// A separate payment can use the same parent and movement with its own reference.
@@ -130,8 +139,7 @@ func TestAtomicAbortKeepsPendingPaymentsRejectedAfterMarkerLoss(t *testing.T) {
 				require.NoError(t, err)
 			}
 			before := balanceOf(t, ds, source.BalanceID)
-			_, err = b.rollbackFailedBulkRequest(ctx, batchID, 2, false, true)
-			require.NoError(t, err)
+			failQueuedAtomicBatchOf(t, b, batchID)
 			require.NoError(t, b.redis.Del(ctx, atomicBatchFailedKey(batchID), atomicBatchReportedKey(batchID)).Err())
 
 			original, err := ds.GetTransaction(ctx, item.TransactionID)
@@ -143,9 +151,50 @@ func TestAtomicAbortKeepsPendingPaymentsRejectedAfterMarkerLoss(t *testing.T) {
 			require.Equal(t, StatusRejected, child.Status)
 			require.Equal(t, original.TransactionID, child.ParentTransaction)
 			require.Equal(t, before, balanceOf(t, ds, source.BalanceID))
-			pending, err := ds.GetPendingAtomicBatchTransaction(ctx, batchID)
+			pending, err := ds.GetPendingAtomicBatchTransactions(ctx, batchID)
 			require.NoError(t, err)
-			require.Nil(t, pending)
+			require.Empty(t, pending)
 		})
 	}
+}
+
+func TestBatchHasRejectedTransactionIgnoresOtherBatches(t *testing.T) {
+	ctx := context.Background()
+	b, ds := newCoreTestBlnk(t)
+	source, destination := newBalancePair(t, ds)
+
+	reject := func(batchID, parent string) {
+		t.Helper()
+		txn := &model.Transaction{
+			TransactionID: model.GenerateUUIDWithSuffix("txn"), ParentTransaction: parent,
+			Reference: model.GenerateUUIDWithSuffix("rejected"), Source: source.BalanceID, Destination: destination.BalanceID,
+			Amount: 1, Precision: 100, Currency: "USD", Status: StatusRejected,
+			MetaData: map[string]interface{}{"QUEUED_PARENT_TRANSACTION": batchID},
+		}
+		model.ApplyPrecision(txn)
+		_, err := b.datasource.RecordTransaction(ctx, txn)
+		require.NoError(t, err)
+	}
+
+	clean := model.GenerateUUIDWithSuffix("bulk")
+	other := model.GenerateUUIDWithSuffix("bulk")
+	reject(other, model.GenerateUUIDWithSuffix("txn"))
+	rejected, err := ds.BatchHasRejectedTransaction(ctx, clean)
+	require.NoError(t, err)
+	require.False(t, rejected, "a rejection in another batch must not fail this one")
+
+	// The execution child of a queued original points at the original, not
+	// the batch, and is found through the batch id it carries in metadata.
+	failed := model.GenerateUUIDWithSuffix("bulk")
+	reject(failed, model.GenerateUUIDWithSuffix("txn"))
+	rejected, err = ds.BatchHasRejectedTransaction(ctx, failed)
+	require.NoError(t, err)
+	require.True(t, rejected)
+
+	// Synchronous children point at the batch directly.
+	direct := model.GenerateUUIDWithSuffix("bulk")
+	reject("", direct)
+	rejected, err = ds.BatchHasRejectedTransaction(ctx, direct)
+	require.NoError(t, err)
+	require.True(t, rejected)
 }
