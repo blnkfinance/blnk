@@ -52,6 +52,7 @@ type Locker struct {
 	client redis.UniversalClient // Redis client for interacting with Redis.
 	key    string                // The unique key for the lock in Redis.
 	value  string                // A unique value to ensure only the holder can release/extend the lock.
+	gate   *localGate            // In-process FIFO gate acquired alongside the Redis lock.
 }
 
 // MultiLocker manages multiple distributed locks with deterministic ordering.
@@ -62,6 +63,7 @@ type MultiLocker struct {
 	lockers []*Locker
 	keys    []string
 	value   string
+	gate    *localGate
 }
 
 // NewLocker initializes a new Locker instance with a Redis client, a key, and a value.
@@ -85,6 +87,22 @@ func NewLocker(client redis.UniversalClient, key, value string) *Locker {
 // - timeout: The time-to-live (TTL) for the lock.
 // Returns an error if the lock is already held or if there is a Redis error.
 func (l *Locker) Lock(ctx context.Context, timeout time.Duration) error {
+	gate, _, ok := tryAcquireLocal(l.client, []string{l.key}, l.value, timeout)
+	if !ok {
+		return &lockError{
+			err: ErrLockHeld,
+			msg: fmt.Sprintf("lock for key %s is already held", l.key),
+		}
+	}
+	if err := l.lockRedis(ctx, timeout); err != nil {
+		releaseLocal(l.client, gate, []string{l.key}, l.value)
+		return err
+	}
+	l.gate = gate
+	return nil
+}
+
+func (l *Locker) lockRedis(ctx context.Context, timeout time.Duration) error {
 	success, err := l.client.SetNX(ctx, l.key, l.value, timeout).Result()
 	if err != nil {
 		return err
@@ -106,6 +124,16 @@ func (l *Locker) Lock(ctx context.Context, timeout time.Duration) error {
 // Returns an error if the unlock operation fails, either because the lock expired or
 // the caller is not the lock holder.
 func (l *Locker) Unlock(ctx context.Context) error {
+	err := l.unlockRedis(ctx)
+	if l.gate != nil {
+		gate := l.gate
+		l.gate = nil
+		releaseLocal(l.client, gate, []string{l.key}, l.value)
+	}
+	return err
+}
+
+func (l *Locker) unlockRedis(ctx context.Context) error {
 	ctx, cancel := releaseContext(ctx)
 	defer cancel()
 
@@ -138,6 +166,7 @@ func (l *Locker) ExtendLock(ctx context.Context, extension time.Duration) error 
 	if result == int64(0) {
 		return fmt.Errorf("lock extension failed for key %s, either lock expired or you're not the holder", l.key)
 	}
+	extendLocal(l.client, []string{l.key}, l.value, extension)
 	return nil
 }
 
@@ -154,21 +183,43 @@ func (l *Locker) WaitLock(ctx context.Context, lockTimeout, waitTimeout time.Dur
 	}
 
 	deadline := time.Now().Add(waitTimeout)
+	if !time.Now().Before(deadline) {
+		return &lockError{
+			err: ErrLockWaitTimeout,
+			msg: fmt.Sprintf("failed to acquire lock for key %s within the wait timeout", l.key),
+		}
+	}
+
+	gate, err := waitAcquireLocal(ctx, l.client, []string{l.key}, l.value, lockTimeout, deadline)
+	if err != nil {
+		if errors.Is(err, ErrLockWaitTimeout) {
+			return &lockError{
+				err: ErrLockWaitTimeout,
+				msg: fmt.Sprintf("failed to acquire lock for key %s within the wait timeout", l.key),
+			}
+		}
+		return fmt.Errorf("lock wait cancelled for key %s: %w", l.key, err)
+	}
+
 	for attempt := 0; time.Now().Before(deadline); attempt++ {
-		err := l.Lock(ctx, lockTimeout)
+		err := l.lockRedis(ctx, lockTimeout)
 		if err == nil {
+			l.gate = gate
 			return nil
 		}
 		if !errors.Is(err, ErrLockHeld) {
+			releaseLocal(l.client, gate, []string{l.key}, l.value)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("lock wait cancelled for key %s: %w", l.key, ctxErr)
 			}
 			return err
 		}
 		if err := sleepWithJitter(ctx, deadline, attempt); err != nil {
+			releaseLocal(l.client, gate, []string{l.key}, l.value)
 			return fmt.Errorf("lock wait cancelled for key %s: %w", l.key, err)
 		}
 	}
+	releaseLocal(l.client, gate, []string{l.key}, l.value)
 	return &lockError{
 		err: ErrLockWaitTimeout,
 		msg: fmt.Sprintf("failed to acquire lock for key %s within the wait timeout", l.key),
@@ -218,13 +269,29 @@ func NewMultiLocker(client redis.UniversalClient, keys []string, value string) *
 // - timeout: The time-to-live (TTL) for each lock.
 // Returns an error if any lock could not be acquired.
 func (m *MultiLocker) Lock(ctx context.Context, timeout time.Duration) error {
+	gate, conflict, ok := tryAcquireLocal(m.client, m.keys, m.value, timeout)
+	if !ok {
+		return fmt.Errorf("failed to acquire lock for key %s: %w", conflict, &lockError{
+			err: ErrLockHeld,
+			msg: fmt.Sprintf("lock for key %s is already held", conflict),
+		})
+	}
+	if err := m.lockRedis(ctx, timeout); err != nil {
+		releaseLocal(m.client, gate, m.keys, m.value)
+		return err
+	}
+	m.gate = gate
+	return nil
+}
+
+func (m *MultiLocker) lockRedis(ctx context.Context, timeout time.Duration) error {
 	if m.singleRoundTrip() {
 		return m.lockAll(ctx, timeout)
 	}
 	acquiredCount := 0
 
 	for _, locker := range m.lockers {
-		err := locker.Lock(ctx, timeout)
+		err := locker.lockRedis(ctx, timeout)
 		if err != nil {
 			// Rollback: release all previously acquired locks in reverse order
 			m.rollback(ctx, acquiredCount)
@@ -333,23 +400,44 @@ func (m *MultiLocker) WaitLock(ctx context.Context, lockTimeout, waitTimeout tim
 	}
 
 	deadline := time.Now().Add(waitTimeout)
+	if !time.Now().Before(deadline) {
+		return &lockError{
+			err: ErrLockWaitTimeout,
+			msg: "failed to acquire all locks within the wait timeout",
+		}
+	}
+
+	gate, err := waitAcquireLocal(ctx, m.client, m.keys, m.value, lockTimeout, deadline)
+	if err != nil {
+		if errors.Is(err, ErrLockWaitTimeout) {
+			return &lockError{
+				err: ErrLockWaitTimeout,
+				msg: "failed to acquire all locks within the wait timeout",
+			}
+		}
+		return fmt.Errorf("lock wait cancelled: %w", err)
+	}
 
 	for attempt := 0; time.Now().Before(deadline); attempt++ {
-		err := m.Lock(ctx, lockTimeout)
+		err := m.lockRedis(ctx, lockTimeout)
 		if err == nil {
+			m.gate = gate
 			return nil
 		}
 		if !errors.Is(err, ErrLockHeld) {
+			releaseLocal(m.client, gate, m.keys, m.value)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("lock wait cancelled: %w", ctxErr)
 			}
 			return err
 		}
 		if err := sleepWithJitter(ctx, deadline, attempt); err != nil {
+			releaseLocal(m.client, gate, m.keys, m.value)
 			return fmt.Errorf("lock wait cancelled: %w", err)
 		}
 	}
 
+	releaseLocal(m.client, gate, m.keys, m.value)
 	return &lockError{
 		err: ErrLockWaitTimeout,
 		msg: "failed to acquire all locks within the wait timeout",
@@ -362,6 +450,16 @@ func (m *MultiLocker) WaitLock(ctx context.Context, lockTimeout, waitTimeout tim
 // - ctx: The context for managing the unlock request lifecycle.
 // Returns an error if any unlock operation fails.
 func (m *MultiLocker) Unlock(ctx context.Context) error {
+	err := m.unlockRedis(ctx)
+	if m.gate != nil {
+		gate := m.gate
+		m.gate = nil
+		releaseLocal(m.client, gate, m.keys, m.value)
+	}
+	return err
+}
+
+func (m *MultiLocker) unlockRedis(ctx context.Context) error {
 	if m.singleRoundTrip() {
 		return m.unlockAll(ctx)
 	}
@@ -369,7 +467,7 @@ func (m *MultiLocker) Unlock(ctx context.Context) error {
 
 	// Release locks in reverse order
 	for i := len(m.lockers) - 1; i >= 0; i-- {
-		if err := m.lockers[i].Unlock(ctx); err != nil {
+		if err := m.lockers[i].unlockRedis(ctx); err != nil {
 			lastErr = err
 		}
 	}
@@ -384,7 +482,7 @@ func (m *MultiLocker) Unlock(ctx context.Context) error {
 func (m *MultiLocker) rollback(ctx context.Context, count int) {
 	// Release in reverse order of acquisition
 	for i := count - 1; i >= 0; i-- {
-		_ = m.lockers[i].Unlock(ctx)
+		_ = m.lockers[i].unlockRedis(ctx)
 	}
 }
 
@@ -395,7 +493,7 @@ func (m *MultiLocker) Keys() []string {
 
 const (
 	lockBackoffBase = 5 * time.Millisecond
-	lockBackoffMax  = 100 * time.Millisecond
+	lockBackoffMax  = 25 * time.Millisecond
 
 	lockReleaseTimeout = 5 * time.Second
 )
