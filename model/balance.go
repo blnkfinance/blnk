@@ -50,6 +50,7 @@ type Balance struct {
 	BalanceID             string                 `json:"balance_id"`
 	Indicator             string                 `json:"indicator,omitempty"`
 	Currency              string                 `json:"currency"`
+	Precision             float64                `json:"precision,omitempty"` // Set by the first posting; 0 until then.
 	Identity              *Identity              `json:"identity,omitempty"`
 	Ledger                *Ledger                `json:"ledger,omitempty"`
 	CreatedAt             time.Time              `json:"created_at"`

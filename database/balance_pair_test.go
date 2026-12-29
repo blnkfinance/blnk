@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var balancePairCols = []string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "has_monitors"}
+var balancePairCols = []string{"balance_id", "indicator", "currency", "ledger_id", "balance", "credit_balance", "debit_balance", "inflight_balance", "inflight_credit_balance", "inflight_debit_balance", "created_at", "version", "track_fund_lineage", "allocation_strategy", "identity_id", "meta_data", "precision", "has_monitors"}
 
 func TestGetBalancePairLite_OneQueryBothBalances(t *testing.T) {
 	db, mock, err := sqlmock.New()
@@ -23,8 +23,8 @@ func TestGetBalancePairLite_OneQueryBothBalances(t *testing.T) {
 	now := time.Now()
 	mock.ExpectQuery("WHERE b.balance_id = ANY").WithArgs(pq.Array([]string{"bln_src", "bln_dst"})).
 		WillReturnRows(sqlmock.NewRows(balancePairCols).
-			AddRow("bln_dst", nil, "USD", "ldg", "5", "5", "0", "0", "0", "0", now, 3, false, "FIFO", "", nil, false).
-			AddRow("bln_src", "@world", "USD", "ldg", "-5", "0", "5", "0", "0", "0", now, 7, true, "LIFO", "idt", []byte(`{"k":"v"}`), false))
+			AddRow("bln_dst", nil, "USD", "ldg", "5", "5", "0", "0", "0", "0", now, 3, false, "FIFO", "", nil, 100, false).
+			AddRow("bln_src", "@world", "USD", "ldg", "-5", "0", "5", "0", "0", "0", now, 7, true, "LIFO", "idt", []byte(`{"k":"v"}`), 100, false))
 	src, dst, err := ds.GetBalancePairLite(context.Background(), "bln_src", "bln_dst")
 	require.NoError(t, err)
 	assert.Equal(t, "bln_src", src.BalanceID)
@@ -46,7 +46,7 @@ func TestGetBalancePairLite_SameBalanceGivesTwoObjects(t *testing.T) {
 	ds := Datasource{Conn: db}
 	mock.ExpectQuery("WHERE b.balance_id = ANY").
 		WillReturnRows(sqlmock.NewRows(balancePairCols).
-			AddRow("bln_a", nil, "USD", "ldg", "1", "1", "0", "0", "0", "0", time.Now(), 1, false, "FIFO", "", []byte(`{"x":1}`), false))
+			AddRow("bln_a", nil, "USD", "ldg", "1", "1", "0", "0", "0", "0", time.Now(), 1, false, "FIFO", "", []byte(`{"x":1}`), 100, false))
 	src, dst, err := ds.GetBalancePairLite(context.Background(), "bln_a", "bln_a")
 	require.NoError(t, err)
 	require.NotSame(t, src, dst)
@@ -61,7 +61,7 @@ func TestGetBalancePairLite_MissingReportsSourceFirst(t *testing.T) {
 		want string
 	}{
 		{"both missing", sqlmock.NewRows(balancePairCols), "bln_src"},
-		{"destination missing", sqlmock.NewRows(balancePairCols).AddRow("bln_src", nil, "USD", "ldg", "0", "0", "0", "0", "0", "0", time.Now(), 1, false, "FIFO", "", nil, false), "bln_dst"},
+		{"destination missing", sqlmock.NewRows(balancePairCols).AddRow("bln_src", nil, "USD", "ldg", "0", "0", "0", "0", "0", "0", time.Now(), 1, false, "FIFO", "", nil, 0, false), "bln_dst"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()

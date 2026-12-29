@@ -54,6 +54,10 @@ func (l *Blnk) PreviewTransaction(ctx context.Context, transaction *model.Transa
 	// from a copy and leave the caller's object untouched.
 	projected := transaction.Clone()
 	normalizePreviewStatus(projected)
+	if err := projected.ValidateAmountPrecision(); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 	projected.PreciseAmount = model.ApplyPrecision(projected)
 
 	if len(projected.Sources) > 0 || len(projected.Destinations) > 0 {

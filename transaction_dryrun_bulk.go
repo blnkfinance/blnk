@@ -179,6 +179,9 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 	}
 
 	normalizePreviewStatus(item)
+	if err := item.ValidateAmountPrecision(); err != nil {
+		return nil, err
+	}
 	item.PreciseAmount = model.ApplyPrecision(item)
 
 	// An item may itself be a split, so the two-level shape (batch, item, legs)

@@ -36,6 +36,47 @@ import (
 
 const maxBalancesPerUpdateChunk = 1000
 
+// balancePrecisionColumn selects the precision a balance is held in, or 0 when
+// it is not stored. A balance last updated before the precision column existed
+// has NULL there; fillLegacyPrecision then takes the precision of a transaction
+// already applied to it. The lookup is not part of this query: correlated
+// subqueries here made Postgres plan every balance read several times slower,
+// even for balances whose precision is stored.
+const balancePrecisionColumn = `COALESCE(precision, 0) AS precision`
+
+// fillLegacyPrecision sets the precision of balances that were posted to before
+// the precision column existed, from a transaction already applied to them, as
+// the source when they have debits and otherwise as the destination. A balance
+// with a stored precision, or one never posted to, is left as read.
+func (d Datasource) fillLegacyPrecision(ctx context.Context, balances ...*model.Balance) error {
+	for _, balance := range balances {
+		if balance == nil || balance.Precision != 0 {
+			continue
+		}
+		for _, side := range []struct {
+			column  string
+			amounts []*big.Int
+		}{
+			{"source", []*big.Int{balance.DebitBalance, balance.InflightDebitBalance}},
+			{"destination", []*big.Int{balance.CreditBalance, balance.InflightCreditBalance}},
+		} {
+			if side.amounts[0].Sign() == 0 && side.amounts[1].Sign() == 0 {
+				continue
+			}
+			var precision sql.NullInt64
+			err := d.Conn.QueryRowContext(ctx, `SELECT t.precision FROM blnk.transactions t WHERE t.`+side.column+` = $1 AND t.status IN ('APPLIED', 'INFLIGHT') LIMIT 1`, balance.BalanceID).Scan(&precision)
+			if err != nil && err != sql.ErrNoRows {
+				return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to read balance precision", err)
+			}
+			if precision.Valid && precision.Int64 != 0 {
+				balance.Precision = float64(precision.Int64)
+				break
+			}
+		}
+	}
+	return nil
+}
+
 // Helper function to check if a slice contains a value.
 func contains(slice []string, val string) bool {
 	for _, s := range slice {
@@ -65,7 +106,7 @@ func prepareQueries(queryBuilder strings.Builder, include []string) string {
 	selectFields = append(selectFields,
 		"b.balance_id", "b.balance", "b.credit_balance", "b.debit_balance",
 		"b.currency", "b.ledger_id",
-		"COALESCE(b.identity_id, '') as identity_id", "b.created_at", "b.meta_data", "b.inflight_balance", "b.inflight_credit_balance", "b.inflight_debit_balance", "b.version", "b.indicator", "b.track_fund_lineage", "COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy")
+		"COALESCE(b.identity_id, '') as identity_id", "b.created_at", "b.meta_data", "b.inflight_balance", "b.inflight_credit_balance", "b.inflight_debit_balance", "b.version", "b.indicator", "b.track_fund_lineage", "COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy", balancePrecisionColumn)
 
 	// Conditionally include identity fields
 	if contains(include, "identity") {
@@ -168,7 +209,7 @@ func scanRow(row *sql.Row, include []string) (*model.Balance, error) {
 	// Add scan arguments for default balance fields
 	scanArgs = append(scanArgs, &balance.BalanceID, &balanceStr, &creditBalanceStr,
 		&debitBalanceStr, &balance.Currency, &balance.LedgerID, &balance.IdentityID, &balance.CreatedAt, &metaDataJSON,
-		&inflightBalanceStr, &inflightCreditBalanceStr, &inflightDebitBalanceStr, &balance.Version, &indicator, &balance.TrackFundLineage, &balance.AllocationStrategy)
+		&inflightBalanceStr, &inflightCreditBalanceStr, &inflightDebitBalanceStr, &balance.Version, &indicator, &balance.TrackFundLineage, &balance.AllocationStrategy, &balance.Precision)
 
 	// Conditionally scan for identity fields
 	if contains(include, "identity") {
@@ -375,6 +416,9 @@ func (d Datasource) GetBalanceByID(id string, include []string, withQueued bool)
 		balance.QueuedCreditBalance = queuedCredit
 	}
 
+	if err := d.fillLegacyPrecision(ctx, balance); err != nil {
+		return nil, err
+	}
 	return balance, nil
 }
 
@@ -390,7 +434,7 @@ func (d Datasource) GetBalanceByID(id string, include []string, withQueued bool)
 func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 	// Execute the query
 	row := d.Conn.QueryRowContext(context.Background(), `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, meta_data, `+balancePrecisionColumn+`
        FROM blnk.balances
        WHERE balance_id = $1
     `, id)
@@ -407,6 +451,9 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 		}
 		return nil, err
 	}
+	if err := d.fillLegacyPrecision(context.Background(), balance); err != nil {
+		return nil, err
+	}
 	return balance, nil
 }
 
@@ -417,7 +464,7 @@ func (d Datasource) GetBalanceByIDLite(id string) (*model.Balance, error) {
 // source and destination are the same balance.
 func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error) {
 	rows, err := d.Conn.QueryContext(ctx, `
-       SELECT b.balance_id, b.indicator, b.currency, b.ledger_id, b.balance, b.credit_balance, b.debit_balance, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.created_at, b.version, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(b.identity_id, '') as identity_id, b.meta_data,
+       SELECT b.balance_id, b.indicator, b.currency, b.ledger_id, b.balance, b.credit_balance, b.debit_balance, b.inflight_balance, b.inflight_credit_balance, b.inflight_debit_balance, b.created_at, b.version, b.track_fund_lineage, COALESCE(b.allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(b.identity_id, '') as identity_id, b.meta_data, `+balancePrecisionColumn+`,
               EXISTS (SELECT 1 FROM blnk.balance_monitors m WHERE m.balance_id = b.balance_id) AS has_monitors
        FROM blnk.balances b
        WHERE b.balance_id = ANY($1)
@@ -455,11 +502,15 @@ func (d Datasource) GetBalancePairLite(ctx context.Context, sourceID, destinatio
 	if err := rows.Err(); err != nil {
 		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan balance data", err)
 	}
+	_ = rows.Close()
 	if source == nil {
 		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", sourceID), sql.ErrNoRows)
 	}
 	if destination == nil {
 		return nil, nil, apierror.NewAPIError(apierror.ErrBalNotFound, fmt.Sprintf("Balance with ID '%s' not found", destinationID), sql.ErrNoRows)
+	}
+	if err := d.fillLegacyPrecision(ctx, source, destination); err != nil {
+		return nil, nil, err
 	}
 	return source, destination, nil
 }
@@ -496,7 +547,7 @@ func scanBalanceLite(row interface{ Scan(dest ...any) error }, extra ...any) (*m
 		&balanceValue, &creditBalanceValue, &debitBalanceValue,
 		&inflightBalanceValue, &inflightCreditBalanceValue, &inflightDebitBalanceValue,
 		&balance.CreatedAt, &balance.Version, &balance.TrackFundLineage, &allocationStrategy,
-		&balance.IdentityID, &metaDataJSON}
+		&balance.IdentityID, &metaDataJSON, &balance.Precision}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return nil, balanceLiteScanError{err}
 	}
@@ -549,7 +600,7 @@ func (d Datasource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map
 	}
 
 	rows, err := d.Conn.QueryContext(ctx, `
-		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+		SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, `+balancePrecisionColumn+`
 		FROM blnk.balances
 		WHERE balance_id = ANY($1)
 	`, pq.Array(ids))
@@ -583,6 +634,7 @@ func (d Datasource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map
 			&balance.TrackFundLineage,
 			&allocationStrategy,
 			&balance.IdentityID,
+			&balance.Precision,
 		)
 		if err != nil {
 			logrus.WithError(err).Error("balance batch scan failed")
@@ -631,7 +683,17 @@ func (d Datasource) GetBalancesByIDsLite(ctx context.Context, ids []string) (map
 	if err = rows.Err(); err != nil {
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating over balances", err)
 	}
+	_ = rows.Close()
 
+	var legacy []*model.Balance
+	for _, balance := range result {
+		if balance.Precision == 0 {
+			legacy = append(legacy, balance)
+		}
+	}
+	if err := d.fillLegacyPrecision(ctx, legacy...); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -655,7 +717,7 @@ func (d Datasource) GetBalanceByIndicator(indicator, currency string) (*model.Ba
 
 	// Execute query to find the balance with the given indicator and currency
 	row := d.Conn.QueryRowContext(context.Background(), `
-       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id
+       SELECT balance_id, indicator, currency, ledger_id, balance, credit_balance, debit_balance, inflight_balance, inflight_credit_balance, inflight_debit_balance, created_at, version, track_fund_lineage, COALESCE(allocation_strategy, 'FIFO') as allocation_strategy, COALESCE(identity_id, '') as identity_id, `+balancePrecisionColumn+`
        FROM blnk.balances
        WHERE indicator = $1 AND currency = $2
     `, indicator, currency)
@@ -677,6 +739,7 @@ func (d Datasource) GetBalanceByIndicator(indicator, currency string) (*model.Ba
 		&balance.TrackFundLineage,
 		&allocationStrategy,
 		&balance.IdentityID,
+		&balance.Precision,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -729,6 +792,9 @@ func (d Datasource) GetBalanceByIndicator(indicator, currency string) (*model.Ba
 	}
 
 	// Return the populated Balance object
+	if err := d.fillLegacyPrecision(context.Background(), &balance); err != nil {
+		return nil, err
+	}
 	return &balance, nil
 }
 
@@ -976,12 +1042,12 @@ func updateBalance(ctx context.Context, tx *sql.Tx, balance *model.Balance) erro
 	// SET. That lock deadlocks with the FOR KEY SHARE taken by transaction inserts.
 	query := `
         UPDATE blnk.balances
-        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1
+        SET balance = $2, credit_balance = $3, debit_balance = $4, inflight_balance = $5, inflight_credit_balance = $6, inflight_debit_balance = $7, ledger_id = $8, created_at = $9, version = version + 1, precision = COALESCE(precision, NULLIF($11::bigint, 0))
         WHERE balance_id = $1 AND version = $10
     `
 
 	// Execute the update query within the provided transaction context
-	result, err := tx.ExecContext(ctx, query, balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.InflightBalance.String(), balance.InflightCreditBalance.String(), balance.InflightDebitBalance.String(), balance.LedgerID, balance.CreatedAt, balance.Version)
+	result, err := tx.ExecContext(ctx, query, balance.BalanceID, balance.Balance.String(), balance.CreditBalance.String(), balance.DebitBalance.String(), balance.InflightBalance.String(), balance.InflightCreditBalance.String(), balance.InflightDebitBalance.String(), balance.LedgerID, balance.CreatedAt, balance.Version, int64(balance.Precision))
 	if err != nil {
 		// Return an error if the query execution fails
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to update balance", err)
@@ -1084,18 +1150,19 @@ func updateBalanceChunk(ctx context.Context, tx *sql.Tx, balances []*model.Balan
 		    inflight_debit_balance = v.inflight_debit_balance,
 		    ledger_id = v.ledger_id,
 		    created_at = v.created_at,
-		    version = b.version + 1
+		    version = b.version + 1,
+		    precision = COALESCE(b.precision, NULLIF(v.precision, 0))
 		FROM (VALUES
 	`)
 
-	args := make([]interface{}, 0, len(balances)*10)
+	args := make([]interface{}, 0, len(balances)*11)
 	for i, balance := range balances {
 		if i > 0 {
 			query.WriteString(",")
 		}
-		base := i*10 + 1
+		base := i*11 + 1
 		fmt.Fprintf(&query,
-			"($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+			"($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
 			base,
 			base+1,
 			base+2,
@@ -1106,6 +1173,7 @@ func updateBalanceChunk(ctx context.Context, tx *sql.Tx, balances []*model.Balan
 			base+7,
 			base+8,
 			base+9,
+			base+10,
 		)
 		args = append(args,
 			balance.BalanceID,
@@ -1118,6 +1186,7 @@ func updateBalanceChunk(ctx context.Context, tx *sql.Tx, balances []*model.Balan
 			balance.LedgerID,
 			balance.CreatedAt,
 			balance.Version,
+			int64(balance.Precision),
 		)
 	}
 
@@ -1132,7 +1201,8 @@ func updateBalanceChunk(ctx context.Context, tx *sql.Tx, balances []*model.Balan
 			inflight_debit_balance,
 			ledger_id,
 			created_at,
-			expected_version
+			expected_version,
+			precision
 		)
 		CROSS JOIN LATERAL (
 			SELECT
@@ -1145,7 +1215,8 @@ func updateBalanceChunk(ctx context.Context, tx *sql.Tx, balances []*model.Balan
 				raw.inflight_debit_balance::numeric AS inflight_debit_balance,
 				raw.ledger_id::text AS ledger_id,
 				raw.created_at::timestamp AS created_at,
-				raw.expected_version::integer AS expected_version
+				raw.expected_version::integer AS expected_version,
+				raw.precision::bigint AS precision
 		) AS v
 		WHERE b.balance_id = v.balance_id
 		  AND b.version = v.expected_version

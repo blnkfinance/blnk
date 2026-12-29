@@ -427,8 +427,9 @@ func TestCommitSumIgnoresPaymentWithDifferentPrecision(t *testing.T) {
 		Amount: 10, Precision: 100, Currency: "USD", Inflight: true, SkipQueue: true, AllowOverdraft: true,
 	})
 	require.NoError(t, err)
+	paySrc, payDst := newBalancePair(t, ds)
 	_, err = b.QueueTransaction(ctx, &model.Transaction{
-		Source: src.BalanceID, Destination: dst.BalanceID, ParentTransaction: hold.TransactionID,
+		Source: paySrc.BalanceID, Destination: payDst.BalanceID, ParentTransaction: hold.TransactionID,
 		Reference: model.GenerateUUIDWithSuffix("payment"), Amount: 1, Precision: 10, Currency: "USD",
 		SkipQueue: true, AllowOverdraft: true,
 	})

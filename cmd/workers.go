@@ -160,7 +160,7 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 			return err // This will trigger a retry
 		}
 
-		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) {
+		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) {
 			return handleTransactionRejection(ctx, b, txn, err)
 		}
 

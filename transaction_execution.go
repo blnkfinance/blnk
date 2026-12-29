@@ -46,9 +46,9 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 
 	cfg := l.config
 
-	// Check currencies before resolving @indicators, which would create a
+	// Check currency and precision before resolving @indicators, which would create a
 	// missing indicator balance.
-	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
+	if err := l.checkTransactionUnitsBeforeResolving(transaction); err != nil {
 		span.RecordError(err)
 		return nil, nil, err
 	}
@@ -68,7 +68,7 @@ func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.T
 		}
 	}
 
-	if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
+	if err := checkTransactionUnits(transaction, sourceBalance, destinationBalance); err != nil {
 		span.RecordError(err)
 		return nil, nil, err
 	}
@@ -155,9 +155,9 @@ func (l *Blnk) resolveBalanceIDs(ctx context.Context, transaction *model.Transac
 	sourceID := transaction.Source
 	destID := transaction.Destination
 
-	// Check currencies before resolving @indicators, which would create a
+	// Check currency and precision before resolving @indicators, which would create a
 	// missing indicator balance.
-	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
+	if err := l.checkTransactionUnitsBeforeResolving(transaction); err != nil {
 		span.RecordError(err)
 		return "", "", err
 	}
@@ -366,7 +366,7 @@ func (l *Blnk) applyTransactionToBalances(ctx context.Context, balances []*model
 
 	// Safety net for every path that applies a transaction, including the
 	// coalesced batch and dry-run paths that load balances themselves.
-	if err := checkTransactionCurrency(transaction, balances[0], balances[1]); err != nil {
+	if err := checkTransactionUnits(transaction, balances[0], balances[1]); err != nil {
 		span.RecordError(err)
 		return err
 	}
