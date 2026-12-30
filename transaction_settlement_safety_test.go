@@ -134,13 +134,13 @@ type settlementWriteFailure struct {
 	err error
 }
 
-func (d *settlementWriteFailure) RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, source, destination *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) {
+func (d *settlementWriteFailure) RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error {
 	if d.err != nil {
 		err := d.err
 		d.err = nil
-		return nil, err
+		return err
 	}
-	return d.IDataSource.RecordTransactionWithBalancesAndOutbox(ctx, txn, source, destination, outbox)
+	return d.IDataSource.RecordPosting(ctx, txns, created, balances, outboxes)
 }
 
 func TestSettlementWriteFailureCanRetryWithoutLosingFunds(t *testing.T) {

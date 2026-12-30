@@ -89,8 +89,8 @@ func TestCoalescedBatchSkipsMembersAnotherBatchApplied(t *testing.T) {
 	// what the first one did not.
 	second := append([]*model.Transaction{copies[20]}, copies[10:20]...)
 	second = append(second, copies[21:30]...)
-	require.NoError(t, b.persistQueuedTransactionBatch(ctx, copies[0:20]))
-	require.NoError(t, b.persistQueuedTransactionBatch(ctx, second),
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, copies[0:20], nil))
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, second, nil),
 		"members already applied by another batch must be dropped, not fail the batch")
 
 	requireAppliedExactlyOnce(t, ds, copies)
@@ -110,8 +110,8 @@ func TestCoalescedBatchWithAppliedLeaderIsAcknowledged(t *testing.T) {
 
 	copies := queueOverlapTransactions(t, b, source.BalanceID, destination.BalanceID, 6)
 	ctx := context.Background()
-	require.NoError(t, b.persistQueuedTransactionBatch(ctx, copies[0:4]))
-	err := b.persistQueuedTransactionBatch(ctx, []*model.Transaction{copies[1], copies[4], copies[5]})
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, copies[0:4], nil))
+	err := b.persistQueuedTransactionBatch(ctx, []*model.Transaction{copies[1], copies[4], copies[5]}, nil)
 	require.ErrorIs(t, err, errQueuedBatchLeaderApplied, "a batch whose leader is applied must not apply its members")
 
 	applied, err := ds.GetAppliedQueuedParents(ctx, queuedBatchParentIDs(copies))
@@ -241,7 +241,7 @@ func TestGetQueuedCoalescingStateAgainstDatabase(t *testing.T) {
 	require.False(t, has, "only transactions created at or after the leader count")
 
 	// Once the later one is applied it stops being a candidate, and it reports itself applied.
-	require.NoError(t, b.persistQueuedTransactionBatch(ctx, []*model.Transaction{sharesDestination}))
+	require.NoError(t, b.persistQueuedTransactionBatch(ctx, []*model.Transaction{sharesDestination}, nil))
 	_, has = state(alone)
 	require.False(t, has, "applied transactions are not candidates")
 	applied, _ = state(sharesDestination)

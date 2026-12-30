@@ -133,20 +133,20 @@ func TestWorker_AtomicBulkRunsItemsInTheOrderSent(t *testing.T) {
 	t.Logf("%d of %d batches landed whole", landed, len(batches))
 }
 
-// A retry of a batch task that stopped half way runs only the items that have
-// not landed: nothing is paid twice, and the batch is reported once.
-func TestWorker_AtomicBatchRetrySkipsLandedItems(t *testing.T) {
+// A batch task that cannot pay every item pays none, and its retry pays each
+// once: nothing is paid twice, and the batch is reported once.
+func TestWorker_AtomicBatchRetryPaysEachItemOnce(t *testing.T) {
 	bt := queueBulkRequest(t, model.BulkTransactionRequest{Atomic: true, RunAsync: true}, 50, 10)
 	ctx := context.Background()
 
 	// Someone else holds the lock of the 10's destination, so the first
-	// attempt pays the 50 and stops at the 10.
+	// attempt pays neither item.
 	rdb := redis.NewClient(&redis.Options{Addr: bt.b.cnf.Redis.Dns})
 	t.Cleanup(func() { _ = rdb.Close() })
 	require.NoError(t, rdb.Set(ctx, bt.dsts[1].BalanceID, "held-by-test", time.Minute).Err())
 
 	require.Error(t, bt.b.processQueuedAtomicBatch(ctx, bt.batch), "the 10 cannot be paid while its balance is locked")
-	assert.Equal(t, "5000", bt.balance(t, bt.dsts[0].BalanceID).Balance.String(), "the 50 is paid")
+	assert.Equal(t, "0", bt.balance(t, bt.dsts[0].BalanceID).Balance.String(), "the 50 is not paid without the 10")
 	assert.Equal(t, "0", bt.balance(t, bt.dsts[1].BalanceID).Balance.String())
 	assert.Empty(t, bulkWebhooks(t, bt.inspector, bt.b.cnf.Queue.WebhookQueue, bt.id), "nothing is reported while an item is still queued")
 
@@ -165,9 +165,9 @@ func TestWorker_AtomicBatchRetrySkipsLandedItems(t *testing.T) {
 	assert.Equal(t, "bulk_transaction.applied", hooks[0].Event)
 }
 
-// An item the worker refuses fails the batch: what the batch paid before it is
-// rolled back, and the items after it are rejected without being applied.
-func TestWorker_AtomicBatchRejectionRollsBackEarlierItemsAndRejectsLaterOnes(t *testing.T) {
+// An item the worker refuses fails the batch: every item is rejected and none
+// is ever applied, so there is nothing to refund or void.
+func TestWorker_AtomicBatchRejectionRejectsEveryItem(t *testing.T) {
 	for _, inflight := range []bool{false, true} {
 		t.Run(fmt.Sprintf("inflight=%v", inflight), func(t *testing.T) {
 			bt := queueAtomicBatch(t, inflight, 50, 500, 10)
@@ -175,23 +175,19 @@ func TestWorker_AtomicBatchRejectionRollsBackEarlierItemsAndRejectsLaterOnes(t *
 
 			require.NoError(t, bt.b.processQueuedAtomicBatch(ctx, bt.batch))
 			bt.assertRolledBack(t, "after the batch")
-			assert.Equal(t, 2, bt.underBatch(t, `status = 'REJECTED'`), "the 500 and the 10 are rejected")
-			assert.Equal(t, 0, bt.underBatch(t, `status = 'REJECTED' AND reference = '`+bt.items[0].Reference+`'`), "the 50 is rolled back, not rejected")
+			assert.Equal(t, 3, bt.underBatch(t, `status = 'REJECTED'`), "every item is rejected")
+			assert.Zero(t, bt.underBatch(t, `status IN ('APPLIED', 'INFLIGHT', 'VOID')`), "no item is ever applied")
 			rejected, err := bt.b.blnk.GetDataSource().GetTransactionByRef(ctx, bt.items[2].Reference)
 			require.NoError(t, err)
 			assert.Contains(t, rejected.MetaData["blnk_rejection_reason"], "another transaction in this atomic batch was rejected")
 
 			messages := bulkFailedWebhooks(t, bt.inspector, bt.b.cnf.Queue.WebhookQueue, bt.id)
 			require.Len(t, messages, 1, "one bulk_transaction.failed per batch")
-			kind, action := "applied", "refunded"
-			if inflight {
-				kind, action = "inflight", "voided"
-			}
-			assert.Contains(t, messages[0], fmt.Sprintf("1 %s transaction(s) from this batch have been %s", kind, action))
+			assert.Contains(t, messages[0], "Nothing from this batch")
 
 			require.NoError(t, bt.b.processQueuedAtomicBatch(ctx, bt.batch), "another delivery")
 			bt.assertRolledBack(t, "after another delivery")
-			assert.Equal(t, 2, bt.underBatch(t, `status = 'REJECTED'`))
+			assert.Equal(t, 3, bt.underBatch(t, `status = 'REJECTED'`))
 			assert.Len(t, bulkFailedWebhooks(t, bt.inspector, bt.b.cnf.Queue.WebhookQueue, bt.id), 1)
 		})
 	}

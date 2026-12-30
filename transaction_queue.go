@@ -20,19 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
-	redlock "github.com/blnkfinance/blnk/internal/lock"
-	"github.com/blnkfinance/blnk/internal/metrics"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -61,6 +57,32 @@ func (l *Blnk) prepareTransactionForQueue(ctx context.Context, transaction *mode
 	return transaction, nil
 }
 
+// prepareTransaction validates a transaction as sent and fills in its
+// metadata and status. It returns the legs of a split, or none for a plain
+// source-to-destination transaction.
+func (l *Blnk) prepareTransaction(ctx context.Context, transaction *model.Transaction) ([]*model.Transaction, error) {
+	if err := transaction.ValidateAmountPrecision(); err != nil {
+		return nil, err
+	}
+	setTransactionMetadata(transaction)
+	if err := transaction.ValidateAmount(); err != nil {
+		return nil, err
+	}
+	setTransactionStatus(transaction)
+
+	// Only split when there is something to split. A plain transfer has no
+	// distributions, and validating an empty list of them against its amount
+	// would reject it with a message about distributions it never had.
+	if len(transaction.Sources) == 0 && len(transaction.Destinations) == 0 {
+		return nil, nil
+	}
+	// Refuse the whole split before any leg is saved or applied.
+	if err := l.validateTransactionUnits(ctx, transaction); err != nil {
+		return nil, err
+	}
+	return l.handleSplitTransactions(ctx, transaction)
+}
+
 // QueueTransaction processes and queues a transaction for execution.
 // It handles both single transactions and split transactions, preparing them for processing
 // by setting metadata, status, and managing their persistence and queueing.
@@ -73,68 +95,22 @@ func (l *Blnk) prepareTransactionForQueue(ctx context.Context, transaction *mode
 // - *model.Transaction: A pointer to the queued Transaction model.
 // - error: An error if the transaction could not be queued.
 func (l *Blnk) QueueTransaction(ctx context.Context, transaction *model.Transaction) (*model.Transaction, error) {
-	return l.queueTransaction(ctx, transaction, nil)
-}
-
-// queueTransaction queues a transaction as QueueTransaction does, except that
-// an item of a queued atomic bulk request is added to batch instead of being
-// enqueued on its own.
-func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transaction, batch *QueuedAtomicBatch) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "QueueTransaction")
 	defer span.End()
 
-	// Initialize transaction metadata and status
 	originalRef := transaction.Reference
-	setTransactionMetadata(transaction)
-	if err := transaction.ValidateAmount(); err != nil {
+	transactions, err := l.prepareTransaction(ctx, transaction)
+	if err != nil {
 		span.RecordError(err)
 		return nil, err
 	}
-	setTransactionStatus(transaction)
 	originalTxnID := transaction.TransactionID
-
-	// Handle split transactions if needed.
-	//
-	// Only when there is actually something to split. handleSplitTransactions
-	// used to run for every transaction, and for a plain source-to-destination
-	// one it walked the whole distribution machinery with an empty
-	// distribution list — normally a no-op that returns no legs, but it still
-	// reached validateDistributions, whose "total distributions exceed 100% or
-	// total amount" check compares a zero running total against the
-	// transaction's precise amount. For any transaction whose amount is not
-	// positive that comparison is trivially true, so a plain transfer was
-	// rejected with a message about distributions it never had.
-	//
-	// PreviewTransaction already gates the split path this way, so this also
-	// brings the posting path in line with the preview that models it.
-	var transactions []*model.Transaction
-	var err error
-	if len(transaction.Sources) > 0 || len(transaction.Destinations) > 0 {
-		// Refuse the whole split before any leg is saved or applied.
-		if err = l.validateTransactionCurrencies(ctx, transaction); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-		transactions, err = l.handleSplitTransactions(ctx, transaction)
-		if err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-	}
 
 	// If SkipQueue is true, process synchronously
 	if transaction.SkipQueue {
-		_, err := l.processTxns(ctx, transaction, transactions, originalTxnID, originalRef)
-		if err != nil {
+		if err := l.recordDirect(ctx, transaction, transactions); err != nil {
 			span.RecordError(err)
 			return nil, err
-		}
-
-		// Update transaction status based on inflight flag
-		if transaction.Inflight {
-			transaction.Status = StatusInflight
-		} else {
-			transaction.Status = StatusApplied
 		}
 	} else {
 		if transaction.MetaData != nil && !transaction.SkipQueue {
@@ -144,7 +120,7 @@ func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transact
 		if strings.Contains(transaction.ParentTransaction, "bulk") {
 			transaction.MetaData["QUEUED_PARENT_TRANSACTION"] = transaction.ParentTransaction
 		}
-		if err := l.persistAndEnqueue(ctx, transaction, transactions, originalTxnID, originalRef, batch); err != nil {
+		if err := l.persistAndEnqueue(ctx, transaction, transactions, originalTxnID, originalRef); err != nil {
 			span.RecordError(err)
 			return nil, err
 		}
@@ -154,22 +130,55 @@ func (l *Blnk) queueTransaction(ctx context.Context, transaction *model.Transact
 		attribute.String("transaction.id", transaction.TransactionID),
 	))
 
-	// Both dates are saved with the transaction, so a timer Redis did not take
-	// is late, not lost, and the accepted transaction is not reported as failed.
-	if err := errors.Join(l.queue.QueueInflightExpiry(ctx, transaction), l.queue.QueueInflightCommit(ctx, transaction)); err != nil {
-		span.RecordError(err)
-		logrus.WithError(err).WithField("transaction_id", transaction.TransactionID).
-			Warn("inflight timer saved but not enqueued; queue recovery will settle the hold when it is due")
-	}
-
+	l.enqueueInflightTimers(ctx, transaction)
 	return transaction, nil
 }
 
+// recordDirect applies a skip_queue transaction. The legs of a split apply
+// together, so a failed split moves nothing and its references stay unused.
+func (l *Blnk) recordDirect(ctx context.Context, transaction *model.Transaction, splitLegs []*model.Transaction) error {
+	legs := splitLegs
+	if len(legs) == 0 {
+		legs = []*model.Transaction{transaction}
+	}
+	if _, err := l.applyPosting(ctx, posting{legs: legs}); err != nil {
+		if len(splitLegs) == 0 {
+			return err
+		}
+		if transaction.Atomic {
+			l.sendBulkTransactionWebhook(transaction.TransactionID, "failed", batchFailureMessage(err, transaction.Inflight, 0), 0)
+		}
+		if leg, ok := failedLeg(err); ok {
+			return fmt.Errorf("failed to record split transaction %d: %w", leg, err)
+		}
+		return fmt.Errorf("failed to record split transaction: %w", err)
+	}
+	transaction.Status = directStatus(transaction)
+	return nil
+}
+
+// directStatus is the status of a transaction applied without the queue.
+func directStatus(transaction *model.Transaction) string {
+	if transaction.Inflight {
+		return StatusInflight
+	}
+	return StatusApplied
+}
+
+// enqueueInflightTimers schedules the automatic void or commit of a hold. Both
+// dates are saved with the transaction, so a timer Redis did not take is late,
+// not lost, and the accepted transaction is not reported as failed.
+func (l *Blnk) enqueueInflightTimers(ctx context.Context, transaction *model.Transaction) {
+	if err := errors.Join(l.queue.QueueInflightExpiry(ctx, transaction), l.queue.QueueInflightCommit(ctx, transaction)); err != nil {
+		logrus.WithError(err).WithField("transaction_id", transaction.TransactionID).
+			Warn("inflight timer saved but not enqueued; queue recovery will settle the hold when it is due")
+	}
+}
+
 // persistAndEnqueue saves a queued transaction (or its split legs) as QUEUED,
-// then enqueues it, or adds it to batch when it is an item of a queued atomic
-// bulk request that is not scheduled. It returns only after the save, so if
-// the process dies or the enqueue fails, queue recovery still finds the row.
-func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transaction, splitTxns []*model.Transaction, originalTxnID, originalRef string, batch *QueuedAtomicBatch) error {
+// then enqueues it. It returns only after the save, so if the process dies or
+// the enqueue fails, queue recovery still finds the row.
+func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transaction, splitTxns []*model.Transaction, originalTxnID, originalRef string) error {
 	ctx, span := tracer.Start(ctx, "PersistAndEnqueueTransaction")
 	defer span.End()
 
@@ -178,57 +187,35 @@ func (l *Blnk) persistAndEnqueue(ctx context.Context, transaction *model.Transac
 		return err
 	}
 
-	// The save slot covers the database work only. The enqueue below runs
-	// after the row is committed and does not hold a slot, so a slow Redis
-	// round trip does not keep other requests from saving.
-	saveSlots := l.queuedSaveSemaphore()
-	if err := saveSlots.Acquire(ctx, 1); err != nil {
-		span.RecordError(err)
-		return err
-	}
-	slotHeld := true
-	releaseSlot := func() {
-		if slotHeld {
-			slotHeld = false
-			saveSlots.Release(1)
-		}
-	}
-	defer releaseSlot()
-
-	// A client disconnect must not cancel the enqueue once the row is saved.
-	ctx = context.WithoutCancel(ctx)
-
 	// Preparing the transaction resolves balance indicators and adds queue
 	// metadata; work on a copy so the caller's transaction is answered as sent.
 	queued := cloneTransaction(transaction)
-	queueTransactions, err := l.processTxns(ctx, queued, splitTxns, originalTxnID, originalRef)
+	var tasks []*model.Transaction
+	err := l.withQueuedSaveSlot(ctx, func(ctx context.Context) (err error) {
+		tasks, err = l.processTxns(ctx, queued, splitTxns, originalTxnID, originalRef)
+		return err
+	})
 	if err != nil {
 		span.RecordError(err)
 		return err
 	}
 
-	// Register each item of a queued atomic bulk before it is enqueued, so a
-	// later failure in the batch can roll the applied items back.
-	if !queued.SkipQueue {
-		if err := l.registerQueuedAtomicBatchItem(ctx, queued, queueTransactions); err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("failed to register queued atomic batch item")
-		}
-	}
-
-	releaseSlot()
-
-	if _, ok := queuedAtomicBatchID(queued); ok && batch != nil && queued.ScheduledFor.IsZero() {
-		batch.Transactions = append(batch.Transactions, queueTransactions...)
-		return nil
-	}
-
-	if err := enqueueTransactions(ctx, l.queue, queued, queueTransactions); err != nil {
-		span.RecordError(err)
-		logrus.WithError(err).WithField("transaction_id", queued.TransactionID).
-			Warn("transaction saved as QUEUED but not enqueued; queue recovery will pick it up")
-	}
+	// A client disconnect must not cancel the enqueue once the row is saved.
+	l.enqueueSaved(context.WithoutCancel(ctx), tasks)
 	return nil
+}
+
+// withQueuedSaveSlot runs save in one of the slots that bound concurrent saves
+// of queued transactions. The slot covers the database work only, so a slow
+// Redis round trip does not keep other requests from saving. A client
+// disconnect does not interrupt a save that has started.
+func (l *Blnk) withQueuedSaveSlot(ctx context.Context, save func(ctx context.Context) error) error {
+	slots := l.queuedSaveSemaphore()
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer slots.Release(1)
+	return save(context.WithoutCancel(ctx))
 }
 
 // cloneTransaction returns a copy of the transaction whose MetaData map and
@@ -295,17 +282,6 @@ func (l *Blnk) handleSplitTransactions(ctx context.Context, transaction *model.T
 // - []*model.Transaction: A slice of processed transactions ready for queueing.
 // - error: An error if the processing fails.
 func (l *Blnk) processTxns(ctx context.Context, originalTxn *model.Transaction, splitTxns []*model.Transaction, originalTxnID, originalRef string) ([]*model.Transaction, error) {
-	if originalTxn.SkipQueue {
-		if len(splitTxns) == 0 {
-			recorded, err := l.RecordTransaction(ctx, originalTxn)
-			if err != nil {
-				return nil, err
-			}
-			return []*model.Transaction{recorded}, nil
-		} else {
-			return l.recordSkipQueueSplit(ctx, originalTxn, splitTxns, originalTxnID)
-		}
-	}
 	if len(splitTxns) == 0 {
 		return l.processSingleTransaction(ctx, originalTxn, originalRef)
 	}
@@ -339,121 +315,102 @@ func (l *Blnk) processSingleTransaction(ctx context.Context, transaction *model.
 	return []*model.Transaction{queueTxn}, nil
 }
 
-// processSplitTransactions handles the processing of multiple split transactions.
-// It prepares every split transaction first, persists them all in one database
-// write, and creates queue copies. Either every leg is accepted or none is.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - transactions []*model.Transaction: The split transactions to process.
-// - originalTxnID string: The ID of the original transaction.
-// - originalRef string: The reference of the original transaction.
-//
-// Returns:
-// - []*model.Transaction: A slice of processed transactions ready for queueing.
-// - error: An error if any transaction processing fails.
+// processSplitTransactions saves the legs of a queued split together, so
+// either every leg is accepted or none is, and returns their queue copies.
 func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*model.Transaction, originalTxnID, originalRef string) ([]*model.Transaction, error) {
 	updateSplitTransactions(transactions, originalTxnID, originalRef)
+	tasks, err := l.saveQueuedLegs(ctx, transactions)
+	if leg, ok := failedLeg(err); ok {
+		return nil, fmt.Errorf("failed to prepare split transaction %d: %w", leg, err)
+	}
+	return tasks, err
+}
 
-	// Check every leg before resolving @indicators. prepareSplitLegs creates a
+// saveQueuedLegs saves legs that belong together as QUEUED in one write, and
+// returns their queue copies. An error names the leg that stopped it, when one
+// did (see failedLeg), and leaves none of them behind for recovery to post.
+func (l *Blnk) saveQueuedLegs(ctx context.Context, legs []*model.Transaction) ([]*model.Transaction, error) {
+	// Check every leg before resolving @indicators. prepareQueuedLegs creates a
 	// missing indicator balance, so a later unknown id or reused reference
 	// would otherwise leave that empty row behind.
-	if err := l.validateSplitLegs(ctx, transactions); err != nil {
+	if err := l.validateQueuedLegs(ctx, legs); err != nil {
 		return nil, err
 	}
-
-	// A leg that rounds to zero is not recorded, as on the direct path. The
-	// worker would reject it, and that would fail the whole atomic split.
-	if transactions[0].Atomic {
-		transactions = slices.DeleteFunc(slices.Clone(transactions), isZeroPreciseAmount)
-	}
-
-	// Resolve every leg before writing any. Saving the legs one at a time left
-	// the earlier legs QUEUED when a later one failed (an unknown balance, a
-	// reused reference), and recovery would then post part of the payment.
-	prepared, err := l.prepareSplitLegs(ctx, transactions)
+	prepared, err := l.prepareQueuedLegs(ctx, legs)
 	if err != nil {
 		return nil, err
 	}
-
-	// Accept the legs together, without changing balances. A failed write
-	// (a duplicate later reference included) rolls back the whole split, so
-	// the caller can retry without a partial payment left behind.
-	persisted, err := l.datasource.RecordTransactionsWithBalanceSetAndOutboxes(ctx, prepared, nil, nil)
-	if err != nil && isMissingBalanceError(err) && !l.acceptBalanceCacheDisabled() {
+	err = l.datasource.RecordPosting(ctx, prepared, nil, nil, nil)
+	if err != nil && isMissingBalanceError(err) {
 		// As in saveQueuedTransaction: a cached balance may no longer exist.
 		// Forget every leg's balances, resolve the legs again from their
 		// originals and try the one write once more.
 		for _, leg := range prepared {
 			l.acceptBalances.forget(leg.Source, leg.Destination)
 		}
-		if prepared, err = l.prepareSplitLegs(ctx, transactions); err != nil {
+		if prepared, err = l.prepareQueuedLegs(ctx, legs); err != nil {
 			return nil, err
 		}
-		persisted, err = l.datasource.RecordTransactionsWithBalanceSetAndOutboxes(ctx, prepared, nil, nil)
+		err = l.datasource.RecordPosting(ctx, prepared, nil, nil, nil)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to persist split transactions: %w", err)
+		return nil, fmt.Errorf("failed to persist queued transactions: %w", err)
 	}
 
-	queueTransactions := make([]*model.Transaction, len(persisted))
-	for i, persistedTxn := range persisted {
-		queueTransactions[i] = createQueueCopy(persistedTxn, persistedTxn.Reference)
+	tasks := make([]*model.Transaction, len(prepared))
+	for i, leg := range prepared {
+		tasks[i] = createQueueCopy(leg, leg.Reference)
 	}
-	return queueTransactions, nil
+	return tasks, nil
 }
 
-// prepareSplitLegs resolves every leg of a split before any is written. Each
-// leg is prepared on a clone: split legs start out sharing one metadata map,
-// so resolving one leg's queue lane must not overwrite another's, and the
+// prepareQueuedLegs resolves every leg before any is written. Each leg is
+// prepared on a clone: split legs start out sharing one metadata map, so
+// resolving one leg's queue lane must not overwrite another's, and the
 // originals stay as they were so the legs can be resolved again.
-func (l *Blnk) prepareSplitLegs(ctx context.Context, transactions []*model.Transaction) ([]*model.Transaction, error) {
-	prepared := make([]*model.Transaction, len(transactions))
-	for i, splitTxn := range transactions {
-		preparedSplitTxn, err := l.prepareTransactionForQueue(ctx, splitTxn.Clone())
-		if err != nil {
-			return nil, fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+func (l *Blnk) prepareQueuedLegs(ctx context.Context, legs []*model.Transaction) ([]*model.Transaction, error) {
+	prepared := make([]*model.Transaction, len(legs))
+	for i, leg := range legs {
+		var err error
+		if prepared[i], err = l.prepareTransactionForQueue(ctx, leg.Clone()); err != nil {
+			return nil, &postingError{leg: i, err: err}
 		}
-		prepared[i] = preparedSplitTxn
 	}
 	return prepared, nil
 }
 
-// validateSplitLegs checks every leg of a split before any indicator balance is
-// created and before any leg is applied. A missing balance or reused reference
-// on a later leg must not leave earlier work behind.
-func (l *Blnk) validateSplitLegs(ctx context.Context, legs []*model.Transaction) error {
-	seenRefs := make(map[string]struct{}, len(legs))
+// validateQueuedLegs refuses a reference that is already used and a balance id
+// that does not exist.
+func (l *Blnk) validateQueuedLegs(ctx context.Context, legs []*model.Transaction) error {
+	checkReference, err := l.referenceCheck(ctx, legs)
+	if err != nil {
+		return err
+	}
+	checkedBalances := make(map[[2]string]bool)
 	for i, leg := range legs {
-		if leg == nil {
-			return fmt.Errorf("failed to prepare split transaction %d: transaction is required", i)
-		}
-		if _, dup := seenRefs[leg.Reference]; dup {
-			return fmt.Errorf("failed to prepare split transaction %d: reference %s has already been used", i, leg.Reference)
-		}
-		seenRefs[leg.Reference] = struct{}{}
-		if err := l.validateTxn(ctx, leg); err != nil {
+		if err := checkReference(ctx, leg); err != nil {
 			if IsDuplicateReferenceError(err) {
 				err = apierror.NewAPIError(apierror.ErrTxnDuplicateReference, err.Error(), err)
 			}
-			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+			return &postingError{leg: i, err: err}
 		}
-		if err := l.checkTransactionCurrencyBeforeResolving(leg); err != nil {
-			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
-		}
-		if err := l.ensureSplitBalanceExists(leg.Source, leg.Currency); err != nil {
-			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
-		}
-		if err := l.ensureSplitBalanceExists(leg.Destination, leg.Currency); err != nil {
-			return fmt.Errorf("failed to prepare split transaction %d: %w", i, err)
+		for _, identifier := range []string{leg.Source, leg.Destination} {
+			key := [2]string{identifier, leg.Currency}
+			if checkedBalances[key] {
+				continue
+			}
+			if err := l.ensureQueuedBalanceExists(identifier, leg.Currency); err != nil {
+				return &postingError{leg: i, err: err}
+			}
+			checkedBalances[key] = true
 		}
 	}
 	return nil
 }
 
-// ensureSplitBalanceExists reports a missing balance named by id. A missing
+// ensureQueuedBalanceExists reports a missing balance named by id. A missing
 // @indicator is allowed: it is created only after every leg has been checked.
-func (l *Blnk) ensureSplitBalanceExists(identifier, currency string) error {
+func (l *Blnk) ensureQueuedBalanceExists(identifier, currency string) error {
 	if identifier == "" {
 		return fmt.Errorf("balance id is required")
 	}
@@ -466,194 +423,6 @@ func (l *Blnk) ensureSplitBalanceExists(identifier, currency string) error {
 	}
 	_, err := l.datasource.GetBalanceByIDLite(identifier)
 	return err
-}
-
-// recordSkipQueueSplit applies every leg of a skip_queue split together, so a
-// failed split leaves no applied leg and no new @indicator balance behind.
-func (l *Blnk) recordSkipQueueSplit(ctx context.Context, originalTxn *model.Transaction, splitTxns []*model.Transaction, originalTxnID string) ([]*model.Transaction, error) {
-	ctx, span := tracer.Start(ctx, "RecordSkipQueueSplit")
-	defer span.End()
-
-	err := l.validateSplitLegs(ctx, splitTxns)
-	if err == nil {
-		// Another request can commit a missing @indicator first, which rolls back
-		// the whole write. Each retry then finds at least one more of them existing.
-		for attempt := 0; attempt <= 2*len(splitTxns); attempt++ {
-			var recorded []*model.Transaction
-			recorded, err = l.applySplitLegs(ctx, span, splitTxns)
-			if err == nil {
-				return recorded, nil
-			}
-			if !isAlreadyExists(err) {
-				break
-			}
-		}
-	}
-
-	span.RecordError(err)
-	if originalTxn.Atomic {
-		l.handleAsyncBulkTransactionFailure(ctx, err, originalTxnID, true, originalTxn.Inflight, false)
-	}
-	return nil, err
-}
-
-// applySplitLegs applies the legs in memory under one lock, then persists every
-// transaction, balance change, and missing @indicator balance in one database
-// transaction.
-func (l *Blnk) applySplitLegs(ctx context.Context, span trace.Span, legs []*model.Transaction) ([]*model.Transaction, error) {
-	resolved := make([]*model.Transaction, len(legs))
-	existingIDs := make([]string, 0, len(legs)*2)
-	idByIdentifier := make(map[string]string, len(legs)*2)
-	var newBalances []*model.Balance
-
-	resolve := func(identifier, currency string) (string, error) {
-		if id, ok := idByIdentifier[identifier]; ok {
-			return id, nil
-		}
-		id := identifier
-		if strings.HasPrefix(identifier, "@") {
-			balance, err := l.datasource.GetBalanceByIndicator(identifier, currency)
-			if err != nil {
-				if !isBalanceIndicatorNotFound(err, identifier) {
-					return "", err
-				}
-				balance = newIndicatorBalance(identifier, currency)
-				newBalances = append(newBalances, balance)
-				idByIdentifier[identifier] = balance.BalanceID
-				return balance.BalanceID, nil
-			}
-			id = balance.BalanceID
-		}
-		idByIdentifier[identifier] = id
-		if !slices.Contains(existingIDs, id) {
-			existingIDs = append(existingIDs, id)
-		}
-		return id, nil
-	}
-
-	for i, leg := range legs {
-		txn := leg.Clone()
-		var err error
-		if txn.Source, err = resolve(leg.Source, leg.Currency); err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-		if txn.Destination, err = resolve(leg.Destination, leg.Currency); err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-		if txn.PreciseAmount == nil || txn.AmountString == "" {
-			model.ApplyPrecision(txn)
-		}
-		resolved[i] = txn
-	}
-
-	// Insert in a fixed order so two splits creating the same balances wait for
-	// each other instead of deadlocking.
-	slices.SortFunc(newBalances, func(a, b *model.Balance) int { return strings.Compare(a.Indicator, b.Indicator) })
-
-	// New balances need no lock: nothing else can reach them before the commit.
-	locker := redlock.NewMultiLocker(l.redis, existingIDs, model.GenerateUUIDWithSuffix("loc"))
-	if err := l.acquireTransactionLocker(ctx, locker); err != nil {
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer l.releaseLock(ctx, locker)
-
-	balancesByID, orderedBalances, err := l.loadBalancesForQueuedBatch(ctx, existingIDs)
-	if err != nil {
-		return nil, err
-	}
-	for _, balance := range newBalances {
-		balancesByID[balance.BalanceID] = balance
-		orderedBalances = append(orderedBalances, balance)
-	}
-
-	startTime := time.Now()
-	result := make([]*model.Transaction, 0, len(resolved))
-	persisted := make([]*model.Transaction, 0, len(resolved))
-	outboxes := make([]*model.LineageOutbox, 0, len(resolved))
-	postCommitWork := make([]queuedBatchPostCommitWork, 0, len(resolved))
-
-	for i, txn := range resolved {
-		if l.Hooks != nil {
-			if err := l.Hooks.ExecutePreHooks(ctx, txn.TransactionID, txn); err != nil {
-				return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-			}
-		}
-
-		if err := l.validateTxn(ctx, txn); err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-
-		sourceBalance, destinationBalance, err := coalescingBalancesForTransaction(balancesByID, txn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-		if err := checkTransactionCurrency(txn, sourceBalance, destinationBalance); err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-
-		if isZeroPreciseAmount(txn) {
-			result = append(result, txn)
-			continue
-		}
-
-		if err := l.processBalances(ctx, txn, sourceBalance, destinationBalance); err != nil {
-			return nil, fmt.Errorf("failed to record split transaction %d: %w", i, err)
-		}
-
-		work, skipPersist := l.buildTransactionExecutionWork(ctx, txn, sourceBalance, destinationBalance)
-		result = append(result, work.transaction)
-		if skipPersist {
-			continue
-		}
-
-		persisted = append(persisted, work.transaction)
-		postCommitWork = append(postCommitWork, work)
-		if work.outbox != nil {
-			outboxes = append(outboxes, work.outbox)
-		}
-	}
-
-	if len(persisted) == 0 && len(newBalances) == 0 {
-		return result, nil
-	}
-
-	if _, err := l.datasource.RecordTransactionsWithNewBalances(ctx, persisted, newBalances, orderedBalances, outboxes); err != nil {
-		return nil, fmt.Errorf("failed to persist split transactions: %w", err)
-	}
-
-	for _, balance := range newBalances {
-		l.postBalanceActions(ctx, balance.Clone())
-		metrics.BalanceCreatedTotal.Add(ctx, 1)
-	}
-	l.runTransactionPostCommitWork(ctx, span, orderedBalances, postCommitWork)
-
-	for _, txn := range persisted {
-		metrics.TransactionDuration.Record(ctx, time.Since(startTime).Seconds(),
-			otelmetric.WithAttributes(attribute.String("status", txn.Status)),
-		)
-		metrics.TransactionTotal.Add(ctx, 1,
-			otelmetric.WithAttributes(
-				attribute.String("status", txn.Status),
-				attribute.String("currency", txn.Currency),
-			),
-		)
-	}
-	return result, nil
-}
-
-// newIndicatorBalance returns an empty @indicator balance that is not in the
-// database yet.
-func newIndicatorBalance(indicator, currency string) *model.Balance {
-	balance := &model.Balance{
-		BalanceID: model.GenerateUUIDWithSuffix("bln"),
-		Indicator: indicator,
-		LedgerID:  GeneralLedgerID,
-		Currency:  currency,
-		CreatedAt: time.Now(),
-		Version:   1, // The column default, which the first update must match.
-	}
-	balance.InitializeBalanceFields()
-	return balance
 }
 
 // setTransactionStatus determines and sets the appropriate status for a transaction.
@@ -757,31 +526,15 @@ func updateSplitTransactions(transactions []*model.Transaction, parentID, origin
 	}
 }
 
-// enqueueTransactions enqueues the original transaction or its split transactions into the provided queue.
-// It starts by determining which transactions to enqueue, then iterates through them and enqueues each one.
-// If an error occurs during enqueuing, it logs the error and sends a notification.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - queue *Queue: The queue to which the transactions will be enqueued.
-// - originalTransaction *model.Transaction: The original transaction to be enqueued if no split transactions are provided.
-// - splitTransactions []*model.Transaction: A slice of split transactions to be enqueued.
-//
-// Returns:
-// - error: An error if any of the transactions could not be enqueued.
-func enqueueTransactions(ctx context.Context, queue *Queue, originalTransaction *model.Transaction, splitTransactions []*model.Transaction) error {
-	transactionsToEnqueue := splitTransactions
-	if len(transactionsToEnqueue) == 0 {
-		transactionsToEnqueue = []*model.Transaction{originalTransaction}
-	}
-
-	for _, txn := range transactionsToEnqueue {
-		if err := queue.Enqueue(ctx, txn); err != nil {
+// enqueueSaved enqueues transactions already saved as QUEUED. When an enqueue
+// fails, queue recovery picks up the rest.
+func (l *Blnk) enqueueSaved(ctx context.Context, tasks []*model.Transaction) {
+	for _, task := range tasks {
+		if err := l.queue.Enqueue(ctx, task); err != nil {
 			notification.NotifyError(err)
-			logrus.WithError(err).Error("failed to queue transaction")
-			return err
+			logrus.WithError(err).WithField("transaction_id", task.ParentTransaction).
+				Warn("transaction saved as QUEUED but not enqueued; queue recovery will pick it up")
+			return
 		}
 	}
-
-	return nil
 }

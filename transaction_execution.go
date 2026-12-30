@@ -22,201 +22,16 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
-	"time"
 
 	blnkhooks "github.com/blnkfinance/blnk/internal/hooks"
-	"github.com/blnkfinance/blnk/internal/hotpairs"
 	redlock "github.com/blnkfinance/blnk/internal/lock"
-	"github.com/blnkfinance/blnk/internal/metrics"
 	"github.com/blnkfinance/blnk/internal/notification"
 	"github.com/blnkfinance/blnk/internal/search"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/lib/pq"
 	"github.com/sirupsen/logrus"
-	"go.opentelemetry.io/otel/attribute"
-	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
-
-func (l *Blnk) getSourceAndDestination(ctx context.Context, transaction *model.Transaction) (source *model.Balance, destination *model.Balance, err error) {
-	ctx, span := tracer.Start(ctx, "GetSourceAndDestination")
-	defer span.End()
-
-	var sourceBalance, destinationBalance *model.Balance
-
-	cfg := l.config
-
-	// Check currencies before resolving @indicators, which would create a
-	// missing indicator balance.
-	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
-		span.RecordError(err)
-		return nil, nil, err
-	}
-
-	// Two plain balance IDs: load both in one round trip.
-	if !cfg.Transaction.EnableQueuedChecks && !strings.HasPrefix(transaction.Source, "@") && !strings.HasPrefix(transaction.Destination, "@") {
-		sourceBalance, destinationBalance, err = l.datasource.GetBalancePairLite(ctx, transaction.Source, transaction.Destination)
-		if err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("source or destination balance lookup failed")
-			return nil, nil, err
-		}
-	} else {
-		sourceBalance, destinationBalance, err = l.getSourceAndDestinationSeparately(ctx, span, transaction)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
-	if err := checkTransactionCurrency(transaction, sourceBalance, destinationBalance); err != nil {
-		span.RecordError(err)
-		return nil, nil, err
-	}
-	span.AddEvent("Retrieved source and destination balances")
-	return sourceBalance, destinationBalance, nil
-}
-
-// getSourceAndDestinationSeparately loads the source and then the destination
-// balance one at a time: @indicator balances are resolved (and created when
-// missing), and enable_queued_checks reads each balance with its queued amounts.
-func (l *Blnk) getSourceAndDestinationSeparately(ctx context.Context, span trace.Span, transaction *model.Transaction) (source *model.Balance, destination *model.Balance, err error) {
-	var sourceBalance, destinationBalance *model.Balance
-	cfg := l.config
-
-	// Check if Source starts with "@"
-	if strings.HasPrefix(transaction.Source, "@") {
-		sourceBalance, err = l.getOrCreateBalanceByIndicator(ctx, transaction.Source, transaction.Currency)
-		if err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("source balance lookup failed")
-			return nil, nil, err
-		}
-		// Update transaction source with the balance ID
-		transaction.Source = sourceBalance.BalanceID
-		span.SetAttributes(attribute.String("source.balance_id", sourceBalance.BalanceID))
-	} else {
-		// Use GetBalanceByID with queued checks if enabled, otherwise use lite version
-		if cfg.Transaction.EnableQueuedChecks {
-			sourceBalance, err = l.datasource.GetBalanceByID(transaction.Source, []string{}, true)
-		} else {
-			sourceBalance, err = l.datasource.GetBalanceByIDLite(transaction.Source)
-		}
-		if err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("source balance lookup failed")
-			return nil, nil, err
-		}
-	}
-
-	// Check if Destination starts with "@"
-	if strings.HasPrefix(transaction.Destination, "@") {
-		destinationBalance, err = l.getOrCreateBalanceByIndicator(ctx, transaction.Destination, transaction.Currency)
-		if err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("destination balance lookup failed")
-			return nil, nil, err
-		}
-		// Update transaction destination with the balance ID
-		transaction.Destination = destinationBalance.BalanceID
-		span.SetAttributes(attribute.String("destination.balance_id", destinationBalance.BalanceID))
-	} else {
-		// Use GetBalanceByID with queued checks if enabled, otherwise use lite version
-		if cfg.Transaction.EnableQueuedChecks {
-			destinationBalance, err = l.datasource.GetBalanceByID(transaction.Destination, []string{}, true)
-		} else {
-			destinationBalance, err = l.datasource.GetBalanceByIDLite(transaction.Destination)
-		}
-		if err != nil {
-			span.RecordError(err)
-			logrus.WithError(err).Error("destination balance lookup failed")
-			return nil, nil, err
-		}
-	}
-	return sourceBalance, destinationBalance, nil
-}
-
-// resolveBalanceIDs resolves source and destination to actual balance IDs.
-// If the source or destination starts with "@", it indicates a balance indicator (like @world)
-// that needs to be resolved to an actual balance ID. This function creates the balance if needed.
-// This should be called BEFORE acquiring locks to ensure we lock on the correct balance IDs.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - transaction *model.Transaction: The transaction containing source and destination.
-//
-// Returns:
-// - sourceBalanceID string: The resolved source balance ID.
-// - destinationBalanceID string: The resolved destination balance ID.
-// - error: An error if the balance IDs could not be resolved.
-func (l *Blnk) resolveBalanceIDs(ctx context.Context, transaction *model.Transaction) (string, string, error) {
-	ctx, span := tracer.Start(ctx, "ResolveBalanceIDs")
-	defer span.End()
-
-	sourceID := transaction.Source
-	destID := transaction.Destination
-
-	// Check currencies before resolving @indicators, which would create a
-	// missing indicator balance.
-	if err := l.checkTransactionCurrencyBeforeResolving(transaction); err != nil {
-		span.RecordError(err)
-		return "", "", err
-	}
-
-	// Resolve source if it's an indicator (starts with "@")
-	if strings.HasPrefix(transaction.Source, "@") {
-		sourceBalance, err := l.getOrCreateBalanceByIndicator(ctx, transaction.Source, transaction.Currency)
-		if err != nil {
-			span.RecordError(err)
-			return "", "", fmt.Errorf("failed to resolve source balance indicator: %w", err)
-		}
-		sourceID = sourceBalance.BalanceID
-		span.SetAttributes(attribute.String("source.resolved_id", sourceID))
-	}
-
-	// Resolve destination if it's an indicator (starts with "@")
-	if strings.HasPrefix(transaction.Destination, "@") {
-		destBalance, err := l.getOrCreateBalanceByIndicator(ctx, transaction.Destination, transaction.Currency)
-		if err != nil {
-			span.RecordError(err)
-			return "", "", fmt.Errorf("failed to resolve destination balance indicator: %w", err)
-		}
-		destID = destBalance.BalanceID
-		span.SetAttributes(attribute.String("destination.resolved_id", destID))
-	}
-
-	span.AddEvent("Balance IDs resolved")
-	return sourceID, destID, nil
-}
-
-// acquireLock acquires distributed locks for a transaction to ensure exclusive access to both
-// source and destination balances. It uses a MultiLocker with deterministic ordering to prevent
-// deadlocks when multiple transactions target the same balances.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - sourceBalanceID string: The ID of the source balance to lock.
-// - destinationBalanceID string: The ID of the destination balance to lock.
-//
-// Returns:
-// - *redlock.MultiLocker: A pointer to the acquired MultiLocker if successful.
-// - error: An error if the locks could not be acquired.
-func (l *Blnk) acquireLock(ctx context.Context, sourceBalanceID, destinationBalanceID string) (*redlock.MultiLocker, error) {
-	ctx, span := tracer.Start(ctx, "Acquiring Lock")
-	defer span.End()
-
-	// Create a MultiLocker with both balance IDs
-	// MultiLocker handles deduplication (if source == destination) and sorts keys lexicographically
-	locker := redlock.NewMultiLocker(l.redis, []string{sourceBalanceID, destinationBalanceID}, model.GenerateUUIDWithSuffix("loc"))
-	err := l.acquireTransactionLocker(ctx, locker)
-	if err != nil {
-		span.RecordError(err)
-		return nil, err
-	}
-	span.AddEvent("Locks acquired", trace.WithAttributes(
-		attribute.StringSlice("locked.keys", locker.Keys()),
-	))
-	return locker, nil
-}
 
 // updateTransactionDetails updates the details of a transaction, including source and destination balances and status.
 // It starts a tracing span, creates a new transaction object with updated details, and records relevant events.
@@ -366,7 +181,7 @@ func (l *Blnk) applyTransactionToBalances(ctx context.Context, balances []*model
 
 	// Safety net for every path that applies a transaction, including the
 	// coalesced batch and dry-run paths that load balances themselves.
-	if err := checkTransactionCurrency(transaction, balances[0], balances[1]); err != nil {
+	if err := checkTransactionUnits(transaction, balances[0], balances[1]); err != nil {
 		span.RecordError(err)
 		return err
 	}
@@ -431,71 +246,6 @@ func (r transactionExecutionResult) usedCoalescing() bool {
 	return r.mode == transactionExecutionModeQueuedBatch || r.mode == transactionExecutionModeHotQueuedBatch
 }
 
-// planTransactionExecution selects the internal execution mode for a transaction based on
-// whether queued batching is allowed and whether hot-lane execution should be used.
-func (l *Blnk) planTransactionExecution(transaction *model.Transaction, allowQueuedBatch, hotLane bool) transactionExecutionPlan {
-	if allowQueuedBatch {
-		if hotLane {
-			return transactionExecutionPlan{mode: transactionExecutionModeHotQueuedBatch, transaction: transaction, viaQueue: true}
-		}
-		return transactionExecutionPlan{mode: transactionExecutionModeQueuedBatch, transaction: transaction, viaQueue: true}
-	}
-
-	return transactionExecutionPlan{mode: transactionExecutionModeSingle, transaction: transaction}
-}
-
-// executeTransactionPlan runs the selected internal execution mode and fails open from queued
-// batching back to the single-transaction path when batching does not handle the work.
-func (l *Blnk) executeTransactionPlan(ctx context.Context, plan transactionExecutionPlan) (transactionExecutionResult, error) {
-	switch plan.mode {
-	case transactionExecutionModeQueuedBatch:
-		handled, err := l.TryRecordQueuedTransactionBatch(ctx, plan.transaction)
-		if err != nil {
-			logrus.WithError(err).Warnf("coalesced processing attempt failed for transaction %s", plan.transaction.TransactionID)
-		}
-		if handled {
-			return transactionExecutionResult{
-				mode:        transactionExecutionModeQueuedBatch,
-				transaction: plan.transaction,
-			}, nil
-		}
-		// Falling back from a queued batch to single-transaction processing;
-		// this is still queue-originated work, so keep viaQueue true rather
-		// than re-deriving the plan from scratch.
-		return l.executeTransactionPlan(ctx, transactionExecutionPlan{mode: transactionExecutionModeSingle, transaction: plan.transaction, viaQueue: true})
-	case transactionExecutionModeHotQueuedBatch:
-		handled, err := l.TryRecordQueuedTransactionBatchForHotLane(ctx, plan.transaction)
-		if err != nil {
-			logrus.WithError(err).Warnf("coalesced hot-lane processing attempt failed for transaction %s", plan.transaction.TransactionID)
-		}
-		if handled {
-			return transactionExecutionResult{
-				mode:        transactionExecutionModeHotQueuedBatch,
-				transaction: plan.transaction,
-			}, nil
-		}
-		return l.executeTransactionPlan(ctx, transactionExecutionPlan{mode: transactionExecutionModeSingle, transaction: plan.transaction, viaQueue: true})
-	case transactionExecutionModeSingle:
-		transaction, err := l.recordTransactionSingle(ctx, plan.transaction, plan.viaQueue)
-		if err != nil {
-			return transactionExecutionResult{}, err
-		}
-		return transactionExecutionResult{
-			mode:        transactionExecutionModeSingle,
-			transaction: transaction,
-		}, nil
-	default:
-		transaction, err := l.recordTransactionSingle(ctx, plan.transaction, plan.viaQueue)
-		if err != nil {
-			return transactionExecutionResult{}, err
-		}
-		return transactionExecutionResult{
-			mode:        transactionExecutionModeSingle,
-			transaction: transaction,
-		}, nil
-	}
-}
-
 // processQueuedTransaction routes queued work through the shared executor so the planner can
 // choose between normal queued batching, hot-lane batching, and single-transaction fallback.
 func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.Transaction, hotLane bool) (transactionExecutionResult, error) {
@@ -503,7 +253,30 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		committed, err := l.recordQueuedInflightCommit(ctx, transaction)
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
 	}
-	return l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, true, hotLane))
+
+	tryBatch, mode := l.TryRecordQueuedTransactionBatch, transactionExecutionModeQueuedBatch
+	if hotLane {
+		tryBatch, mode = l.TryRecordQueuedTransactionBatchForHotLane, transactionExecutionModeHotQueuedBatch
+	}
+	handled, err := tryBatch(ctx, transaction)
+	if err != nil {
+		logrus.WithError(err).Warnf("coalesced processing attempt failed for transaction %s", transaction.TransactionID)
+	}
+	if handled {
+		return transactionExecutionResult{mode: mode, transaction: transaction}, nil
+	}
+
+	recorded, err := l.applyPosting(ctx, posting{legs: []*model.Transaction{transaction}, queued: true})
+	if errors.Is(err, ErrZeroAmount) {
+		// A QUEUED parent with no terminal child is picked up by stuck-queue
+		// recovery forever, so its zero leg is recorded as REJECTED.
+		rejected, err := l.RejectTransaction(ctx, transaction, ErrZeroAmount.Error())
+		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: rejected}, err
+	}
+	if err != nil {
+		return transactionExecutionResult{}, err
+	}
+	return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: recorded[0]}, nil
 }
 
 // RefundWorker processes refund transactions from the jobs channel and sends the results to the results channel.
@@ -535,251 +308,11 @@ func (l *Blnk) ProcessQueuedTransaction(ctx context.Context, transaction *model.
 // - *model.Transaction: A pointer to the recorded Transaction model.
 // - error: An error if the transaction could not be recorded.
 func (l *Blnk) RecordTransaction(ctx context.Context, transaction *model.Transaction) (*model.Transaction, error) {
-	result, err := l.executeTransactionPlan(ctx, l.planTransactionExecution(transaction, false, false))
+	recorded, err := l.applyPosting(ctx, posting{legs: []*model.Transaction{transaction}})
 	if err != nil {
 		return nil, err
 	}
-	return result.transaction, nil
-}
-
-// handleZeroAmountTransaction resolves a zero-amount transaction encountered during single
-// processing.
-//
-// Queue-originated processing (viaQueue=true) must persist a REJECTED record: a QUEUED parent
-// with no terminal child is picked up by stuck-queue recovery forever (see
-// GetStuckQueuedTransactions), so silently discarding it here would recreate the original
-// stuck-recovery bug this behavior exists to fix.
-//
-// Direct/split-leg processing (viaQueue=false) preserves the original semantics from issue
-// #142/#334: a leg that legitimately rounds down to zero (e.g. a small share of a split
-// transaction) is discarded without persisting anything and without an error, since it was
-// never queued and so can never get stuck.
-func (l *Blnk) handleZeroAmountTransaction(ctx context.Context, span trace.Span, transaction *model.Transaction, viaQueue bool, rejectedEventName string) (*model.Transaction, error) {
-	if !viaQueue {
-		span.AddEvent("Zero-amount transaction discarded, not persisted", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
-		return transaction, nil
-	}
-
-	rejected, err := l.RejectTransaction(ctx, transaction, "zero amount")
-	if err != nil {
-		span.RecordError(err)
-		return nil, err
-	}
-	span.AddEvent(rejectedEventName, trace.WithAttributes(attribute.String("transaction.id", rejected.TransactionID)))
-	return rejected, nil
-}
-
-// recordTransactionSingle preserves the existing direct transaction-processing semantics by
-// running the single-transaction flow under the balance lock.
-//
-// viaQueue indicates whether this call originated from queued transaction processing, which
-// controls how a zero-amount transaction is resolved; see handleZeroAmountTransaction.
-func (l *Blnk) recordTransactionSingle(ctx context.Context, transaction *model.Transaction, viaQueue bool) (*model.Transaction, error) {
-	ctx, span := tracer.Start(ctx, "RecordTransaction")
-	defer span.End()
-
-	startTime := time.Now()
-
-	result, err := l.executeWithLock(ctx, transaction, func(ctx context.Context) (*model.Transaction, error) {
-		// Execute pre-transaction hooks
-		if err := l.Hooks.ExecutePreHooks(ctx, transaction.TransactionID, transaction); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-
-		// Validate and prepare the transaction, including retrieving source and destination balances
-		transaction, sourceBalance, destinationBalance, err := l.validateAndPrepareTransaction(ctx, transaction)
-		if err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-
-		if isZeroPreciseAmount(transaction) {
-			return l.handleZeroAmountTransaction(ctx, span, transaction, viaQueue, "Zero-amount transaction rejected")
-		}
-
-		// Process the balances by applying the transaction
-		if viaQueue {
-			if err := l.consumeQueuedReservation(ctx, transaction, sourceBalance, destinationBalance); err != nil {
-				return nil, err
-			}
-		}
-		if err := l.processBalances(ctx, transaction, sourceBalance, destinationBalance); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-
-		work, skipPersist := l.buildTransactionExecutionWork(ctx, transaction, sourceBalance, destinationBalance)
-		if skipPersist {
-			return l.handleZeroAmountTransaction(ctx, span, work.transaction, viaQueue, "Zero-amount transaction rejected instead of discarded")
-		}
-
-		work, err = l.persistSingleTransactionExecutionWork(ctx, work)
-		if err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-
-		l.runTransactionPostCommitWork(ctx, span, []*model.Balance{sourceBalance, destinationBalance}, []queuedBatchPostCommitWork{work})
-
-		span.AddEvent("Transaction processed", trace.WithAttributes(attribute.String("transaction.id", work.transaction.TransactionID)))
-		return work.transaction, nil
-	})
-
-	// Record metrics regardless of success or failure.
-	duration := time.Since(startTime).Seconds()
-	status := "error"
-	currency := transaction.Currency
-	if result != nil {
-		status = result.Status
-		currency = result.Currency
-	}
-	metrics.TransactionDuration.Record(ctx, duration,
-		otelmetric.WithAttributes(attribute.String("status", status)),
-	)
-	if err == nil {
-		metrics.TransactionTotal.Add(ctx, 1,
-			otelmetric.WithAttributes(
-				attribute.String("status", status),
-				attribute.String("currency", currency),
-			),
-		)
-	}
-
-	return result, err
-}
-
-func (l *Blnk) runTransactionPostCommitWork(ctx context.Context, span trace.Span, orderedBalances []*model.Balance, postCommitWork []queuedBatchPostCommitWork) {
-	l.runTransactionPostCommitWorkWithHooks(ctx, span, orderedBalances, postCommitWork, nil)
-}
-
-// runTransactionPostCommitWorkWithHooks executes monitor checks, post-hooks, and
-// post-transaction actions for persisted work items, optionally reusing a preloaded hook set.
-func (l *Blnk) runTransactionPostCommitWorkWithHooks(ctx context.Context, span trace.Span, orderedBalances []*model.Balance, postCommitWork []queuedBatchPostCommitWork, postHooks []*blnkhooks.Hook) {
-	monitorCtx := context.WithoutCancel(ctx)
-	for _, balance := range orderedBalances {
-		balance := balance
-		// Bound concurrent monitor checks instead of spawning one unbounded
-		// goroutine per balance; acquiring the semaphore applies backpressure
-		// outside the locked persistence path.
-		balanceMonitorSem <- struct{}{}
-		go func() {
-			defer func() { <-balanceMonitorSem }()
-			l.checkBalanceMonitors(monitorCtx, balance)
-		}()
-	}
-
-	for _, work := range postCommitWork {
-		if l.Hooks != nil {
-			var err error
-			if postHooks != nil {
-				err = l.Hooks.ExecuteHooks(ctx, postHooks, blnkhooks.PostTransaction, work.transaction.TransactionID, work.transaction)
-			} else {
-				err = l.Hooks.ExecutePostHooks(ctx, work.transaction.TransactionID, work.transaction)
-			}
-			if err != nil {
-				span.RecordError(err)
-				logrus.WithError(err).Error("post-transaction hooks failed")
-			}
-		}
-		l.postTransactionActions(ctx, work.transaction, work.sourceBalance, work.destinationBalance)
-	}
-}
-
-// listHooksForExecution returns the current hook set for the requested type, or nil when
-// hook execution is not configured for the current Blnk instance.
-func (l *Blnk) listHooksForExecution(ctx context.Context, hookType blnkhooks.HookType) ([]*blnkhooks.Hook, error) {
-	if l.Hooks == nil {
-		return nil, nil
-	}
-
-	return l.Hooks.ListHooks(ctx, hookType)
-}
-
-// executeWithLock executes a function with distributed locks to ensure exclusive access to both
-// source and destination balances. It resolves balance IDs first (handling @world indicators),
-// then acquires locks in deterministic order to prevent deadlocks.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - transaction *model.Transaction: The transaction for which to acquire the locks.
-// - fn func(context.Context) (*model.Transaction, error): The function to execute with the locks.
-//
-// Returns:
-// - *model.Transaction: A pointer to the Transaction model returned by the function.
-// - error: An error if the locks could not be acquired or if the function execution fails.
-func (l *Blnk) executeWithLock(ctx context.Context, transaction *model.Transaction, fn func(context.Context) (*model.Transaction, error)) (*model.Transaction, error) {
-	ctx, span := tracer.Start(ctx, "ExecuteWithLock")
-	defer span.End()
-
-	// First resolve balance IDs (handle @ indicators) BEFORE acquiring locks
-	// This ensures we lock on the correct balance IDs
-	sourceID, destID, err := l.resolveBalanceIDs(ctx, transaction)
-	if err != nil {
-		span.RecordError(err)
-		return nil, fmt.Errorf("failed to resolve balance IDs: %w", err)
-	}
-
-	// Update transaction with resolved IDs
-	transaction.Source = sourceID
-	transaction.Destination = destID
-
-	// Acquire distributed locks for both source and destination balances
-	// MultiLocker handles deduplication (if source == destination) and sorts keys lexicographically
-	locker, err := l.acquireLock(ctx, sourceID, destID)
-	if err != nil {
-		hotpairs.RecordContention(ctx, l.hotPairs, sourceID, destID, transaction.Currency, err)
-		metrics.HotpairsContentionTotal.Add(ctx, 1)
-		span.RecordError(err)
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer l.releaseLock(ctx, locker)
-
-	// Execute the provided function with the locks held
-	// The function will re-fetch balances to get fresh state after lock acquisition
-	return fn(ctx)
-}
-
-// validateAndPrepareTransaction validates the transaction and prepares it by retrieving the source and destination balances.
-// It starts a tracing span, validates the transaction, retrieves the balances, and updates the transaction with the balance IDs.
-//
-// Parameters:
-// - ctx context.Context: The context for the operation.
-// - transaction *model.Transaction: The transaction to be validated and prepared.
-//
-// Returns:
-// - *model.Transaction: A pointer to the new transaction object with updated details.
-// - *model.Balance: A pointer to the source Balance model.
-// - *model.Balance: A pointer to the destination Balance model.
-// - error: An error if the transaction validation or balance retrieval fails.
-func (l *Blnk) validateAndPrepareTransaction(ctx context.Context, transaction *model.Transaction) (*model.Transaction, *model.Balance, *model.Balance, error) {
-	ctx, span := tracer.Start(ctx, "ValidateAndPrepareTransaction")
-	defer span.End()
-
-	// Validate the transaction
-	if err := l.validateTxn(ctx, transaction); err != nil {
-		span.RecordError(err)
-		return nil, nil, nil, l.logAndRecordError(span, "transaction validation failed", err)
-	}
-
-	// Retrieve the source and destination balances
-	sourceBalance, destinationBalance, err := l.getSourceAndDestination(ctx, transaction)
-	if err != nil {
-		span.RecordError(err)
-		return nil, nil, nil, l.logAndRecordError(span, "failed to get source and destination balances", err)
-	}
-
-	// Create a copy of the transaction and update it (immutable)
-	newTransaction := *transaction // Copy the original transaction
-	newTransaction.Source = sourceBalance.BalanceID
-	newTransaction.Destination = destinationBalance.BalanceID
-
-	span.AddEvent("Transaction validated and prepared", trace.WithAttributes(
-		attribute.String("source.balance_id", sourceBalance.BalanceID),
-		attribute.String("destination.balance_id", destinationBalance.BalanceID)))
-
-	// Return the new transaction, source, and destination balances
-	return &newTransaction, sourceBalance, destinationBalance, nil
+	return recorded[0], nil
 }
 
 // processBalances processes the source and destination balances by applying the transaction in-memory.
@@ -811,11 +344,11 @@ func (l *Blnk) processBalances(ctx context.Context, transaction *model.Transacti
 
 // buildTransactionExecutionWork converts an in-memory-applied transaction into the shared
 // persistence and post-commit work shape used by both single and batched execution paths.
-func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *model.Transaction, sourceBalance, destinationBalance *model.Balance) (queuedBatchPostCommitWork, bool) {
+func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *model.Transaction, sourceBalance, destinationBalance *model.Balance) (postedLeg, bool) {
 	settlementStatus := transaction.Status
 	transaction = l.updateTransactionDetails(ctx, transaction, sourceBalance, destinationBalance)
 	if transaction.PreciseAmount != nil && transaction.PreciseAmount.Cmp(big.NewInt(0)) == 0 {
-		return queuedBatchPostCommitWork{
+		return postedLeg{
 			transaction:        transaction,
 			sourceBalance:      sourceBalance,
 			destinationBalance: destinationBalance,
@@ -831,33 +364,12 @@ func (l *Blnk) buildTransactionExecutionWork(ctx context.Context, transaction *m
 	}
 	clearTerminalInflightMetadata(transaction)
 
-	return queuedBatchPostCommitWork{
+	return postedLeg{
 		transaction:        transaction,
 		sourceBalance:      sourceBalance,
 		destinationBalance: destinationBalance,
 		outbox:             outbox,
 	}, false
-}
-
-// persistSingleTransactionExecutionWork atomically persists one prepared transaction, its
-// updated balances, and any lineage outbox using the shared execution work shape.
-func (l *Blnk) persistSingleTransactionExecutionWork(ctx context.Context, work queuedBatchPostCommitWork) (queuedBatchPostCommitWork, error) {
-	ctx, span := tracer.Start(ctx, "PersistSingleTransactionExecutionWork")
-	defer span.End()
-
-	transaction, err := l.datasource.RecordTransactionWithBalancesAndOutbox(ctx, work.transaction, work.sourceBalance, work.destinationBalance, work.outbox)
-	if err != nil {
-		span.RecordError(err)
-		return queuedBatchPostCommitWork{}, l.logAndRecordError(span, "failed to persist transaction with balances", err)
-	}
-
-	work.transaction = transaction
-	span.AddEvent("Transaction and balances persisted atomically", trace.WithAttributes(
-		attribute.String("transaction.id", transaction.TransactionID),
-		attribute.Bool("lineage.outbox_created", work.outbox != nil),
-	))
-
-	return work, nil
 }
 
 func (l *Blnk) prepareTransactionOutbox(ctx context.Context, transaction *model.Transaction, sourceBalance, destinationBalance *model.Balance) *model.LineageOutbox {
@@ -879,6 +391,43 @@ func (l *Blnk) prepareTransactionOutbox(ctx context.Context, transaction *model.
 	}
 
 	return l.PrepareLineageOutbox(ctx, transaction, sourceBalance, destinationBalance)
+}
+
+// runTransactionPostCommitWork runs what follows a commit: monitor checks once
+// per balance, then post-hooks, indexing and webhooks for each transaction.
+func (l *Blnk) runTransactionPostCommitWork(ctx context.Context, span trace.Span, balances []*model.Balance, postCommitWork []postedLeg) {
+	monitorCtx := context.WithoutCancel(ctx)
+	for _, balance := range balances {
+		// Bound concurrent monitor checks instead of spawning one unbounded
+		// goroutine per balance; acquiring the semaphore applies backpressure
+		// outside the locked persistence path.
+		balanceMonitorSem <- struct{}{}
+		go func() {
+			defer func() { <-balanceMonitorSem }()
+			l.checkBalanceMonitors(monitorCtx, balance)
+		}()
+	}
+	if len(postCommitWork) == 0 {
+		return
+	}
+
+	var postHooks []*blnkhooks.Hook
+	if l.Hooks != nil {
+		var err error
+		if postHooks, err = l.Hooks.ListHooks(ctx, blnkhooks.PostTransaction); err != nil {
+			span.RecordError(err)
+			logrus.WithError(err).Error("failed to list post-transaction hooks")
+		}
+	}
+	for _, work := range postCommitWork {
+		if l.Hooks != nil {
+			if err := l.Hooks.ExecuteHooks(ctx, postHooks, blnkhooks.PostTransaction, work.transaction.TransactionID, work.transaction); err != nil {
+				span.RecordError(err)
+				logrus.WithError(err).Error("post-transaction hooks failed")
+			}
+		}
+		l.postTransactionActions(ctx, work.transaction, work.sourceBalance, work.destinationBalance)
+	}
 }
 
 func (l *Blnk) releaseLock(ctx context.Context, locker *redlock.MultiLocker) {

@@ -278,27 +278,10 @@ func TestValidateQueuedBatchCurrencies_Coverage(t *testing.T) {
 	})
 }
 
-func TestQueuedBatchReferenceSets_Coverage(t *testing.T) {
+func TestExistingReferences(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("disabled batch reference check skips DB entirely", func(t *testing.T) {
-		ds := &mocks.MockDataSource{}
-		l := &Blnk{
-			datasource: ds,
-			config: &config.Configuration{
-				Transaction: config.TransactionConfig{DisableBatchReferenceCheck: true},
-			},
-		}
-		prefetched, existing, err := l.queuedBatchReferenceSets(ctx, []*model.Transaction{
-			{Reference: "ref_a"},
-		})
-		require.NoError(t, err)
-		assert.Empty(t, prefetched)
-		assert.Empty(t, existing)
-		ds.AssertNotCalled(t, "GetExistingTransactionReferences", mock.Anything, mock.Anything)
-	})
-
-	t.Run("dedupes references and skips nil and empty entries", func(t *testing.T) {
+	t.Run("dedupes references and skips empty entries", func(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		ds.On("GetExistingTransactionReferences", mock.Anything, []string{"ref_a", "ref_b"}).
 			Return(map[string]struct{}{"ref_b": {}}, nil).Once()
@@ -307,9 +290,8 @@ func TestQueuedBatchReferenceSets_Coverage(t *testing.T) {
 			datasource: ds,
 			config:     &config.Configuration{},
 		}
-		prefetched, existing, err := l.queuedBatchReferenceSets(ctx, []*model.Transaction{
+		prefetched, existing, err := l.existingReferences(ctx, []*model.Transaction{
 			{Reference: "ref_a"},
-			nil,
 			{Reference: ""},
 			{Reference: "ref_a"}, // duplicate must be sent to the DB only once
 			{Reference: "ref_b"},
@@ -323,44 +305,12 @@ func TestQueuedBatchReferenceSets_Coverage(t *testing.T) {
 	t.Run("propagates lookup errors", func(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		ds.On("GetExistingTransactionReferences", mock.Anything, mock.Anything).
-			Return(nil, assert.AnError).Once()
+			Return(map[string]struct{}(nil), assert.AnError).Once()
 
 		l := &Blnk{datasource: ds, config: &config.Configuration{}}
-		_, _, err := l.queuedBatchReferenceSets(ctx, []*model.Transaction{{Reference: "ref_x"}})
+		_, _, err := l.existingReferences(ctx, []*model.Transaction{{Reference: "ref_x"}})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to validate coalesced transaction references")
-	})
-}
-
-func TestCoalescingBalancesForTransaction_Coverage(t *testing.T) {
-	src := &model.Balance{BalanceID: "bln_src"}
-	dst := &model.Balance{BalanceID: "bln_dst"}
-	balances := map[string]*model.Balance{"bln_src": src, "bln_dst": dst}
-
-	t.Run("resolves both balances", func(t *testing.T) {
-		s, d, err := coalescingBalancesForTransaction(balances, &model.Transaction{Source: "bln_src", Destination: "bln_dst"})
-		require.NoError(t, err)
-		assert.Same(t, src, s)
-		assert.Same(t, dst, d)
-	})
-
-	t.Run("missing source balance", func(t *testing.T) {
-		_, _, err := coalescingBalancesForTransaction(balances, &model.Transaction{Source: "bln_other", Destination: "bln_dst"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing source balance bln_other")
-	})
-
-	t.Run("missing destination balance", func(t *testing.T) {
-		_, _, err := coalescingBalancesForTransaction(balances, &model.Transaction{Source: "bln_src", Destination: "bln_other"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing destination balance bln_other")
-	})
-
-	t.Run("nil balance entry treated as missing", func(t *testing.T) {
-		withNil := map[string]*model.Balance{"bln_src": nil, "bln_dst": dst}
-		_, _, err := coalescingBalancesForTransaction(withNil, &model.Transaction{Source: "bln_src", Destination: "bln_dst"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing source balance")
+		assert.ErrorIs(t, err, assert.AnError)
 	})
 }
 
@@ -392,156 +342,14 @@ func TestQueuedCoalescingBatchSize_Coverage(t *testing.T) {
 	})
 }
 
-func TestCollectQueuedCoalescingBalanceIDs_Coverage(t *testing.T) {
-	ids := collectQueuedCoalescingBalanceIDs([]*model.Transaction{
+func TestExistingBalanceIDs(t *testing.T) {
+	ids := existingBalanceIDs([]*model.Transaction{
 		{Source: "bln_b", Destination: "bln_a"},
-		nil,
 		{Source: "bln_a", Destination: "bln_c"},
-		{Source: "", Destination: "bln_b"},
-	})
+		{Source: "bln_new", Destination: "bln_b"},
+	}, []*model.Balance{{BalanceID: "bln_new"}})
 	// Deduplicated and lexicographically sorted for deterministic lock order.
 	assert.Equal(t, []string{"bln_a", "bln_b", "bln_c"}, ids)
-}
-
-func TestPrepareQueuedBatchTransaction_Coverage(t *testing.T) {
-	ctx := context.Background()
-	_, span := tracer.Start(ctx, "test")
-	defer span.End()
-
-	newBalance := func(id string) *model.Balance {
-		b := &model.Balance{BalanceID: id, Currency: "USD"}
-		b.InitializeBalanceFields()
-		return b
-	}
-
-	mkBlnk := func(ds *mocks.MockDataSource) *Blnk {
-		return &Blnk{
-			datasource: ds,
-			config:     &config.Configuration{},
-		}
-	}
-
-	t.Run("missing balance fails before any balance mutation", func(t *testing.T) {
-		l := mkBlnk(&mocks.MockDataSource{})
-		txn := eligibleQueuedTxn()
-		txn.Reference = gofakeit.UUID()
-		_, err := l.prepareQueuedBatchTransaction(ctx, span, txn,
-			map[string]*model.Balance{}, nil,
-			map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing source balance")
-	})
-
-	t.Run("zero amount transaction rejected in batch mode", func(t *testing.T) {
-		ds := &mocks.MockDataSource{}
-		ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
-		l := mkBlnk(ds)
-
-		txn := eligibleQueuedTxn()
-		txn.Reference = gofakeit.UUID()
-		txn.Amount = 0
-		txn.Precision = 100
-		txn.AllowOverdraft = true
-
-		src := newBalance(txn.Source)
-		dst := newBalance(txn.Destination)
-		_, err := l.prepareQueuedBatchTransaction(ctx, span, txn,
-			map[string]*model.Balance{txn.Source: src, txn.Destination: dst}, nil,
-			map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must be positive")
-	})
-
-	t.Run("insufficient funds without overdraft fails the batch item", func(t *testing.T) {
-		ds := &mocks.MockDataSource{}
-		ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
-		l := mkBlnk(ds)
-
-		txn := eligibleQueuedTxn()
-		txn.Reference = gofakeit.UUID()
-		txn.Amount = 10
-		txn.Precision = 100
-		txn.AllowOverdraft = false
-
-		src := newBalance(txn.Source)
-		dst := newBalance(txn.Destination)
-		_, err := l.prepareQueuedBatchTransaction(ctx, span, txn,
-			map[string]*model.Balance{txn.Source: src, txn.Destination: dst}, nil,
-			map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "insufficient funds")
-		// The shared in-memory balances must not retain a partial application.
-		assert.Equal(t, "0", src.Balance.String())
-		assert.Equal(t, "0", dst.Balance.String())
-	})
-
-	t.Run("duplicate reference inside one batch rejected on second occurrence", func(t *testing.T) {
-		ds := &mocks.MockDataSource{}
-		ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
-		l := mkBlnk(ds)
-
-		sharedRef := gofakeit.UUID()
-		batchRefs := map[string]struct{}{}
-
-		first := eligibleQueuedTxn()
-		first.Reference = sharedRef
-		first.Amount = 5
-		first.Precision = 100
-		first.AllowOverdraft = true
-
-		src := newBalance(first.Source)
-		dst := newBalance(first.Destination)
-		balances := map[string]*model.Balance{first.Source: src, first.Destination: dst}
-
-		work, err := l.prepareQueuedBatchTransaction(ctx, span, first, balances, nil,
-			map[string]struct{}{}, map[string]struct{}{}, batchRefs)
-		require.NoError(t, err)
-		require.NotNil(t, work.transaction)
-		assert.Equal(t, StatusApplied, work.transaction.Status)
-		assert.Equal(t, "-500", src.Balance.String())
-		assert.Equal(t, "500", dst.Balance.String())
-
-		second := eligibleQueuedTxn()
-		second.Source = first.Source
-		second.Destination = first.Destination
-		second.Reference = sharedRef
-		second.Amount = 5
-		second.Precision = 100
-		second.AllowOverdraft = true
-
-		_, err = l.prepareQueuedBatchTransaction(ctx, span, second, balances, nil,
-			map[string]struct{}{}, map[string]struct{}{}, batchRefs)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "already been used")
-		// Money from the rejected duplicate must not have been applied.
-		assert.Equal(t, "-500", src.Balance.String())
-		assert.Equal(t, "500", dst.Balance.String())
-	})
-
-	t.Run("inflight batch item holds funds in inflight balances", func(t *testing.T) {
-		ds := &mocks.MockDataSource{}
-		ds.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
-		l := mkBlnk(ds)
-
-		txn := eligibleQueuedTxn()
-		txn.Reference = gofakeit.UUID()
-		txn.Amount = 7.5
-		txn.Precision = 100
-		txn.AllowOverdraft = true
-		txn.Inflight = true
-
-		src := newBalance(txn.Source)
-		dst := newBalance(txn.Destination)
-		work, err := l.prepareQueuedBatchTransaction(ctx, span, txn,
-			map[string]*model.Balance{txn.Source: src, txn.Destination: dst}, nil,
-			map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{})
-		require.NoError(t, err)
-		assert.Equal(t, StatusInflight, work.transaction.Status)
-		assert.Equal(t, "750", src.InflightDebitBalance.String())
-		assert.Equal(t, "750", dst.InflightCreditBalance.String())
-		assert.Equal(t, "0", src.Balance.String())
-		assert.Equal(t, "0", dst.Balance.String())
-	})
 }
 
 func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {

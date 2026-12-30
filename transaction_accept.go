@@ -41,8 +41,9 @@ import (
 // keeps them few:
 //
 //   - The balances a request names are resolved through acceptBalanceCache.
-//     A balance's id, indicator and currency never change and balances are
-//     never deleted, so once seen, a balance needs no read on later requests.
+//     A balance's id, indicator, currency and precision never change once set
+//     and balances are never deleted, so once seen and posted to, a balance
+//     needs no read on later requests.
 //     The amounts are not cached; the worker reads them when it applies.
 //   - Missing @indicator balances are created with one INSERT ... ON CONFLICT
 //     DO NOTHING instead of a read, an insert and a second read for each.
@@ -230,9 +231,9 @@ func (b *indicatorCreateBatcher) notifyCreated(created map[database.IndicatorKey
 
 // acceptBalanceCache remembers balances the accept path has already resolved:
 // @indicator+currency to balance, and balance id to balance. Only the id,
-// indicator, currency and ledger are kept, which never change. Both maps
-// point at one shared entry, and each entry lists the indicator keys that
-// point at it, so forget does not scan the map.
+// indicator, currency, precision and ledger are kept, which never change once
+// set. Both maps point at one shared entry, and each entry lists the indicator
+// keys that point at it, so forget does not scan the map.
 type acceptBalanceCache struct {
 	mu          sync.RWMutex
 	byIndicator map[string]*acceptCachedBalance
@@ -241,12 +242,14 @@ type acceptBalanceCache struct {
 
 type acceptCachedBalance struct {
 	id, indicator, currency, ledger string
+	// precision is 0 until the balance's first posting is seen.
+	precision float64
 	// indicatorKeys are the byIndicator keys that point at this entry.
 	indicatorKeys []string
 }
 
 func (e *acceptCachedBalance) balance() *model.Balance {
-	return &model.Balance{BalanceID: e.id, Indicator: e.indicator, Currency: e.currency, LedgerID: e.ledger}
+	return &model.Balance{BalanceID: e.id, Indicator: e.indicator, Currency: e.currency, Precision: e.precision, LedgerID: e.ledger}
 }
 
 func acceptIndicatorKey(indicator, currency string) string {
@@ -286,6 +289,9 @@ func (c *acceptBalanceCache) put(identifier string, balance *model.Balance) {
 	if !ok {
 		e = &acceptCachedBalance{id: balance.BalanceID, indicator: balance.Indicator, currency: balance.Currency, ledger: balance.LedgerID}
 		c.byID[balance.BalanceID] = e
+	}
+	if balance.Precision != 0 {
+		e.precision = balance.Precision
 	}
 	if strings.HasPrefix(identifier, "@") {
 		key := acceptIndicatorKey(identifier, balance.Currency)
@@ -328,7 +334,7 @@ func (c *acceptBalanceCache) forget(ids ...string) {
 // acceptCacheCovers reports whether both balances of a plain transaction are
 // already cached, so accepting it reads nothing and creates no balance.
 func (l *Blnk) acceptCacheCovers(transaction *model.Transaction) bool {
-	if transaction == nil || l.acceptBalanceCacheDisabled() || transaction.Source == "" || transaction.Destination == "" {
+	if transaction == nil || transaction.Source == "" || transaction.Destination == "" {
 		return false
 	}
 	if _, ok := l.acceptBalances.get(transaction.Source, transaction.Currency); !ok {
@@ -338,24 +344,14 @@ func (l *Blnk) acceptCacheCovers(transaction *model.Transaction) bool {
 	return ok
 }
 
-// acceptBalanceCacheDisabled is true when queued checks are on: those need
-// the queued amounts of each balance, read fresh on every request.
-func (l *Blnk) acceptBalanceCacheDisabled() bool {
-	return l.config != nil && l.config.Transaction.EnableQueuedChecks
-}
-
 // resolveQueuedSourceAndDestination resolves the source and destination of a
-// transaction that is about to be saved as QUEUED. It gives the same answers
-// and errors as getSourceAndDestination, but reads each balance at most once
-// per process and creates a missing @indicator balance with one statement.
+// transaction that is about to be saved as QUEUED. It reads each balance at most
+// once per process and creates a missing @indicator balance with one statement.
 // Balances named by id are resolved first, so a currency mismatch or an
 // unknown id is refused before any @indicator balance is created.
 //
-// The returned balances carry only id, indicator, currency and ledger.
+// The returned balances carry only id, indicator, currency, precision and ledger.
 func (l *Blnk) resolveQueuedSourceAndDestination(ctx context.Context, transaction *model.Transaction) (*model.Balance, *model.Balance, error) {
-	if l.acceptBalanceCacheDisabled() {
-		return l.getSourceAndDestination(ctx, transaction)
-	}
 	ctx, span := tracer.Start(ctx, "ResolveQueuedSourceAndDestination")
 	defer span.End()
 
@@ -380,8 +376,8 @@ func (l *Blnk) resolveQueuedSourceAndDestination(ctx context.Context, transactio
 	}
 
 	// An @indicator resolves in the transaction's currency, so only balances
-	// named by id can mismatch. Check them before creating any indicator.
-	if err := checkTransactionCurrency(transaction, source, destination); err != nil {
+	// named by id can mismatch it. Check them before creating any indicator.
+	if err := checkTransactionUnits(transaction, source, destination); err != nil {
 		span.RecordError(err)
 		return nil, nil, err
 	}
@@ -408,15 +404,31 @@ func (l *Blnk) resolveQueuedSourceAndDestination(ctx context.Context, transactio
 		}
 	}
 
-	if err := checkTransactionCurrency(transaction, source, destination); err != nil {
+	if err := checkTransactionUnits(transaction, source, destination); err != nil {
 		span.RecordError(err)
 		return nil, nil, err
 	}
 	return source, destination, nil
 }
 
+// cachedAcceptBalance returns a balance the accept path has already resolved.
+// One cached before its first posting is read again until its precision is set,
+// usually by a worker in another process, so a mismatch is refused here rather
+// than after the request was accepted.
+func (l *Blnk) cachedAcceptBalance(identifier, currency string) (*model.Balance, bool) {
+	cached, ok := l.acceptBalances.get(identifier, currency)
+	if !ok || cached.Precision != 0 {
+		return cached, ok
+	}
+	if fresh, err := l.datasource.GetBalanceByIDLite(cached.BalanceID); err == nil && fresh.Precision != 0 {
+		l.acceptBalances.put(identifier, fresh)
+		cached.Precision = fresh.Precision
+	}
+	return cached, true
+}
+
 func (l *Blnk) acceptBalanceByID(id string) (*model.Balance, error) {
-	if b, ok := l.acceptBalances.get(id, ""); ok {
+	if b, ok := l.cachedAcceptBalance(id, ""); ok {
 		return b, nil
 	}
 	balance, err := l.datasource.GetBalanceByIDLite(id)
@@ -436,7 +448,7 @@ func (l *Blnk) acceptBalancesByIndicator(ctx context.Context, indicators []strin
 	resolved := make(map[string]*model.Balance, len(indicators))
 	var missing []database.IndicatorKey
 	for _, indicator := range indicators {
-		if b, ok := l.acceptBalances.get(indicator, currency); ok {
+		if b, ok := l.cachedAcceptBalance(indicator, currency); ok {
 			resolved[indicator] = b
 		} else {
 			missing = append(missing, database.IndicatorKey{Indicator: indicator, Currency: currency})
@@ -530,7 +542,7 @@ func (l *Blnk) saveQueuedTransaction(ctx context.Context, transaction *model.Tra
 		return nil, err
 	}
 	persisted, err := l.recordQueuedTransaction(ctx, prepared)
-	if err == nil || !isMissingBalanceError(err) || l.acceptBalanceCacheDisabled() {
+	if err == nil || !isMissingBalanceError(err) {
 		return persisted, err
 	}
 	l.acceptBalances.forget(prepared.Source, prepared.Destination)

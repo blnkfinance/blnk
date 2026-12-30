@@ -59,7 +59,7 @@ func TestLineageCreditRetryRepairsMappingWithoutReposting(t *testing.T) {
 	ds.On("UpsertLineageMapping", mock.Anything, wantMapping).Return(nil).Once()
 	require.ErrorContains(t, b.processLineageCredit(context.Background(), txn, destination, "provider"), "mapping temporarily unavailable")
 	require.NoError(t, b.processLineageCredit(context.Background(), txn, destination, "provider"))
-	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
 }
 
@@ -112,7 +112,7 @@ func TestLineageCreditRetryRetainsInflightHold(t *testing.T) {
 				require.ErrorContains(t, b.processLineageCredit(context.Background(), txn, destination, "provider"), "does not match")
 				ds.AssertNotCalled(t, "UpsertLineageMapping", mock.Anything, mock.Anything)
 			}
-			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertExpectations(t)
 		})
 	}

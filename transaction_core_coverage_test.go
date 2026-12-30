@@ -403,12 +403,11 @@ func TestRollbackBatch_RefundsNonInflightBatch(t *testing.T) {
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 40, Precision: 100, Currency: "USD", AllowOverdraft: true},
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 60, Precision: 100, Currency: "USD", AllowOverdraft: true},
 	}
-	_, err := b.processBulkTransactions(context.Background(), txns, batchID, false, true)
+	err := b.processBulkTransactions(context.Background(), txns, batchID, false, true)
 	require.NoError(t, err)
 
-	action, count, err := b.rollbackBatchTransactions(context.Background(), batchID, false)
+	count, err := b.rollBackQueuedAtomicBatch(context.Background(), batchID, false)
 	require.NoError(t, err)
-	assert.Equal(t, "refunded", action)
 	assert.Equal(t, 2, count, "both batch transactions must be counted as refunded")
 
 	// Batch refunds are applied before the rollback returns, so the caller
@@ -435,7 +434,7 @@ func TestRollbackBatch_RefundsNonInflightBatch(t *testing.T) {
 
 	// A second pass finds both transactions refunded and refunds nothing,
 	// the refunds included.
-	_, count, err = b.rollbackBatchTransactions(context.Background(), batchID, false)
+	count, err = b.rollBackQueuedAtomicBatch(context.Background(), batchID, false)
 	require.NoError(t, err)
 	assert.Equal(t, 2, count)
 	srcAfter, err = ds.GetBalanceByIDLite(src.BalanceID)
@@ -452,12 +451,11 @@ func TestRollbackBatch_VoidsInflightBatch(t *testing.T) {
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 25, Precision: 100, Currency: "USD", AllowOverdraft: true},
 		{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 35, Precision: 100, Currency: "USD", AllowOverdraft: true},
 	}
-	_, err := b.processBulkTransactions(context.Background(), txns, batchID, true, true)
+	err := b.processBulkTransactions(context.Background(), txns, batchID, true, true)
 	require.NoError(t, err)
 
-	action, count, err := b.rollbackBatchTransactions(context.Background(), batchID, true)
+	count, err := b.rollBackQueuedAtomicBatch(context.Background(), batchID, true)
 	require.NoError(t, err)
-	assert.Equal(t, "voided", action)
 	assert.Equal(t, 2, count, "both inflight transactions must be counted as voided")
 
 	srcAfter, err := ds.GetBalanceByIDLite(src.BalanceID)
@@ -466,22 +464,18 @@ func TestRollbackBatch_VoidsInflightBatch(t *testing.T) {
 	assert.Equal(t, "0", srcAfter.Balance.String(), "committed balance must be untouched by an inflight batch rollback")
 }
 
-// An atomic skip_queue batch that fails must report its refunds only once they
-// are applied: when CreateBulkTransactions returns, the balances are back and
-// the message says how many transactions were refunded, or that nothing had
-// been applied.
-func TestCreateBulkTransactions_SkipQueueAtomicReportsAppliedRefunds(t *testing.T) {
+// An atomic skip_queue batch that fails applies nothing, whichever item fails:
+// no balance moves, no row is written and the message says so.
+func TestCreateBulkTransactions_SkipQueueAtomicFailureAppliesNothing(t *testing.T) {
 	b, ds := newCoreTestBlnk(t)
 	ctx := context.Background()
 
 	for _, tc := range []struct {
 		name    string
 		amounts []float64
-		want    string
-		applied int
 	}{
-		{name: "50 then 500", amounts: []float64{50, 500}, want: "1 applied transaction(s) from this batch have been refunded", applied: 1},
-		{name: "500 then 50", amounts: []float64{500, 50}, want: "Nothing from this batch had been applied, so nothing was refunded", applied: 0},
+		{name: "50 then 500", amounts: []float64{50, 500}},
+		{name: "500 then 50", amounts: []float64{500, 50}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			funding, src := newBalancePair(t, ds)
@@ -499,14 +493,13 @@ func TestCreateBulkTransactions_SkipQueueAtomicReportsAppliedRefunds(t *testing.
 			result, err := b.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{Atomic: true, SkipQueue: true, Transactions: items})
 			require.Error(t, err)
 			assert.Equal(t, "failed", result.Status)
-			assert.Contains(t, err.Error(), tc.want)
-			assert.Contains(t, result.Error, tc.want)
+			const want = "Nothing from this batch had been applied, so nothing was refunded"
+			assert.Contains(t, err.Error(), want)
+			assert.Contains(t, result.Error, want)
 
-			// No waiting: the refund has been applied by the time the caller
-			// is told about it.
 			srcAfter, err := ds.GetBalanceByIDLite(src.BalanceID)
 			require.NoError(t, err)
-			assert.Equal(t, "10000", srcAfter.Balance.String(), "the source must be back at 100 when the call returns")
+			assert.Equal(t, "10000", srcAfter.Balance.String(), "the source must still hold its 100")
 			for i, dst := range dsts {
 				dstAfter, err := ds.GetBalanceByIDLite(dst)
 				require.NoError(t, err)
@@ -515,14 +508,7 @@ func TestCreateBulkTransactions_SkipQueueAtomicReportsAppliedRefunds(t *testing.
 
 			applied, err := ds.GetTransactionsByParent(ctx, result.BatchID, 10, 0)
 			require.NoError(t, err)
-			require.Len(t, applied, tc.applied)
-			for _, item := range applied {
-				refunds, err := ds.GetTransactionsByParent(ctx, item.TransactionID, 10, 0)
-				require.NoError(t, err)
-				require.Len(t, refunds, 1, "the applied item must have one refund")
-				assert.Equal(t, StatusApplied, refunds[0].Status, "the refund must be applied, not queued")
-				assert.Equal(t, model.RefundReference(item.TransactionID), refunds[0].Reference)
-			}
+			require.Empty(t, applied)
 		})
 	}
 }

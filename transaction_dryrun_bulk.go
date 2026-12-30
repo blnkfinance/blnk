@@ -28,15 +28,16 @@ import (
 //
 // How the batch would really execute decides how it is projected:
 //
-//	skip_queue=true   items are applied inline, one after another, so a later
-//	                  item sees what earlier ones did. The projection carries
-//	                  balances forward across items, which is what catches a
-//	                  batch that spends within itself more than it has.
+//	skip_queue or atomic   items are applied in order, so a later item sees
+//	                       what earlier ones did. The projection carries
+//	                       balances forward across items, which is what catches
+//	                       a batch that spends within itself more than it has.
+//	                       The first refused item ends it, and leaves nothing
+//	                       of an atomic batch.
 //
-//	skip_queue=false  each item is handed to its own goroutine and the batch
-//	                  loop moves on, so the items race and no order is
-//	                  guaranteed. Each item is projected independently against
-//	                  the balances as they stand.
+//	neither                each item is queued on its own, so the items race
+//	                       and no order is guaranteed. Each item is projected
+//	                       independently against the balances as they stand.
 //
 // The mode is reported as `cumulative` so a caller can tell which answer they
 // were given.
@@ -44,19 +45,17 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 	ctx, span := tracer.Start(ctx, "PreviewBulkTransactions")
 	defer span.End()
 
+	cumulative := request.SkipQueue || request.Atomic
 	preview := &model.BulkTransactionPreview{
 		DryRun:     true,
 		WouldApply: true,
-		Cumulative: request.SkipQueue,
+		Cumulative: cumulative,
 		Atomic:     request.Atomic,
 		Results:    make([]model.TransactionPreview, 0, len(request.Transactions)),
 	}
 
-	if !request.SkipQueue {
-		preview.AddNote("items are dispatched concurrently unless skip_queue is set, so each item is projected independently against current balances and real execution order is not guaranteed")
-	}
-	if request.Atomic {
-		preview.AddNote("an atomic batch compensates on failure by voiding or refunding already-applied items rather than rolling back, and that compensation can itself fail")
+	if !cumulative {
+		preview.AddNote("items are dispatched concurrently unless skip_queue or atomic is set, so each item is projected independently against current balances and real execution order is not guaranteed")
 	}
 	if request.RunAsync {
 		preview.AddNote("run_async is ignored in a dry run; the projection is returned immediately")
@@ -66,6 +65,7 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 	// balance touched twice accumulates, and reused in either mode so each
 	// distinct balance is read once rather than once per item.
 	working := newPreviewBalanceSet(l)
+	undo := working.checkpoint()
 
 	// References seen so far in this batch. A reference collision is a flat
 	// fact independent of cumulative vs independent execution — either mode
@@ -94,7 +94,7 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 			preview.Results = append(preview.Results, *itemPreview)
 			break
 		}
-		itemPreview, err = l.previewBulkItem(ctx, item, working, request.SkipQueue)
+		itemPreview, err = l.previewBulkItem(ctx, item, working, cumulative)
 		if err != nil {
 			span.RecordError(err)
 			return nil, err
@@ -104,14 +104,17 @@ func (l *Blnk) PreviewBulkTransactions(ctx context.Context, request *model.BulkT
 			preview.WouldApply = false
 		}
 		preview.Results = append(preview.Results, *itemPreview)
-		if request.SkipQueue && !itemPreview.WouldApply {
-			// processBulkTransactions stops dispatching synchronous items at
-			// the first failure. Later items have no balance effect to project.
+		if cumulative && !itemPreview.WouldApply {
+			// Later items are never attempted, and an atomic batch posts
+			// nothing at all.
+			if request.Atomic {
+				undo()
+			}
 			break
 		}
 	}
 
-	if request.SkipQueue {
+	if cumulative {
 		preview.Balances = working.projections()
 	}
 
@@ -179,6 +182,9 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 	}
 
 	normalizePreviewStatus(item)
+	if err := item.ValidateAmountPrecision(); err != nil {
+		return nil, err
+	}
 	item.PreciseAmount = model.ApplyPrecision(item)
 
 	// An item may itself be a split, so the two-level shape (batch, item, legs)
@@ -201,6 +207,7 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 	// how a failure is handled below.
 	isSplit := len(item.Sources) > 0 || len(item.Destinations) > 0
 
+	undo := working.checkpoint()
 	for _, leg := range legs {
 		normalizePreviewStatus(leg)
 		leg.PreciseAmount = model.ApplyPrecision(leg)
@@ -209,21 +216,21 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 		if err != nil {
 			return nil, err
 		}
-		if isSplit && item.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
+		// As in a posting, a leg that rounds down to zero is skipped when it is
+		// applied directly, and refused when it is queued.
+		if isSplit && item.SkipQueue && item.PreciseAmount.Sign() > 0 && leg.PreciseAmount.Sign() == 0 {
 			continue
 		}
 
 		failed := false
-		if err := sameBalanceErr(source, destination); err != nil {
+		err = ErrZeroAmount
+		if item.SkipQueue || !isZeroPreciseAmount(leg) {
+			err = l.moveBetweenBalances(ctx, leg, source.balance, destination.balance)
+		}
+		if err != nil {
 			preview.WouldApply = false
 			if preview.Rejection == nil {
 				preview.Rejection = previewRejection(err)
-			}
-			failed = true
-		} else if applyErr := l.processBalances(ctx, leg, source.balance, destination.balance); applyErr != nil {
-			preview.WouldApply = false
-			if preview.Rejection == nil {
-				preview.Rejection = previewRejection(applyErr)
 			}
 			failed = true
 		}
@@ -246,10 +253,10 @@ func (l *Blnk) previewBulkItem(ctx context.Context, item *model.Transaction, wor
 			})
 		}
 
-		// A cumulative batch records its items synchronously and stops at the
-		// first one that fails, and a split item's legs are recorded the same
-		// way within it, so the legs after a failure are never attempted.
+		// The legs of an item post together or not at all.
 		if failed {
+			undo()
+			preview.Legs = nil
 			break
 		}
 	}

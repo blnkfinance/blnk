@@ -63,6 +63,7 @@ const (
 	ErrTxnInvalidAmount       ErrorCode = "TXN_INVALID_AMOUNT"
 	ErrTxnCurrencyMismatch    ErrorCode = "TXN_CURRENCY_MISMATCH"
 	ErrTxnPrecisionNotInteger ErrorCode = "TXN_PRECISION_NOT_INTEGER"
+	ErrTxnPrecisionMismatch   ErrorCode = "TXN_PRECISION_MISMATCH"
 	ErrTxnInvalidDistribution ErrorCode = "TXN_INVALID_DISTRIBUTION"
 	ErrTxnDuplicateReference  ErrorCode = "TXN_DUPLICATE_REFERENCE"
 	// ErrTxnIdempotencyConflict means the reference is already recorded for a
@@ -182,6 +183,7 @@ var statusByCode = map[ErrorCode]int{
 	ErrTxnInvalidAmount:        http.StatusBadRequest,
 	ErrTxnCurrencyMismatch:     http.StatusBadRequest,
 	ErrTxnPrecisionNotInteger:  http.StatusBadRequest,
+	ErrTxnPrecisionMismatch:    http.StatusBadRequest,
 	ErrTxnInvalidDistribution:  http.StatusBadRequest,
 	ErrTxnDuplicateReference:   http.StatusConflict,
 	ErrTxnIdempotencyConflict:  http.StatusConflict,

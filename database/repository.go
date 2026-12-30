@@ -42,12 +42,8 @@ type IDataSource interface {
 
 // transaction defines methods for handling transactions.
 type transaction interface {
-	RecordTransaction(cxt context.Context, txn *model.Transaction) (*model.Transaction, error)                                                                                                     // Records a new transaction
-	RecordTransactionWithBalances(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance) (*model.Transaction, error)                                       // Records a transaction with balance updates atomically
-	RecordTransactionWithBalancesAndOutbox(ctx context.Context, txn *model.Transaction, sourceBalance, destinationBalance *model.Balance, outbox *model.LineageOutbox) (*model.Transaction, error) // Records a transaction with balance updates and optional lineage outbox atomically
-	RecordTransactionsWithBalancesAndOutboxes(ctx context.Context, txns []*model.Transaction, sourceBalance, destinationBalance *model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error)
-	RecordTransactionsWithBalanceSetAndOutboxes(ctx context.Context, txns []*model.Transaction, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error)
-	RecordTransactionsWithNewBalances(ctx context.Context, txns []*model.Transaction, newBalances, balances []*model.Balance, outboxes []*model.LineageOutbox) ([]*model.Transaction, error)
+	RecordTransaction(cxt context.Context, txn *model.Transaction) (*model.Transaction, error)                                                      // Records a new transaction
+	RecordPosting(ctx context.Context, txns []*model.Transaction, created, balances []*model.Balance, outboxes []*model.LineageOutbox) error        // Records transactions with their balance changes, new balances and lineage work, or nothing
 	GetTransaction(cxt context.Context, id string) (*model.Transaction, error)                                                                      // Retrieves a transaction by ID
 	IsParentTransactionVoid(cxt context.Context, parentID string) (bool, error)                                                                     // Checks if a parent transaction is void
 	GetTransactionByRef(cxt context.Context, reference string) (model.Transaction, error)                                                           // Retrieves a transaction by reference
@@ -72,7 +68,7 @@ type transaction interface {
 	GetTransactionsByShadowFor(ctx context.Context, parentTransactionID string) ([]model.Transaction, error)                                        // Retrieves shadow transactions by parent transaction ID
 	GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, after *model.Transaction, batchSize int) ([]*model.Transaction, error) // Retrieves stuck QUEUED and overdue SCHEDULED transactions with no child, and open holds past a timer
 	BatchHasRejectedTransaction(ctx context.Context, batchID string) (bool, error)                                                                  // Reads durable atomic batch failure state without cache
-	GetPendingAtomicBatchTransaction(ctx context.Context, batchID string) (*model.Transaction, error)                                               // Reads an unprocessed queued original without cached parent pages
+	GetPendingAtomicBatchTransactions(ctx context.Context, batchID string) ([]*model.Transaction, error)                                            // Lists the originals of an atomic batch that are still waiting, in the order sent
 	QueuedTransactionHasChild(ctx context.Context, transactionID string) (bool, error)
 	GetAppliedQueuedParents(ctx context.Context, parentIDs []string) (map[string]struct{}, error)
 	GetQueuedCoalescingState(ctx context.Context, parentID, source, destination, currency string, createdAtOrAfter time.Time) (applied bool, hasCandidates bool, err error)
@@ -103,7 +99,6 @@ type balance interface {
 	CreateBalance(balance model.Balance) (model.Balance, error)                                                            // Creates a new balance
 	GetBalanceByID(id string, include []string, withQueued bool) (*model.Balance, error)                                   // Retrieves a balance by ID with additional data and queued status
 	GetBalanceByIDLite(id string) (*model.Balance, error)                                                                  // Retrieves a balance by ID with minimal data
-	GetBalancePairLite(ctx context.Context, sourceID, destinationID string) (*model.Balance, *model.Balance, error)        // Retrieves a transaction's source and destination balances in one query
 	GetBalancesByIDsLite(ctx context.Context, ids []string) (map[string]*model.Balance, error)                             // Retrieves multiple balances by IDs with minimal data (batch query)
 	GetAllBalances(limit, offset int) ([]model.Balance, error)                                                             // Retrieves all balances (legacy)
 	UpdateBalance(balance *model.Balance) error                                                                            // Updates a balance

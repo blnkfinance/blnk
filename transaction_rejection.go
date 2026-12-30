@@ -40,7 +40,8 @@ func IsBusinessRejection(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, errInvalidQueuedCommit) {
+	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) ||
+		errors.Is(err, model.ErrPrecisionMismatch) || errors.Is(err, model.ErrInexactAmount) || errors.Is(err, errInvalidQueuedCommit) {
 		return true
 	}
 	var apiErr apierror.APIError
@@ -68,32 +69,27 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 		}
 		batchID = parentTransactionID
 
-		// The batch is marked before anything is recorded: if the mark is not
-		// saved, the item is left for the worker to retry.
-		if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-
-		// An item recorded before (rejected by an attempt whose rollback did
-		// not finish, or applied before its batch failed) is not recorded
-		// again: this attempt only finishes the rollback.
+		// An item that is already applied is only undone when its batch has
+		// failed. Otherwise the batch landed, and the attempt that applied it
+		// was cut short (a lost reply, a crash) before it could say so.
 		recorded, err := l.datasource.TransactionExistsByRef(ctx, transaction.Reference)
 		if err != nil {
 			span.RecordError(err)
 			return nil, err
 		}
 		if recorded {
-			if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
-				span.RecordError(err)
-				return nil, err
-			}
-			existing, err := l.datasource.GetTransactionByRef(ctx, transaction.Reference)
+			existing, err := l.finishRecordedAtomicItem(ctx, transaction, batchID)
 			if err != nil {
 				span.RecordError(err)
-				return nil, err
 			}
-			return &existing, nil
+			return existing, err
+		}
+
+		// The batch is marked before anything is recorded: if the mark is not
+		// saved, the item is left for the worker to retry.
+		if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
+			span.RecordError(err)
+			return nil, err
 		}
 	}
 
@@ -152,6 +148,27 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 		}
 	}
 	return transaction, nil
+}
+
+// finishRecordedAtomicItem handles the rejection of an item of a queued atomic
+// batch that is recorded already: rejected by an attempt whose rollback did not
+// finish, applied before its batch failed, or applied with the whole batch. It
+// finishes the rollback of a failed batch, and leaves any other batch alone.
+func (l *Blnk) finishRecordedAtomicItem(ctx context.Context, item *model.Transaction, batchID string) (*model.Transaction, error) {
+	failed, err := l.queuedAtomicBatchFailed(ctx, batchID)
+	if err != nil {
+		return nil, err
+	}
+	if failed {
+		if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, item.Inflight); err != nil {
+			return nil, err
+		}
+	}
+	existing, err := l.datasource.GetTransactionByRef(ctx, item.Reference)
+	if err != nil {
+		return nil, err
+	}
+	return &existing, nil
 }
 
 // categorizeRejectionReason maps a free-text rejection reason to a bounded set of metric labels

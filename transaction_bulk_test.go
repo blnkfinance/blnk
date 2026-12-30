@@ -89,47 +89,45 @@ func TestCreateBulkTransactions_ScheduledAtomicItemKeepsItsOwnTask(t *testing.T)
 	assert.Equal(t, later.Reference+"_q", txn.Reference)
 }
 
-// When an item of a queued atomic bulk request cannot be queued, the items
-// saved before it are enqueued only after the batch is marked failed, so the
-// worker rejects them instead of applying them first.
-func TestCreateBulkTransactions_FailedAtomicRequestMarksBatchBeforeEnqueue(t *testing.T) {
+// When an item of a queued atomic bulk request cannot be queued, none of the
+// items is saved, so neither a worker nor queue recovery has anything to apply.
+func TestCreateBulkTransactions_RefusedQueuedAtomicRequestSavesNothing(t *testing.T) {
 	b, ds := newCoreTestBlnk(t)
 	ctx := context.Background()
-	cfg := b.Config()
-	cfg.Queue.TransactionQueue = "transaction_queue_bulk_" + strings.ToLower(gofakeit.LetterN(8))
-	queue := cfg.Queue.TransactionQueue + "_1"
-	inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: cfg.Redis.Dns})
-	t.Cleanup(func() {
-		_ = inspector.DeleteQueue(queue, true)
-		_ = inspector.Close()
-	})
-
 	src, dst := newBalancePair(t, ds)
-	used := &model.Transaction{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 1, Precision: 100, Currency: "USD", AllowOverdraft: true, SkipQueue: true}
+	item := func(amount float64) *model.Transaction {
+		return &model.Transaction{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: amount, Precision: 100, Currency: "USD", AllowOverdraft: true}
+	}
+	used := item(1)
+	used.SkipQueue = true
 	_, err := b.QueueTransaction(ctx, used)
 	require.NoError(t, err)
 
-	first := &model.Transaction{Reference: "ref_" + gofakeit.UUID(), Source: src.BalanceID, Destination: dst.BalanceID, Amount: 10, Precision: 100, Currency: "USD", AllowOverdraft: true}
-	second := &model.Transaction{Reference: used.Reference, Source: src.BalanceID, Destination: dst.BalanceID, Amount: 20, Precision: 100, Currency: "USD", AllowOverdraft: true}
-	result, err := b.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{Atomic: true, Transactions: []*model.Transaction{first, second}})
-	require.Error(t, err, "the second item reuses a reference")
-	require.NotNil(t, result)
-
-	task, err := inspector.GetTaskInfo(queue, result.BatchID)
-	require.NoError(t, err, "the item saved before the failure is enqueued for the worker to reject")
-	var batch QueuedAtomicBatch
-	require.NoError(t, json.Unmarshal(task.Payload, &batch))
-	require.Len(t, batch.Transactions, 1)
-	assert.Equal(t, first.Reference+"_q", batch.Transactions[0].Reference)
-
-	require.NoError(t, b.WithQueuedAtomicBatch(ctx, batch.Transactions[0], func(batchFailed bool) error {
-		assert.True(t, batchFailed, "the worker sees the batch failed, so it rejects the item")
-		return nil
-	}))
-	outcome, err := ds.GetTransactionByRef(ctx, first.Reference+"_q")
-	require.NoError(t, err)
-	assert.Equal(t, StatusRejected, outcome.Status, "the item saved before the failure is rejected, not applied")
-	balance, err := ds.GetBalanceByIDLite(dst.BalanceID)
-	require.NoError(t, err)
-	assert.Equal(t, "100", balance.Balance.String(), "only the earlier transaction reached the balance")
+	reused := item(20)
+	reused.Reference = used.Reference
+	repeated := item(20)
+	split := item(0)
+	split.Destination, split.Amount = "", 20
+	split.Destinations = []model.Distribution{{Identifier: dst.BalanceID, Distribution: "50%"}, {Identifier: "bln_missing", Distribution: "50%"}}
+	for name, last := range map[string]*model.Transaction{"zero amount": item(0), "reused reference": reused, "repeated reference": repeated, "missing balance": split} {
+		t.Run(name, func(t *testing.T) {
+			first := item(10)
+			if last == repeated {
+				repeated.Reference = first.Reference
+			}
+			result, err := b.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{Atomic: true, Transactions: []*model.Transaction{first, last}})
+			require.Error(t, err)
+			if result != nil { // A missing balance is refused before the batch starts.
+				require.Equal(t, "failed", result.Status)
+				require.Contains(t, result.Error, "transactions[1]")
+				pending, err := ds.GetPendingAtomicBatchTransactions(ctx, result.BatchID)
+				require.NoError(t, err)
+				require.Empty(t, pending)
+			}
+			exists, err := ds.TransactionExistsByRef(ctx, first.Reference)
+			require.NoError(t, err)
+			require.False(t, exists, "the first item's reference stays free for a corrected request")
+		})
+	}
+	requireBalance(t, ds, dst.BalanceID, "100")
 }

@@ -344,7 +344,9 @@ func (t *RecordTransaction) ValidateRecordTransaction() error {
 
 			return nil
 		}), validation.By(validateAmountNotNegative(t))),
-		validation.Field(&t.Precision, validation.By(validatePrecisionIsInteger), validation.By(validatePrecisionNotNegative)),
+		validation.Field(&t.Precision, validation.By(validatePrecisionIsInteger), validation.By(validatePrecisionNotNegative), validation.By(func(interface{}) error {
+			return model.CheckAmountPrecision(t.Amount, t.Precision)
+		})),
 		validation.Field(&t.Currency, validation.Required),
 		validation.Field(&t.Reference, validation.Required),
 		validation.Field(&t.Description, validation.Required),

@@ -76,7 +76,7 @@ func TestQueuedCommitDoesNotSettleShadowsBeforeExecution(t *testing.T) {
 			}
 			ds.AssertNotCalled(t, "GetBalanceByIDLite", mock.Anything)
 			ds.AssertNotCalled(t, "GetOutboxByTransactionID", mock.Anything, mock.Anything)
-			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			assert.False(t, mr.Exists("inflight-commit:hold"), "settlement lock must be released on queue failure too")
 			ds.AssertExpectations(t)
 		})
@@ -115,7 +115,7 @@ func TestInflightSettlementReadFailuresPreserveCause(t *testing.T) {
 				assert.Equal(t, StatusInflight, hold.Status)
 				assert.False(t, mr.Exists("inflight-commit:hold"))
 				ds.AssertNotCalled(t, "GetBalanceByIDLite", mock.Anything)
-				ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 				ds.AssertExpectations(t)
 			})
 		}
@@ -194,7 +194,7 @@ func TestQueuedCommitReplayRepairsShadowOutboxWithoutPosting(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, child.TransactionID, result.TransactionID)
 	}
-	ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
 }
 
@@ -224,7 +224,7 @@ func TestRefundWorkersPropagateReadFailuresWithoutPosting(t *testing.T) {
 			assert.Nil(t, result.Txn)
 			assert.False(t, mr.Exists("refund:original"))
 			ds.AssertNotCalled(t, "IsTransactionRefunded", mock.Anything, mock.Anything)
-			ds.AssertNotCalled(t, "RecordTransactionWithBalancesAndOutbox", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			ds.AssertExpectations(t)
 		})
 	}

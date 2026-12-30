@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/blnkfinance/blnk/config"
 	dbmocks "github.com/blnkfinance/blnk/database/mocks"
 	"github.com/blnkfinance/blnk/model"
 	"github.com/stretchr/testify/assert"
@@ -55,7 +54,7 @@ func TestCheckTransactionCurrency(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkTransactionCurrency(&model.Transaction{Status: tt.status, Currency: tt.currency}, tt.src, tt.dest)
+			err := checkTransactionUnits(&model.Transaction{Status: tt.status, Currency: tt.currency}, tt.src, tt.dest)
 			if tt.wantErr {
 				assert.ErrorIs(t, err, model.ErrCurrencyMismatch)
 			} else {
@@ -90,19 +89,6 @@ func TestApplyTransactionToBalancesRejectsCurrencyMismatch(t *testing.T) {
 	})
 }
 
-func TestGetSourceAndDestinationRejectsCurrencyMismatch(t *testing.T) {
-	ds := new(dbmocks.MockDataSource)
-	l := &Blnk{datasource: ds, config: &config.Configuration{}}
-
-	ds.On("GetBalanceByIDLite", "bln_src").Return(currencyTestBalance("bln_src", "USD"), nil)
-	ds.On("GetBalanceByIDLite", "bln_dst").Return(currencyTestBalance("bln_dst", "NGN"), nil)
-
-	_, _, err := l.getSourceAndDestination(context.Background(), &model.Transaction{
-		Source: "bln_src", Destination: "bln_dst", Currency: "USD", Status: StatusQueued,
-	})
-	require.ErrorIs(t, err, model.ErrCurrencyMismatch)
-}
-
 func TestValidateTransactionCurrencies(t *testing.T) {
 	newBlnk := func() (*Blnk, *dbmocks.MockDataSource) {
 		ds := new(dbmocks.MockDataSource)
@@ -116,39 +102,43 @@ func TestValidateTransactionCurrencies(t *testing.T) {
 
 	t.Run("matching balances pass", func(t *testing.T) {
 		l, _ := newBlnk()
-		assert.NoError(t, l.validateTransactionCurrencies(ctx, &model.Transaction{Source: "bln_usd_a", Destination: "bln_usd_b", Currency: "USD"}))
+		assert.NoError(t, l.validateTransactionUnits(ctx, &model.Transaction{Source: "bln_usd_a", Destination: "bln_usd_b", Currency: "USD"}))
 	})
 
 	t.Run("source mismatch", func(t *testing.T) {
 		l, _ := newBlnk()
-		err := l.validateTransactionCurrencies(ctx, &model.Transaction{Source: "bln_ngn", Destination: "bln_usd_b", Currency: "USD"})
+		err := l.validateTransactionUnits(ctx, &model.Transaction{Source: "bln_ngn", Destination: "bln_usd_b", Currency: "USD"})
 		require.ErrorIs(t, err, model.ErrCurrencyMismatch)
 		assert.Contains(t, err.Error(), "source balance bln_ngn")
 	})
 
 	t.Run("destination mismatch", func(t *testing.T) {
 		l, _ := newBlnk()
-		err := l.validateTransactionCurrencies(ctx, &model.Transaction{Source: "bln_usd_a", Destination: "bln_ngn", Currency: "USD"})
+		err := l.validateTransactionUnits(ctx, &model.Transaction{Source: "bln_usd_a", Destination: "bln_ngn", Currency: "USD"})
 		require.ErrorIs(t, err, model.ErrCurrencyMismatch)
 		assert.Contains(t, err.Error(), "destination balance bln_ngn")
 	})
 
-	t.Run("indicators are never looked up", func(t *testing.T) {
+	t.Run("an indicator is checked for precision and a missing one matches", func(t *testing.T) {
 		l, ds := newBlnk()
-		err := l.validateTransactionCurrencies(ctx, &model.Transaction{Source: "@World", Destination: "@Fees", Currency: "NGN"})
-		require.NoError(t, err)
-		ds.AssertNotCalled(t, "GetBalanceByIDLite", "@World")
-		ds.AssertNotCalled(t, "GetBalanceByIDLite", "@Fees")
+		world := currencyTestBalance("bln_world", "NGN")
+		world.Precision = 100
+		ds.On("GetBalanceByIndicator", "@World", "NGN").Return(world, nil)
+		ds.On("GetBalanceByIndicator", "@Fees", "NGN").Return((*model.Balance)(nil), errors.New("not found"))
+		txn := &model.Transaction{Source: "@World", Destination: "@Fees", Currency: "NGN", Precision: 100}
+		require.NoError(t, l.validateTransactionUnits(ctx, txn))
+		txn.Precision = 1000
+		require.ErrorIs(t, l.validateTransactionUnits(ctx, txn), model.ErrPrecisionMismatch)
 	})
 
 	t.Run("an unreadable balance is left to the normal path", func(t *testing.T) {
 		l, _ := newBlnk()
-		assert.NoError(t, l.validateTransactionCurrencies(ctx, &model.Transaction{Source: "bln_missing", Destination: "bln_usd_b", Currency: "USD"}))
+		assert.NoError(t, l.validateTransactionUnits(ctx, &model.Transaction{Source: "bln_missing", Destination: "bln_usd_b", Currency: "USD"}))
 	})
 
 	t.Run("every destination of a split is checked", func(t *testing.T) {
 		l, _ := newBlnk()
-		err := l.validateTransactionCurrencies(ctx, &model.Transaction{
+		err := l.validateTransactionUnits(ctx, &model.Transaction{
 			Source: "bln_usd_a", Currency: "USD",
 			Destinations: []model.Distribution{{Identifier: "bln_usd_b"}, {Identifier: "bln_ngn"}},
 		})
@@ -157,7 +147,7 @@ func TestValidateTransactionCurrencies(t *testing.T) {
 
 	t.Run("every source of a split is checked", func(t *testing.T) {
 		l, _ := newBlnk()
-		err := l.validateTransactionCurrencies(ctx, &model.Transaction{
+		err := l.validateTransactionUnits(ctx, &model.Transaction{
 			Destination: "bln_usd_b", Currency: "USD",
 			Sources: []model.Distribution{{Identifier: "bln_usd_a"}, {Identifier: "bln_ngn"}},
 		})
@@ -166,7 +156,7 @@ func TestValidateTransactionCurrencies(t *testing.T) {
 
 	t.Run("a batch names the failing item and reads each balance once", func(t *testing.T) {
 		l, ds := newBlnk()
-		err := l.validateTransactionCurrencies(ctx,
+		err := l.validateTransactionUnits(ctx,
 			&model.Transaction{Source: "bln_usd_a", Destination: "bln_usd_b", Currency: "USD"},
 			&model.Transaction{Source: "bln_usd_a", Destination: "bln_usd_b", Currency: "USD"},
 			&model.Transaction{Source: "bln_usd_a", Destination: "bln_ngn", Currency: "USD"},

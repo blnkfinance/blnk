@@ -138,7 +138,7 @@ func TestChain_BatchedLinkWritesMatchPerRowWrites(t *testing.T) {
 	}
 	// Rows written by a coalesced batch, which go in through COPY.
 	copies := queueOverlapTransactions(t, b, src.BalanceID, dst.BalanceID, 40)
-	require.NoError(t, b.persistQueuedTransactionBatch(context.Background(), copies))
+	require.NoError(t, b.persistQueuedTransactionBatch(context.Background(), copies, nil))
 
 	cutoff := time.Now().Add(time.Hour)
 	const batchSize = 97 // several batches, the last one partial
@@ -175,7 +175,7 @@ func TestChain_BatchedLinkWritesMatchPerRowWrites(t *testing.T) {
 	require.True(t, res.Verified, fmt.Sprintf("%+v", res))
 }
 
-func TestRecordTransactionsWithBalancesAndOutboxes_DuplicateReferenceFailsTheBatch(t *testing.T) {
+func TestRecordPosting_DuplicateReferenceFailsTheBatch(t *testing.T) {
 	_, ds := newScratchChainBlnk(t, config.HashChainConfig{Enabled: true})
 	ctx := context.Background()
 	src, dst := newBalancePair(t, ds)
@@ -201,8 +201,7 @@ func TestRecordTransactionsWithBalancesAndOutboxes_DuplicateReferenceFailsTheBat
 		require.NoError(t, err)
 		destination, err := ds.GetBalanceByIDLite(dst.BalanceID)
 		require.NoError(t, err)
-		_, err = ds.RecordTransactionsWithBalancesAndOutboxes(ctx, txns, source, destination, nil)
-		return err
+		return ds.RecordPosting(ctx, txns, nil, []*model.Balance{source, destination}, nil)
 	}
 	count := func() int64 { return countRows(t, ds, `SELECT count(*) FROM blnk.transactions`) }
 	before := count()

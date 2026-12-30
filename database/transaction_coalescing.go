@@ -171,7 +171,7 @@ func (d Datasource) GetQueuedTransactionsForCoalescing(ctx context.Context, sour
 		span.RecordError(err)
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve queued transactions for coalescing", err)
 	}
-	transactions, err := scanQueuedTransactionsForCoalescing(rows)
+	transactions, err := scanQueuedTransactions(rows)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -210,7 +210,7 @@ func (d Datasource) GetQueuedTransactionsForSourceCoalescing(ctx context.Context
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve source-scoped queued transactions for coalescing", err)
 	}
 
-	transactions, err := scanQueuedTransactionsForCoalescing(rows)
+	transactions, err := scanQueuedTransactions(rows)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -248,7 +248,7 @@ func (d Datasource) GetQueuedTransactionsForDestinationCoalescing(ctx context.Co
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve destination-scoped queued transactions for coalescing", err)
 	}
 
-	transactions, err := scanQueuedTransactionsForCoalescing(rows)
+	transactions, err := scanQueuedTransactions(rows)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -262,7 +262,7 @@ func (d Datasource) GetQueuedTransactionsForDestinationCoalescing(ctx context.Co
 	return transactions, nil
 }
 
-func scanQueuedTransactionsForCoalescing(rows *sql.Rows) ([]*model.Transaction, error) {
+func scanQueuedTransactions(rows *sql.Rows) ([]*model.Transaction, error) {
 	defer func() {
 		if err := rows.Close(); err != nil {
 			logrus.Errorf("Error closing rows: %v", err)
@@ -283,7 +283,7 @@ func scanQueuedTransactionsForCoalescing(rows *sql.Rows) ([]*model.Transaction, 
 			&txn.CreatedAt, &metaDataJSON, &scheduledFor, &txn.Hash, &txn.EffectiveDate,
 			&txn.InflightExpiryDate, &txn.InflightCommitDate,
 		); err != nil {
-			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan queued transaction for coalescing", err)
+			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan queued transaction", err)
 		}
 		txn.ParentTransaction = nullableString(parentTransaction)
 		txn.ScheduledFor = nullableTime(scheduledFor)
@@ -303,7 +303,7 @@ func scanQueuedTransactionsForCoalescing(rows *sql.Rows) ([]*model.Transaction, 
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating queued transactions for coalescing", err)
+		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating queued transactions", err)
 	}
 
 	return transactions, nil

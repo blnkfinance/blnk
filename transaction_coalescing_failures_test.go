@@ -30,42 +30,42 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 			balanceIDs := []string{leader.Source, leader.Destination}
 			balances := map[string]*model.Balance{source.BalanceID: source, destination.BalanceID: destination}
 
+			applied, recheck := map[string]struct{}{}, error(nil)
 			if stage == "leader recheck" {
-				ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(nil, failure).Once()
-			} else {
-				ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
-				switch stage {
-				case "balance lookup":
-					ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(nil, failure).Once()
-				case "missing balance":
-					delete(balances, destination.BalanceID)
-					ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(balances, nil).Once()
-				case "queued balance lookup":
-					b.config.Transaction.EnableQueuedChecks = true
-					ds.On("GetBalanceByID", leader.Source, []string(nil), true).Return(source, nil).Once()
-					ds.On("GetBalanceByID", leader.Destination, []string(nil), true).Return((*model.Balance)(nil), failure).Once()
-				default:
-					ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(balances, nil).Once()
-					if stage == "pre-hook listing" {
-						hooks.list = func(kind blnkhooks.HookType) error {
-							assert.Equal(t, blnkhooks.PreTransaction, kind)
-							return failure
-						}
-					} else {
-						if stage == "duplicate reference" {
-							sibling.Reference = leader.Reference
-						}
-						references := []string{leader.Reference, sibling.Reference}
-						if stage == "duplicate reference" {
-							references = references[:1]
-						}
-						if stage == "reference prefetch" {
-							ds.On("GetExistingTransactionReferences", mock.Anything, references).Return(nil, failure).Once()
-						} else {
-							ds.On("GetExistingTransactionReferences", mock.Anything, references).Return(map[string]struct{}{}, nil).Once()
-						}
-					}
+				applied, recheck = nil, failure
+			}
+			ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(applied, recheck).Once()
+			if stage == "pre-hook listing" {
+				hooks.list = func(kind blnkhooks.HookType) error {
+					assert.Equal(t, blnkhooks.PreTransaction, kind)
+					return failure
 				}
+			}
+			references := []string{leader.Reference, sibling.Reference}
+			if stage == "duplicate reference" {
+				sibling.Reference = leader.Reference
+				references = references[:1]
+			}
+			// Hooks and references come before the balances are read.
+			switch stage {
+			case "leader recheck", "pre-hook listing":
+			case "reference prefetch":
+				ds.On("GetExistingTransactionReferences", mock.Anything, references).Return(nil, failure).Once()
+			default:
+				ds.On("GetExistingTransactionReferences", mock.Anything, references).Return(map[string]struct{}{}, nil).Once()
+			}
+			switch stage {
+			case "balance lookup":
+				ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(nil, failure).Once()
+			case "missing balance":
+				delete(balances, destination.BalanceID)
+				ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(balances, nil).Once()
+			case "queued balance lookup":
+				b.config.Transaction.EnableQueuedChecks = true
+				ds.On("GetBalanceByID", leader.Destination, []string{}, true).Return((*model.Balance)(nil), failure).Once()
+				ds.On("GetBalanceByID", leader.Source, []string{}, true).Return(source, nil).Maybe()
+			case "second insufficient funds", "optimistic write":
+				ds.On("GetBalancesByIDsLite", mock.Anything, balanceIDs).Return(balances, nil).Once()
 			}
 
 			switch stage {
@@ -92,7 +92,7 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 					return ctx.Err()
 				}
 			case "optimistic write":
-				ds.On("RecordTransactionsWithBalanceSetAndOutboxes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				ds.On("RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 					Run(func(args mock.Arguments) {
 						posted := args.Get(1).([]*model.Transaction)
 						require.Len(t, posted, 2)
@@ -100,14 +100,14 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 						assert.Equal(t, StatusApplied, posted[1].Status)
 						assert.Equal(t, "50", source.Balance.String())
 						assert.Equal(t, "50", destination.Balance.String())
-					}).Return(nil, failure).Once()
+					}).Return(failure).Once()
 			}
 
-			err := b.persistQueuedTransactionBatch(ctx, batch)
+			err := b.persistQueuedTransactionBatch(ctx, batch, nil)
 			require.Error(t, err)
 			switch stage {
 			case "missing balance":
-				assert.ErrorContains(t, err, "failed to load balance")
+				assert.ErrorContains(t, err, "not found")
 			case "duplicate reference", "hook changes reference":
 				assert.ErrorContains(t, err, "already been used")
 			case "second insufficient funds":
@@ -120,7 +120,7 @@ func TestCoalescedFailureNeverPersistsPartialBatch(t *testing.T) {
 			assert.Zero(t, hooks.postCalls, "no batch item may dispatch post-commit work after a failed batch")
 			assert.Empty(t, server.Keys(), "every failure must release the complete balance-set lock")
 			if stage != "optimistic write" {
-				ds.AssertNotCalled(t, "RecordTransactionsWithBalanceSetAndOutboxes", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				ds.AssertNotCalled(t, "RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			}
 		})
 	}
@@ -134,8 +134,8 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 	source.QueuedDebitBalance, destination.QueuedCreditBalance = big.NewInt(50), big.NewInt(50)
 	ds.On("GetAppliedQueuedParents", mock.Anything, []string{leader.ParentTransaction, sibling.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
 	ds.On("QueuedTransactionHasChild", mock.Anything, leader.ParentTransaction).Return(false, nil).Once()
-	ds.On("GetBalanceByID", source.BalanceID, []string(nil), true).Return(source, nil).Once()
-	ds.On("GetBalanceByID", destination.BalanceID, []string(nil), true).Return(destination, nil).Once()
+	ds.On("GetBalanceByID", source.BalanceID, []string{}, true).Return(source, nil).Once()
+	ds.On("GetBalanceByID", destination.BalanceID, []string{}, true).Return(destination, nil).Once()
 	ds.On("GetExistingTransactionReferences", mock.Anything, []string{leader.Reference, sibling.Reference}).Return(map[string]struct{}{}, nil).Once()
 	ds.On("GetTransaction", mock.Anything, leader.ParentTransaction).Return(postingTxn(leader.ParentTransaction, 30), nil).Once()
 	failure := errors.New("second reservation unavailable")
@@ -143,7 +143,7 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 		assert.Equal(t, "70", source.Balance.String(), "the first leg was already prepared in memory")
 		assert.Equal(t, "20", source.QueuedDebitBalance.String())
 	}).Return(nil, failure).Once()
-	err := b.persistQueuedTransactionBatch(context.Background(), []*model.Transaction{leader, sibling})
+	err := b.persistQueuedTransactionBatch(context.Background(), []*model.Transaction{leader, sibling}, nil)
 	require.ErrorIs(t, err, failure)
 	assert.Zero(t, hooks.postCalls)
 	assert.Empty(t, server.Keys())
@@ -152,13 +152,14 @@ func TestCoalescedReservationFailureCannotPersistEarlierLeg(t *testing.T) {
 }
 
 func TestCoalescedCreditCanFundLaterDebitWithOneAtomicWrite(t *testing.T) {
-	b, ds, server, _ := newPostingFailureBlnk(t)
+	b, ds, server, hooks := newPostingFailureBlnk(t)
 	ctx := context.Background()
+	failure := errors.New("the write is inspected, not committed")
 	first, second := postingTxn("first", 70), postingTxn("second", 70)
 	first.Destination, second.Source = "middle", "middle"
 	first.Source, second.Destination = "source", "destination"
 	batch := []*model.Transaction{first, second}
-	ids := collectQueuedCoalescingBalanceIDs(batch)
+	ids := existingBalanceIDs(batch, nil)
 	balances := map[string]*model.Balance{
 		"source": postingBalance("source", 100), "middle": postingBalance("middle", 0), "destination": postingBalance("destination", 0),
 	}
@@ -166,7 +167,7 @@ func TestCoalescedCreditCanFundLaterDebitWithOneAtomicWrite(t *testing.T) {
 	ds.On("GetAppliedQueuedParents", mock.Anything, []string{first.ParentTransaction, second.ParentTransaction}).Return(map[string]struct{}{}, nil).Once()
 	ds.On("GetBalancesByIDsLite", mock.Anything, ids).Return(balances, nil).Once()
 	ds.On("GetExistingTransactionReferences", mock.Anything, []string{first.Reference, second.Reference}).Return(map[string]struct{}{}, nil).Once()
-	ds.On("RecordTransactionsWithBalanceSetAndOutboxes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	ds.On("RecordPosting", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			posted := args.Get(1).([]*model.Transaction)
 			require.Len(t, posted, 2)
@@ -178,18 +179,13 @@ func TestCoalescedCreditCanFundLaterDebitWithOneAtomicWrite(t *testing.T) {
 			assert.Equal(t, "70", balances["middle"].CreditBalance.String())
 			assert.Equal(t, "70", balances["destination"].Balance.String())
 			total := new(big.Int)
-			for _, balance := range args.Get(2).([]*model.Balance) {
+			for _, balance := range args.Get(3).([]*model.Balance) {
 				total.Add(total, balance.Balance)
 			}
 			assert.Equal(t, "100", total.String(), "the entire batch conserves the starting balance")
-			assert.Len(t, args.Get(3).([]*model.LineageOutbox), 2, "every debit's lineage is included in the atomic write")
-		}).Return(batch, nil).Once()
-	locker, err := b.acquireBalanceSetLock(ctx, ids)
-	require.NoError(t, err)
-	ctx, span := tracer.Start(ctx, "coalesced atomic conservation test")
-	defer span.End()
-	result, err := b.persistQueuedTransactionBatchLocked(ctx, span, locker, ids, batch)
-	require.NoError(t, err)
-	assert.Len(t, result.postCommitWork, 2)
+			assert.Len(t, args.Get(4).([]*model.LineageOutbox), 2, "every debit's lineage is included in the atomic write")
+		}).Return(failure).Once()
+	require.ErrorIs(t, b.persistQueuedTransactionBatch(ctx, batch, nil), failure)
+	assert.Zero(t, hooks.postCalls)
 	assert.Empty(t, server.Keys())
 }

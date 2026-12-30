@@ -35,6 +35,7 @@ import (
 	"github.com/blnkfinance/blnk"
 	"github.com/blnkfinance/blnk/api/middleware"
 	"github.com/blnkfinance/blnk/config"
+	"github.com/blnkfinance/blnk/database"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
 	"github.com/blnkfinance/blnk/internal/metrics"
 	redis_db "github.com/blnkfinance/blnk/internal/redis-db"
@@ -91,10 +92,9 @@ func keepPending(ctx context.Context, cfg *config.Configuration, transactionID s
 	return fmt.Errorf("%w: %w", errKeepPending, err)
 }
 
-// processQueuedAtomicBatch runs the items of a queued atomic bulk request in
-// the order sent, each the way processTransaction runs a queued item, and
-// stops at the first error, so the task is retried from there. An item that
-// has already landed is not run again.
+// processQueuedAtomicBatch applies the items of a queued atomic bulk request
+// together. When one of them cannot be applied, the task is retried or every
+// item is rejected.
 func (b *blnkInstance) processQueuedAtomicBatch(ctx context.Context, t *asynq.Task) error {
 	ctx, span := otel.Tracer("blnk.transactions.worker").Start(ctx, "Process Queued Atomic Batch From Redis Queue")
 	defer span.End()
@@ -104,24 +104,25 @@ func (b *blnkInstance) processQueuedAtomicBatch(ctx context.Context, t *asynq.Ta
 		logrus.Error(err)
 		return err
 	}
-
-	for _, txn := range batch.Transactions {
-		startTime := time.Now()
-		err := b.blnk.WithQueuedAtomicBatch(ctx, txn, func(batchFailed bool) error {
-			if batchFailed {
-				return handleTransactionRejection(ctx, b, txn, blnk.ErrAtomicBatchFailed)
-			}
-			landed, err := b.blnk.GetDataSource().TransactionExistsByRef(ctx, txn.Reference)
-			if err != nil || landed {
-				return err
-			}
-			return b.recordQueuedTransaction(ctx, span, t, txn, startTime)
-		})
-		if err != nil {
-			return keepPending(ctx, b.cnf, txn.TransactionID, err)
-		}
+	if len(batch.Transactions) == 0 {
+		return nil
 	}
-	return nil
+
+	startTime := time.Now()
+	refused := false
+	err := b.blnk.ProcessQueuedAtomicBatch(ctx, batch.BatchID, batch.Transactions, func(txn *model.Transaction, err error) error {
+		refused = true
+		if errors.Is(err, blnk.ErrAtomicBatchFailed) {
+			return handleTransactionRejection(ctx, b, txn, err)
+		}
+		return b.handleRecordingError(ctx, span, txn, err)
+	})
+	if err == nil && !refused {
+		metrics.QueueProcessingDuration.Record(ctx, time.Since(startTime).Seconds(),
+			otelmetric.WithAttributes(attribute.String("result", "success")),
+		)
+	}
+	return keepPending(ctx, b.cnf, batch.Transactions[0].TransactionID, err)
 }
 
 // recordQueuedTransaction applies a transaction taken from the queue, and
@@ -131,63 +132,7 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 	// single-transaction path itself, so the batch is attempted only once per task.
 	_, err := b.blnk.ProcessQueuedTransaction(ctx, txn, b.cnf.Queue.EnableHotLane && t.Type() == b.cnf.Queue.HotQueueName)
 	if err != nil {
-		// Handle reference already used error
-		if blnk.IsDuplicateReferenceError(err) {
-			span.RecordError(err)
-			return nil
-		}
-
-		if strings.Contains(strings.ToLower(err.Error()), "insufficient funds") {
-			if !b.cnf.Queue.InsufficientFundRetries {
-				return handleTransactionRejection(ctx, b, txn, err)
-			}
-
-			retryCount, _ := asynq.GetRetryCount(ctx)
-			if hasReachedMaxRetryAttempt(b.cnf, retryCount) {
-				logrus.WithFields(logrus.Fields{
-					"transaction_id": txn.TransactionID,
-					"retry_count":    retryCount,
-					"max_retries":    b.cnf.Queue.MaxRetryAttempts,
-				}).Warn("Transaction reached max retry attempts; rejecting with final processing error")
-				return handleTransactionRejection(ctx, b, txn, err)
-			}
-
-			logrus.Infof("Insufficient funds for transaction %s, retry attempt %d/%d",
-				txn.TransactionID, retryCount, b.cnf.Queue.MaxRetryAttempts)
-			metrics.WorkerRetriesTotal.Add(ctx, 1,
-				otelmetric.WithAttributes(attribute.String("reason", "insufficient_funds")),
-			)
-			return err // This will trigger a retry
-		}
-
-		if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) {
-			return handleTransactionRejection(ctx, b, txn, err)
-		}
-
-		if shouldRejectLockContentionImmediately(b.cnf, err) {
-			logrus.WithFields(logrus.Fields{
-				"transaction_id": txn.TransactionID,
-				"error":          err.Error(),
-			}).Warn("Rejecting transaction immediately due to lock contention policy")
-			return handleTransactionRejection(ctx, b, txn, err)
-		}
-
-		retryCount, _ := asynq.GetRetryCount(ctx)
-		if blnk.IsBusinessRejection(err) && hasReachedMaxRetryAttempt(b.cnf, retryCount) {
-			logrus.WithFields(logrus.Fields{
-				"transaction_id": txn.TransactionID,
-				"retry_count":    retryCount,
-				"max_retries":    b.cnf.Queue.MaxRetryAttempts,
-				"error":          err.Error(),
-			}).Warn("Transaction reached max retry attempts; rejecting with final processing error")
-			return handleTransactionRejection(ctx, b, txn, err)
-		}
-
-		logrus.Infof("Transaction %s pushed back for retry due to error: %v", txn.TransactionID, err)
-		metrics.WorkerRetriesTotal.Add(ctx, 1,
-			otelmetric.WithAttributes(attribute.String("reason", "other")),
-		)
-		return err
+		return b.handleRecordingError(ctx, span, txn, err)
 	}
 
 	logrus.Infof("Transaction %s processed successfully", txn.TransactionID)
@@ -195,6 +140,72 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 		otelmetric.WithAttributes(attribute.String("result", "success")),
 	)
 	return nil
+}
+
+// handleRecordingError retries or rejects a queued transaction that could not
+// be applied.
+func (b *blnkInstance) handleRecordingError(ctx context.Context, span oteltrace.Span, txn *model.Transaction, err error) error {
+	// The reference is already used: an earlier attempt recorded it.
+	if blnk.IsDuplicateReferenceError(err) {
+		span.RecordError(err)
+		return nil
+	}
+	// It may be recorded, so it is never rejected: the next attempt finds out.
+	if errors.Is(err, database.ErrPostingOutcomeUnknown) {
+		return err
+	}
+
+	if strings.Contains(strings.ToLower(err.Error()), "insufficient funds") {
+		if !b.cnf.Queue.InsufficientFundRetries {
+			return handleTransactionRejection(ctx, b, txn, err)
+		}
+
+		retryCount, _ := asynq.GetRetryCount(ctx)
+		if hasReachedMaxRetryAttempt(b.cnf, retryCount) {
+			logrus.WithFields(logrus.Fields{
+				"transaction_id": txn.TransactionID,
+				"retry_count":    retryCount,
+				"max_retries":    b.cnf.Queue.MaxRetryAttempts,
+			}).Warn("Transaction reached max retry attempts; rejecting with final processing error")
+			return handleTransactionRejection(ctx, b, txn, err)
+		}
+
+		logrus.Infof("Insufficient funds for transaction %s, retry attempt %d/%d",
+			txn.TransactionID, retryCount, b.cnf.Queue.MaxRetryAttempts)
+		metrics.WorkerRetriesTotal.Add(ctx, 1,
+			otelmetric.WithAttributes(attribute.String("reason", "insufficient_funds")),
+		)
+		return err // This will trigger a retry
+	}
+
+	if errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) || errors.Is(err, blnk.ErrZeroAmount) {
+		return handleTransactionRejection(ctx, b, txn, err)
+	}
+
+	if shouldRejectLockContentionImmediately(b.cnf, err) {
+		logrus.WithFields(logrus.Fields{
+			"transaction_id": txn.TransactionID,
+			"error":          err.Error(),
+		}).Warn("Rejecting transaction immediately due to lock contention policy")
+		return handleTransactionRejection(ctx, b, txn, err)
+	}
+
+	retryCount, _ := asynq.GetRetryCount(ctx)
+	if blnk.IsBusinessRejection(err) && hasReachedMaxRetryAttempt(b.cnf, retryCount) {
+		logrus.WithFields(logrus.Fields{
+			"transaction_id": txn.TransactionID,
+			"retry_count":    retryCount,
+			"max_retries":    b.cnf.Queue.MaxRetryAttempts,
+			"error":          err.Error(),
+		}).Warn("Transaction reached max retry attempts; rejecting with final processing error")
+		return handleTransactionRejection(ctx, b, txn, err)
+	}
+
+	logrus.Infof("Transaction %s pushed back for retry due to error: %v", txn.TransactionID, err)
+	metrics.WorkerRetriesTotal.Add(ctx, 1,
+		otelmetric.WithAttributes(attribute.String("reason", "other")),
+	)
+	return err
 }
 
 func handleTransactionRejection(ctx context.Context, b *blnkInstance, txn *model.Transaction, err error) error {
