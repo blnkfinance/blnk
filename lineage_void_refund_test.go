@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ func newLineageVoidRefundEnv(t *testing.T) *lineageVoidRefundEnv {
 	cnf := &config.Configuration{
 		Redis: config.RedisConfig{Dns: "localhost:6379"},
 		DataSource: config.DataSourceConfig{
-			Dns: "postgres://postgres:@localhost:5432/blnk?sslmode=disable",
+			Dns: lineageTestDSN(),
 		},
 		Queue: config.QueueConfig{
 			WebhookQueue:     "webhook_queue_void_refund",
@@ -87,6 +88,13 @@ func (e *lineageVoidRefundEnv) balanceIs(balanceID string, check func(*model.Bal
 }
 
 func amountIs(value *big.Int, want int64) bool { return value.Cmp(big.NewInt(want)) == 0 }
+
+func lineageTestDSN() string {
+	if dsn := os.Getenv("BLNK_DATA_SOURCE_DNS"); dsn != "" {
+		return dsn
+	}
+	return "postgres://postgres:@localhost:5432/blnk?sslmode=disable"
+}
 
 // Reopening a voided hold holds the funds again on the shadow balances too,
 // so a later commit settles the main and shadow balances together.

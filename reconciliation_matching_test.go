@@ -567,6 +567,136 @@ func TestRecon_OneToOne_DatasourceErrorLeavesTransactionUnmatched(t *testing.T) 
 	assert.Equal(t, []string{"ext_1"}, unmatched, "a failed candidate query must report the transaction as unmatched, never matched")
 }
 
+func TestRecon_OneToOne_ExactReferenceUsesLookup(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	external := &model.Transaction{TransactionID: "ext_1", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "Pay-1"}
+	internal := &model.Transaction{TransactionID: "int_1", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1"}
+	queued := &model.Transaction{TransactionID: "int_q", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1_q"}
+	otherCurrency := &model.Transaction{TransactionID: "int_eur", Amount: 100, CreatedAt: reconBaseTime, Currency: "EUR", Reference: "pay-1"}
+
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "equals"},
+	}}}
+
+	mockDS.On("GetTransactionsByReference", mock.Anything, "Pay-1").
+		Return([]*model.Transaction{otherCurrency, queued, internal}, nil).Once()
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1)
+	assert.Empty(t, unmatched)
+	assert.Equal(t, "int_1", matches[0].InternalTransactionID, "equals must match the same reference ignoring case, not the _q copy or another currency")
+	mockDS.AssertNotCalled(t, "GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	mockDS.AssertExpectations(t)
+}
+
+func TestRecon_OneToOne_QueuedReferenceLookupMatchesQueuedCopy(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	external := &model.Transaction{TransactionID: "ext_q", Amount: 50, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1_q"}
+	queued := &model.Transaction{TransactionID: "int_q", Amount: 50, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1_q"}
+
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "equals"},
+	}}}
+	mockDS.On("GetTransactionsByReference", mock.Anything, "pay-1_q").
+		Return([]*model.Transaction{queued}, nil).Once()
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1)
+	assert.Empty(t, unmatched)
+	assert.Equal(t, "int_q", matches[0].InternalTransactionID)
+	mockDS.AssertExpectations(t)
+}
+
+func TestRecon_OneToOne_ContainsStillPagesCandidates(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	external := &model.Transaction{TransactionID: "ext_1", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1"}
+	internal := &model.Transaction{TransactionID: "int_q", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "pay-1_q"}
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "contains"},
+	}}}
+
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, 100, int64(0)).
+		Return([]*model.Transaction{internal}, nil).Once()
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, 100, mock.Anything).
+		Return([]*model.Transaction{}, nil).Maybe()
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1)
+	assert.Empty(t, unmatched)
+	assert.Equal(t, "int_q", matches[0].InternalTransactionID, "contains must still match a queued _q reference")
+	mockDS.AssertNotCalled(t, "GetTransactionsByReference", mock.Anything, mock.Anything)
+	mockDS.AssertExpectations(t)
+}
+
+func TestRecon_RulesRequireExactReference(t *testing.T) {
+	assert.False(t, rulesRequireExactReference(nil))
+	assert.True(t, rulesRequireExactReference([]model.MatchingRule{{
+		Criteria: []model.MatchingCriteria{{Field: "reference", Operator: "equals"}, {Field: "currency", Operator: "equals"}},
+	}}))
+	assert.False(t, rulesRequireExactReference([]model.MatchingRule{
+		{Criteria: []model.MatchingCriteria{{Field: "reference", Operator: "equals"}}},
+		{Criteria: []model.MatchingCriteria{{Field: "amount", Operator: "equals"}}},
+	}), "an OR rule without reference equals still needs the full candidate scan")
+	assert.False(t, rulesRequireExactReference([]model.MatchingRule{{
+		Criteria: []model.MatchingCriteria{{Field: "reference", Operator: "contains"}},
+	}}))
+}
+
+func TestRecon_OneToOne_JoinedReferencePartMatches(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	external := &model.Transaction{TransactionID: "ext_part", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "inv2"}
+	internal := &model.Transaction{TransactionID: "int_joined", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "INV1 | INV2"}
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "equals"},
+	}}}
+
+	mockDS.On("GetTransactionsByReference", mock.Anything, "inv2").
+		Return([]*model.Transaction{internal}, nil).Once()
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1)
+	assert.Empty(t, unmatched)
+	assert.Equal(t, "int_joined", matches[0].InternalTransactionID)
+	mockDS.AssertNotCalled(t, "GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	mockDS.AssertExpectations(t)
+}
+
+func TestRecon_OneToOne_NonASCIIReferenceFallsBackToCriteriaScan(t *testing.T) {
+	storeReconEngineConfig()
+	mockDS := new(mocks.MockDataSource)
+	b := &Blnk{datasource: mockDS}
+
+	external := &model.Transaction{TransactionID: "ext_greek", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "ΟΔΟΣ"}
+	internal := &model.Transaction{TransactionID: "int_greek", Amount: 100, CreatedAt: reconBaseTime, Currency: "USD", Reference: "οδος"}
+	rules := []model.MatchingRule{{RuleID: "r1", Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "equals"},
+	}}}
+
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, 100, int64(0)).
+		Return([]*model.Transaction{internal}, nil).Once()
+	mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, 100, mock.Anything).
+		Return([]*model.Transaction{}, nil).Maybe()
+
+	matches, unmatched := b.oneToOneReconciliation(context.Background(), []*model.Transaction{external}, rules)
+	require.Len(t, matches, 1)
+	assert.Empty(t, unmatched)
+	assert.Equal(t, "int_greek", matches[0].InternalTransactionID)
+	mockDS.AssertNotCalled(t, "GetTransactionsByReference", mock.Anything, mock.Anything)
+	mockDS.AssertExpectations(t)
+}
+
 // --- grouped strategies ---
 
 func TestRecon_BuildGroupMap(t *testing.T) {

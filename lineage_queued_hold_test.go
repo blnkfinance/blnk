@@ -5,10 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"math/big"
-	"os"
 	"testing"
 	"time"
 
+	"github.com/blnkfinance/blnk/database"
 	"github.com/blnkfinance/blnk/model"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/require"
@@ -30,14 +30,15 @@ func processQueuedAsWorker(t *testing.T, e *lineageVoidRefundEnv, queuedID strin
 	return e.blnk.ProcessQueuedTransaction(e.ctx, copy, false)
 }
 
-// lineageOutboxDB opens the test database the suite is pointed at.
-func lineageOutboxDB(t *testing.T) *sql.DB {
+// lineageOutboxDB returns the database connection the test environment wrote to,
+// avoiding mismatches if another test initialized the process-wide datasource
+// singleton with a different DSN.
+func lineageOutboxDB(t *testing.T, ds database.IDataSource) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("BLNK_DATA_SOURCE_DNS")
-	if dsn == "" {
-		dsn = "postgres://postgres:@localhost:5432/blnk?sslmode=disable"
+	if pg, ok := ds.(*database.Datasource); ok && pg.Conn != nil {
+		return pg.Conn
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := sql.Open("postgres", lineageTestDSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
@@ -45,7 +46,7 @@ func lineageOutboxDB(t *testing.T) *sql.DB {
 
 // outboxRowsForTxn counts the lineage outbox entries written for one
 // transaction, optionally only those of the given lineage types.
-func outboxRowsForTxn(t *testing.T, transactionID string, lineageTypes ...string) int {
+func outboxRowsForTxn(t *testing.T, ds database.IDataSource, transactionID string, lineageTypes ...string) int {
 	t.Helper()
 	query := "SELECT count(*) FROM blnk.lineage_outbox WHERE transaction_id = $1"
 	args := []interface{}{transactionID}
@@ -62,7 +63,7 @@ func outboxRowsForTxn(t *testing.T, transactionID string, lineageTypes ...string
 		query += ")"
 	}
 	var n int
-	require.NoError(t, lineageOutboxDB(t).QueryRow(query, args...).Scan(&n))
+	require.NoError(t, lineageOutboxDB(t, ds).QueryRow(query, args...).Scan(&n))
 	return n
 }
 
@@ -136,7 +137,7 @@ func TestQueuedInflightHoldLineage(t *testing.T) {
 				require.NotEmpty(t, applied.ParentTransaction, "a queue copy has the QUEUED row as its parent")
 			}
 			require.Equal(t, StatusInflight, applied.Status)
-			require.Equal(t, 1, outboxRowsForTxn(t, applied.TransactionID, holdLineageTypes...),
+			require.Equal(t, 1, outboxRowsForTxn(t, e.ds, applied.TransactionID, holdLineageTypes...),
 				"the hold must record its lineage reservation")
 
 			if shadowID == "" {
@@ -188,7 +189,7 @@ func TestCommitOfQueuedHoldStillSkipsHoldLineage(t *testing.T) {
 			require.Equal(t, StatusApplied, commit.Status)
 			require.Equal(t, hold.TransactionID, commit.ParentTransaction)
 
-			require.Zero(t, outboxRowsForTxn(t, commit.TransactionID, holdLineageTypes...), "a commit must not reserve the funds again")
+			require.Zero(t, outboxRowsForTxn(t, e.ds, commit.TransactionID, holdLineageTypes...), "a commit must not reserve the funds again")
 			e.eventually(t, "the shadow settles with the main balance", e.balanceIs(shadowID, func(b *model.Balance) bool {
 				return amountIs(b.InflightDebitBalance, 0) && amountIs(b.DebitBalance, 7500)
 			}))
@@ -258,13 +259,13 @@ func recoverStuck(t *testing.T, e *lineageVoidRefundEnv, queuedID string) {
 
 func requireHoldReservedOnce(t *testing.T, e *lineageVoidRefundEnv, hold *model.Transaction, shadowID string) {
 	t.Helper()
-	require.Equal(t, 1, outboxRowsForTxn(t, hold.TransactionID, holdLineageTypes...))
+	require.Equal(t, 1, outboxRowsForTxn(t, e.ds, hold.TransactionID, holdLineageTypes...))
 	e.eventually(t, "shadow holds 75.00", shadowInflight(e, shadowID, 7500))
 	// Give a second, wrongly queued reservation time to show up.
 	time.Sleep(500 * time.Millisecond)
 	require.True(t, shadowInflight(e, shadowID, 7500)(t), "the shadow must hold the funds once")
 	var rows int
-	require.NoError(t, lineageOutboxDB(t).QueryRowContext(context.Background(),
+	require.NoError(t, lineageOutboxDB(t, e.ds).QueryRowContext(context.Background(),
 		"SELECT count(*) FROM blnk.lineage_outbox WHERE transaction_id IN (SELECT transaction_id FROM blnk.transactions WHERE parent_transaction = $1)",
 		hold.ParentTransaction).Scan(&rows))
 	require.Equal(t, 1, rows, "only one copy of the queued hold may record lineage")

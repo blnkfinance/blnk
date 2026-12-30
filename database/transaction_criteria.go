@@ -90,6 +90,56 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 		}
 	}()
 
+	transactions, err := scanCriteriaTransactions(rows)
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+
+	span.AddEvent("Transactions by criteria retrieved", trace.WithAttributes(
+		attribute.Int("transaction.count", len(transactions)),
+	))
+	return transactions, nil
+}
+
+// GetTransactionsByReference returns ledger rows whose reference — or any part
+// of a " | "-joined reference — equals the given value, ignoring case.
+// The lookup uses idx_transactions_reference_lower and idx_transactions_reference_parts.
+func (d Datasource) GetTransactionsByReference(ctx context.Context, reference string) ([]*model.Transaction, error) {
+	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetTransactionsByReference")
+	defer span.End()
+
+	rows, err := d.Conn.QueryContext(ctx, `
+		SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
+			   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
+		FROM blnk.transactions
+		WHERE lower(reference) = lower($1)
+		   OR (reference LIKE '% | %' AND string_to_array(lower(reference), ' | ') @> ARRAY[lower($1)])
+		ORDER BY created_at ASC
+	`, reference)
+	if err != nil {
+		span.RecordError(err)
+		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve transactions by reference", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			logrus.Errorf("Error closing rows: %v", err)
+		}
+	}()
+
+	transactions, err := scanCriteriaTransactions(rows)
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+
+	span.AddEvent("Transactions by reference retrieved", trace.WithAttributes(
+		attribute.Int("transaction.count", len(transactions)),
+	))
+	return transactions, nil
+}
+
+func scanCriteriaTransactions(rows *sql.Rows) ([]*model.Transaction, error) {
 	transactions := []*model.Transaction{}
 	for rows.Next() {
 		transaction := &model.Transaction{}
@@ -97,7 +147,7 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 		var preciseAmountStr string
 		var parentTransaction sql.NullString
 		var scheduledFor sql.NullTime
-		err = rows.Scan(
+		err := rows.Scan(
 			&transaction.TransactionID,
 			&parentTransaction,
 			&transaction.Source,
@@ -116,32 +166,24 @@ func (d Datasource) GetTransactionsByCriteria(ctx context.Context, minAmount, ma
 			&transaction.EffectiveDate,
 		)
 		if err != nil {
-			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan transaction data", err)
 		}
 		transaction.ParentTransaction = nullableString(parentTransaction)
 		transaction.ScheduledFor = nullableTime(scheduledFor)
 
 		if err := json.Unmarshal(metaDataJSON, &transaction.MetaData); err != nil {
-			span.RecordError(err)
 			return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to unmarshal metadata", err)
 		}
 
 		transaction.PreciseAmount, err = parseBigInt(preciseAmountStr)
 		if err != nil {
-			span.RecordError(err)
 			return nil, fmt.Errorf("failed to parse precise_amount: %w", err)
 		}
 		transactions = append(transactions, transaction)
 	}
 
-	if err = rows.Err(); err != nil {
-		span.RecordError(err)
+	if err := rows.Err(); err != nil {
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error occurred while iterating over transactions", err)
 	}
-
-	span.AddEvent("Transactions by criteria retrieved", trace.WithAttributes(
-		attribute.Int("transaction.count", len(transactions)),
-	))
 	return transactions, nil
 }

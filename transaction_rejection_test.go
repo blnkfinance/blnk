@@ -68,14 +68,16 @@ func TestRejectTransaction_QueuesPostTransactionHook(t *testing.T) {
 	t.Cleanup(func() { _ = b.Close() })
 
 	ctx := context.Background()
-	require.NoError(t, b.Hooks.RegisterHook(ctx, &hooks.Hook{
+	hook := &hooks.Hook{
 		Name:       "flexo-visa-settlement",
 		URL:        "http://127.0.0.1:3000/webhooks/visa",
 		Type:       hooks.PostTransaction,
 		Active:     true,
 		Timeout:    30,
 		RetryCount: 5,
-	}))
+	}
+	require.NoError(t, b.Hooks.RegisterHook(ctx, hook))
+	t.Cleanup(func() { _ = b.Hooks.DeleteHook(ctx, hook.ID) })
 
 	reason := "failed to apply transaction to balances: insufficient funds in source balance"
 	rejected, err := b.RejectTransaction(ctx, txn, reason)

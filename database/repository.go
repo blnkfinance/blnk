@@ -65,6 +65,7 @@ type transaction interface {
 	GetTransactionsByParent(ctx context.Context, parentID string, limit int, offset int64) ([]*model.Transaction, error) // Retrieves transactions by parent ID with pagination
 	IsTransactionRefunded(ctx context.Context, transaction *model.Transaction) (bool, error)                             // Checks if a transaction has already been refunded
 	GetTransactionsByCriteria(ctx context.Context, minAmount, maxAmount *float64, currency *string, minDate, maxDate *time.Time, limit int, offset int64) ([]*model.Transaction, error)
+	GetTransactionsByReference(ctx context.Context, reference string) ([]*model.Transaction, error)
 	GetTransactionsByShadowFor(ctx context.Context, parentTransactionID string) ([]model.Transaction, error)                                        // Retrieves shadow transactions by parent transaction ID
 	GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, after *model.Transaction, batchSize int) ([]*model.Transaction, error) // Retrieves stuck QUEUED and overdue SCHEDULED transactions with no child, and open holds past a timer
 	BatchHasRejectedTransaction(ctx context.Context, batchID string) (bool, error)                                                                  // Reads durable atomic batch failure state without cache

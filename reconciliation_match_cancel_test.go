@@ -22,7 +22,7 @@ func TestRecon_OneToOne_WrappedCancelAfterMatchIsNotUnmatched(t *testing.T) {
 	storeReconEngineConfig()
 	ctx := context.Background()
 
-	rules := []model.MatchingRule{{Criteria: []model.MatchingCriteria{{Field: "reference", Operator: "equals"}}}}
+	rules := []model.MatchingRule{{Criteria: []model.MatchingCriteria{{Field: "amount", Operator: "equals"}}}}
 	ext := &model.Transaction{TransactionID: "ext_1", Reference: "same-ref", Amount: 10, Currency: "USD", CreatedAt: time.Now()}
 
 	for _, tc := range []struct {
@@ -49,11 +49,11 @@ func TestRecon_OneToOne_WrappedCancelAfterMatchIsNotUnmatched(t *testing.T) {
 			// First page: a full page whose first row matches; the search is then cancelled.
 			full := make([]*model.Transaction, 100)
 			for i := range full {
-				ref := fmt.Sprintf("other-%d", i)
+				amount := 11.0
 				if i == 0 {
-					ref = "same-ref"
+					amount = 10
 				}
-				full[i] = &model.Transaction{TransactionID: fmt.Sprintf("int_%d", i), Reference: ref, Amount: 10, Currency: "USD", CreatedAt: time.Now()}
+				full[i] = &model.Transaction{TransactionID: fmt.Sprintf("int_%d", i), Reference: fmt.Sprintf("other-%d", i), Amount: amount, Currency: "USD", CreatedAt: time.Now()}
 			}
 			mockDS.On("GetTransactionsByCriteria", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, int64(0)).
 				Return(full, nil)

@@ -674,6 +674,14 @@ func (m *MockDataSource) GetTransactionsByCriteria(ctx context.Context, minAmoun
 	return args.Get(0).([]*model.Transaction), args.Error(1)
 }
 
+func (m *MockDataSource) GetTransactionsByReference(ctx context.Context, reference string) ([]*model.Transaction, error) {
+	args := m.Called(ctx, reference)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*model.Transaction), args.Error(1)
+}
+
 // Lineage methods
 
 func (m *MockDataSource) UpsertLineageMapping(ctx context.Context, mapping model.LineageMapping) error {

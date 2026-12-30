@@ -294,23 +294,29 @@ type bulkWebhook struct {
 }
 
 // bulkWebhooks returns every bulk_transaction webhook waiting in queue for
-// batchID.
+// batchID. Pending tasks are read page by page so leftover hook deliveries
+// cannot hide a later bulk report.
 func bulkWebhooks(t *testing.T, inspector *asynq.Inspector, queue, batchID string) []bulkWebhook {
 	t.Helper()
-	tasks, err := inspector.ListPendingTasks(queue, asynq.PageSize(1000))
-	if errors.Is(err, asynq.ErrQueueNotFound) {
-		return nil // nothing has been sent yet
-	}
-	require.NoError(t, err)
 	var hooks []bulkWebhook
-	for _, task := range tasks {
-		var hook bulkWebhook
-		require.NoError(t, json.Unmarshal(task.Payload, &hook))
-		if strings.HasPrefix(hook.Event, "bulk_transaction.") && hook.Data.BatchID == batchID {
-			hooks = append(hooks, hook)
+	const pageSize = 1000
+	for page := 1; ; page++ {
+		tasks, err := inspector.ListPendingTasks(queue, asynq.PageSize(pageSize), asynq.Page(page))
+		if errors.Is(err, asynq.ErrQueueNotFound) {
+			return nil // nothing has been sent yet
+		}
+		require.NoError(t, err)
+		for _, task := range tasks {
+			var hook bulkWebhook
+			require.NoError(t, json.Unmarshal(task.Payload, &hook))
+			if strings.HasPrefix(hook.Event, "bulk_transaction.") && hook.Data.BatchID == batchID {
+				hooks = append(hooks, hook)
+			}
+		}
+		if len(tasks) < pageSize {
+			return hooks
 		}
 	}
-	return hooks
 }
 
 // queuedAtomicBatch is an atomic bulk request whose task waits in the queue

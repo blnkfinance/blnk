@@ -1790,6 +1790,38 @@ func TestGetTransactionsByCriteria_Success(t *testing.T) {
 	assert.Nil(t, txns[1].EffectiveDate)
 }
 
+func TestGetTransactionsByReference_Success(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	ds := Datasource{Conn: db}
+	ctx := context.Background()
+	metaDataJSON, _ := json.Marshal(map[string]interface{}{"key": "value"})
+
+	mock.ExpectQuery(regexp.QuoteMeta(`
+		SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount, precision,
+			   currency, destination, description, status, created_at, meta_data, scheduled_for, hash, effective_date
+		FROM blnk.transactions
+		WHERE lower(reference) = lower($1)
+		   OR (reference LIKE '% | %' AND string_to_array(lower(reference), ' | ') @> ARRAY[lower($1)])
+		ORDER BY created_at ASC
+	`)).
+		WithArgs("Pay-1").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"transaction_id", "parent_transaction", "source", "reference", "amount", "precise_amount",
+			"precision", "currency", "destination", "description", "status", "created_at",
+			"meta_data", "scheduled_for", "hash", "effective_date",
+		}).AddRow("txn_1", "", "bln_src", "pay-1", 10.0, "1000", 100, "USD", "bln_dest", "Desc", "APPLIED", time.Now(), metaDataJSON, time.Now(), "hash1", nil))
+
+	txns, err := ds.GetTransactionsByReference(ctx, "Pay-1")
+	assert.NoError(t, err)
+	require.Len(t, txns, 1)
+	assert.Equal(t, "txn_1", txns[0].TransactionID)
+	assert.Equal(t, "pay-1", txns[0].Reference)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestGetTransactionsByCriteria_Error(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
