@@ -724,6 +724,19 @@ func (m *MockDataSource) UpdateLineageOutboxPayload(ctx context.Context, transac
 	return args.Error(0)
 }
 
+func (m *MockDataSource) SaveInitialLineagePlan(ctx context.Context, transactionID string, plan []byte) ([]byte, error) {
+	args := m.Called(ctx, transactionID, plan)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]byte), args.Error(1)
+}
+
+func (m *MockDataSource) EnsureInitialLineageMapping(ctx context.Context, mapping model.LineageMapping) error {
+	args := m.Called(ctx, mapping)
+	return args.Error(0)
+}
+
 func (m *MockDataSource) ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) {
 	args := m.Called(ctx, batchSize, lockDuration)
 	if args.Get(0) == nil {

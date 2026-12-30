@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 
 	"github.com/blnkfinance/blnk/model"
@@ -68,43 +69,62 @@ func (l *Blnk) commitShadowAmounts(ctx context.Context, parentTransactionID, com
 	ctx, span := tracer.Start(ctx, "CommitShadowAmounts")
 	defer span.End()
 
-	var failedShadows []string
-	for _, shadow := range shadowTxns {
-		shadowAmount := shadow.PreciseAmount
-		if amounts != nil {
-			var ok bool
-			shadowAmount, ok = amounts[shadow.TransactionID]
-			if !ok || shadowAmount.Sign() <= 0 {
-				continue
+	if amounts == nil {
+		amounts = make(map[string]*big.Int)
+		for _, shadow := range shadowTxns {
+			if shadow.Status == StatusInflight && shadow.PreciseAmount != nil {
+				amounts[shadow.TransactionID] = shadow.PreciseAmount
 			}
 		}
-		reference := shadowCommitReference(commitID, shadow.TransactionID)
-		_, err := l.CommitInflightTransactionWithRef(ctx, shadow.TransactionID, shadowAmount, reference)
+	}
+	ids := make([]string, 0, len(amounts))
+	for id, amount := range amounts {
+		if amount == nil || amount.Sign() < 0 {
+			return fmt.Errorf("invalid planned shadow amount for %s", id)
+		}
+		if amount.Sign() > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	// Validate all planned holds before moving any of them. A missing planned
+	// hold cannot silently turn a partial replay into successful completion.
+	holds := make(map[string]*model.Transaction, len(ids))
+	var failures []error
+	for _, id := range ids {
+		hold, err := l.loadShadowCommitHold(ctx, id, amounts[id])
 		if err != nil {
-			if strings.Contains(err.Error(), "already committed") ||
-				strings.Contains(err.Error(), "not in inflight status") ||
-				strings.Contains(err.Error(), "has already been used") ||
-				IsDuplicateReferenceError(err) {
-				span.AddEvent("Shadow transaction already processed, skipping", trace.WithAttributes(
-					attribute.String("shadow.id", shadow.TransactionID),
-				))
-				continue
+			failures = append(failures, err)
+			continue
+		}
+		holds[id] = hold
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
+
+	for _, id := range ids {
+		hold, amount := holds[id], amounts[id]
+		var err error
+		if commitID == "" {
+			err = l.commitLegacyShadowAmount(ctx, parentTransactionID, hold, amount)
+		} else {
+			var child *model.Transaction
+			child, err = l.CommitInflightTransactionWithRef(ctx, id, amount, shadowCommitReference(commitID, id))
+			if err == nil {
+				err = validateShadowCommitReceipt(hold, child, commitID, amount)
 			}
-			logrus.Errorf("failed to commit shadow transaction %s: %v", shadow.TransactionID, err)
-			failedShadows = append(failedShadows, shadow.TransactionID)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("failed to commit shadow transaction %s: %w", id, err))
 			continue
 		}
 		span.AddEvent("Shadow transaction committed", trace.WithAttributes(
-			attribute.String("shadow.id", shadow.TransactionID),
+			attribute.String("shadow.id", id),
 			attribute.String("parent.id", parentTransactionID),
 		))
 	}
-
-	if len(failedShadows) > 0 {
-		return fmt.Errorf("failed to commit %d shadow transactions: %v", len(failedShadows), failedShadows)
-	}
-
-	return nil
+	return errors.Join(failures...)
 }
 
 // shadowCommitAmounts works out, for a parent transaction committed for amount,
@@ -199,11 +219,31 @@ func (l *Blnk) owedShadowCommits(ctx context.Context, parentTransactionID, commi
 			if !ok || claim.Sign() <= 0 {
 				continue
 			}
-			landed, err := l.datasource.TransactionExistsByRef(ctx, shadowCommitReference(payload.CommitID, shadowID))
+			reference := shadowCommitReference(payload.CommitID, shadowID)
+			exists, err := l.datasource.TransactionExistsByRef(ctx, reference)
 			if err != nil {
 				return nil, fmt.Errorf("failed to check shadow commit %s for %s: %w", payload.CommitID, shadowID, err)
 			}
-			if landed {
+			if !exists {
+				if total, ok := owed[shadowID]; ok {
+					total.Add(total, claim)
+				} else {
+					owed[shadowID] = new(big.Int).Set(claim)
+				}
+				continue
+			}
+			hold, err := l.datasource.GetTransaction(ctx, shadowID)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load shadow hold %s: %w", shadowID, err)
+			}
+			if hold == nil || hold.TransactionID != shadowID || hold.Status != StatusInflight {
+				return nil, fmt.Errorf("invalid shadow hold %s", shadowID)
+			}
+			landed, err := l.findInflightActionByRef(ctx, hold, InflightActionCommit, claim, reference)
+			if err != nil {
+				return nil, fmt.Errorf("failed to check shadow commit %s for %s: %w", payload.CommitID, shadowID, err)
+			}
+			if landed != nil {
 				continue
 			}
 			if total, ok := owed[shadowID]; ok {
@@ -318,58 +358,7 @@ func splitShadowCommit(shadows []model.Transaction, remaining []*big.Int, amount
 func (l *Blnk) voidShadowTransactions(ctx context.Context, parentTransactionID string) error {
 	ctx, span := tracer.Start(ctx, "VoidShadowTransactions")
 	defer span.End()
-	locker, err := l.lockShadowSettlement(ctx, parentTransactionID)
-	if err != nil {
-		return err
-	}
-	defer l.releaseSingleLock(ctx, locker)
-	workID := parentTransactionID + "_" + model.LineageTypeShadowVoid
-	entry, err := l.datasource.GetOutboxByTransactionID(ctx, workID)
-	if err != nil {
-		return err
-	}
-	if entry != nil && entry.Status == model.OutboxStatusCompleted {
-		return nil
-	}
-	if err := l.requireShadowCommitsLanded(ctx, parentTransactionID); err != nil {
-		return err
-	}
-
-	shadowTxns, err := l.datasource.GetTransactionsByShadowFor(ctx, parentTransactionID)
-	if err != nil {
-		return fmt.Errorf("failed to get shadow transactions: %w", err)
-	}
-
-	var failedShadows []string
-	for _, shadow := range shadowTxns {
-		_, err := l.VoidInflightTransaction(ctx, shadow.TransactionID)
-		if err != nil {
-			if strings.Contains(err.Error(), "already committed") ||
-				strings.Contains(err.Error(), "already been voided") ||
-				strings.Contains(err.Error(), "not in inflight status") {
-				span.AddEvent("Shadow transaction already processed, skipping", trace.WithAttributes(
-					attribute.String("shadow.id", shadow.TransactionID),
-				))
-				continue
-			}
-			logrus.Errorf("failed to void shadow transaction %s: %v", shadow.TransactionID, err)
-			failedShadows = append(failedShadows, shadow.TransactionID)
-			continue
-		}
-		span.AddEvent("Shadow transaction voided", trace.WithAttributes(
-			attribute.String("shadow.id", shadow.TransactionID),
-			attribute.String("parent.id", parentTransactionID),
-		))
-	}
-
-	if len(failedShadows) > 0 {
-		return fmt.Errorf("failed to void %d shadow transactions: %v", len(failedShadows), failedShadows)
-	}
-	if entry != nil {
-		return l.datasource.MarkOutboxCompleted(ctx, entry.ID)
-	}
-
-	return nil
+	return l.runShadowVoid(ctx, parentTransactionID)
 }
 
 // inflightTransactionNeedsShadowWork reports whether an inflight commit or void should
@@ -429,7 +418,7 @@ type shadowWorkPayload struct {
 	ParentTransactionID string            `json:"parent_transaction_id"`
 	CommitID            string            `json:"commit_id,omitempty"`
 	Amount              string            `json:"amount,omitempty"`
-	Amounts             map[string]string `json:"amounts,omitempty"`
+	Amounts             map[string]string `json:"amounts"`
 }
 
 // prepareSettlementShadowOutbox keeps shadow settlement recoverable even if
@@ -488,16 +477,21 @@ func (l *Blnk) initialLineageReady(ctx context.Context, parentTransactionID stri
 	if err != nil {
 		return fmt.Errorf("failed to read initial lineage outbox: %w", err)
 	}
-	if entry != nil {
-		switch entry.Status {
-		case model.OutboxStatusPending, model.OutboxStatusProcessing:
-			return fmt.Errorf("%w for %s", errInitialLineagePending, parentTransactionID)
-		case model.OutboxStatusCompleted:
-		default:
-			return fmt.Errorf("initial lineage processing for %s has status %s", parentTransactionID, entry.Status)
-		}
+	if entry == nil {
+		return nil
 	}
-	return nil
+	return initialLineageStatus(entry, parentTransactionID)
+}
+
+func initialLineageStatus(entry *model.LineageOutbox, parentID string) error {
+	switch entry.Status {
+	case model.OutboxStatusCompleted:
+		return nil
+	case model.OutboxStatusPending, model.OutboxStatusProcessing:
+		return fmt.Errorf("%w for %s", errInitialLineagePending, parentID)
+	default:
+		return fmt.Errorf("initial lineage processing for %s has status %s", parentID, entry.Status)
+	}
 }
 
 // queueShadowWork processes shadow commit or void work synchronously first, and queues
