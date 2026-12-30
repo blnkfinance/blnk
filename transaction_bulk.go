@@ -217,12 +217,18 @@ func (l *Blnk) ProcessQueuedAtomicBatch(ctx context.Context, batchID string, tra
 			if refused, err = l.recordQueuedAtomicBatch(ctx, transactions); err == nil {
 				return nil
 			}
-			// Neither says that an item cannot be applied. The next attempt
-			// finds out which items are recorded.
-			if errors.Is(err, database.ErrPostingOutcomeUnknown) || IsDuplicateReferenceError(err) {
+			if errors.Is(err, database.ErrPostingOutcomeUnknown) {
 				return err
 			}
-			if err := refuse(refused, err); err != nil {
+			if IsDuplicateReferenceError(err) {
+				outcome, resErr := l.finishQueuedReference(ctx, refused, "queued execution reference belongs to another transaction")
+				if resErr != nil {
+					return resErr
+				}
+				if outcome.Status != StatusRejected {
+					return err
+				}
+			} else if err := refuse(refused, err); err != nil {
 				return err
 			}
 		}
@@ -249,7 +255,23 @@ func (l *Blnk) recordQueuedAtomicBatch(ctx context.Context, transactions []*mode
 	for _, txn := range transactions {
 		if _, ok := recorded[txn.Reference]; !ok {
 			legs = append(legs, txn)
+			continue
 		}
+		byRef, err := l.datasource.GetTransactionByRef(ctx, txn.Reference)
+		if err != nil {
+			return txn, err
+		}
+		prior, err := l.datasource.GetTransaction(ctx, byRef.TransactionID)
+		if err != nil {
+			return txn, err
+		}
+		if prior != nil && prior.ParentTransaction == txn.ParentTransaction && sameQueuedMovement(prior, txn) && isQueuedExecutionOutcome(prior, txn) {
+			if prior.Status == StatusRejected {
+				return txn, ErrAtomicBatchFailed
+			}
+			continue
+		}
+		return txn, fmt.Errorf("reference %s has already been used", txn.Reference)
 	}
 	if len(legs) == 0 {
 		return nil, nil

@@ -77,10 +77,7 @@ func (d Datasource) GetStuckQueuedTransactions(ctx context.Context, threshold ti
 		WHERE t.status = 'QUEUED'
 		  AND t.created_at < $1
 		  AND (t.created_at, t.transaction_id) > ($3, $4)
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at, t.transaction_id
 		LIMIT $5)
 		UNION ALL
@@ -89,10 +86,7 @@ func (d Datasource) GetStuckQueuedTransactions(ctx context.Context, threshold ti
 		WHERE t.status = 'SCHEDULED'
 		  AND t.scheduled_for < $1
 		  AND (t.scheduled_for, t.transaction_id) > ($3, $4)
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.scheduled_for, t.transaction_id
 		LIMIT $5)
 		UNION ALL

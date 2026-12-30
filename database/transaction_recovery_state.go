@@ -16,15 +16,7 @@ func (d Datasource) GetPendingAtomicBatchTransactions(ctx context.Context, batch
 		FROM blnk.transactions t
 		WHERE t.status IN ('QUEUED', 'SCHEDULED')
 		AND (t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
-		AND NOT EXISTS (
-			SELECT 1 FROM blnk.transactions child
-			WHERE child.parent_transaction = t.transaction_id
-			AND child.reference = t.reference || '_q'
-			AND child.source = t.source AND child.destination = t.destination
-			AND child.currency = t.currency AND child.precision = t.precision
-			AND child.precise_amount = t.precise_amount
-			AND child.status IN ('APPLIED', 'INFLIGHT', 'VOID', 'REJECTED')
-		)
+		AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.meta_data->'sequence', t.created_at, length(t.reference), t.reference
 	`, batchID)
 	if err != nil {
