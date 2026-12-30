@@ -160,7 +160,8 @@ func (l *Blnk) commitPosting(ctx context.Context, span trace.Span, p posting, ru
 			return nil, err
 		}
 	}
-	if err := l.validatePostingLegs(ctx, legs, runPreHooks); err != nil {
+	parents, err := l.validatePostingLegs(ctx, legs, p.queued, runPreHooks)
+	if err != nil {
 		return nil, err
 	}
 	balances, err := l.loadPostingBalances(ctx, legs, created)
@@ -174,7 +175,7 @@ func (l *Blnk) commitPosting(ctx context.Context, span trace.Span, p posting, ru
 	var outboxes []*model.LineageOutbox
 	for i, leg := range legs {
 		source, destination := balances[leg.Source], balances[leg.Destination]
-		work, skipped, err := l.applyPostingLeg(ctx, leg, source, destination, p.queued)
+		work, skipped, err := l.applyPostingLeg(ctx, leg, source, destination, p.queued, parents)
 		if err != nil {
 			return nil, &postingError{leg: i, err: err}
 		}
@@ -297,42 +298,95 @@ func (l *Blnk) acquireTransactionLocker(ctx context.Context, locker *redlock.Mul
 	return locker.Lock(ctx, lockCfg.LockDuration)
 }
 
-// validatePostingLegs runs the pre-transaction hooks and refuses a reference
-// that is already used, in the database or by an earlier leg.
-func (l *Blnk) validatePostingLegs(ctx context.Context, legs []*model.Transaction, runPreHooks bool) error {
+// postingParentLookup is implemented by PostgreSQL datasources to check
+// posting references and fetch queued parent rows in one round trip.
+type postingParentLookup interface {
+	LookupPostingReferencesAndParents(ctx context.Context, references, parentIDs []string) (map[string]struct{}, map[string]*model.Transaction, error)
+}
+
+// validatePostingLegs runs the pre-transaction hooks, refuses a reference that
+// is already used, and for queued postings fetches the accepted parent rows in
+// the same database round trip when the datasource supports it.
+func (l *Blnk) validatePostingLegs(ctx context.Context, legs []*model.Transaction, queued, runPreHooks bool) (map[string]*model.Transaction, error) {
 	var preHooks []*blnkhooks.Hook
 	if runPreHooks && l.Hooks != nil {
 		var err error
 		if preHooks, err = l.Hooks.ListHooks(ctx, blnkhooks.PreTransaction); err != nil {
-			return fmt.Errorf("failed to list pre-transaction hooks: %w", err)
+			return nil, fmt.Errorf("failed to list pre-transaction hooks: %w", err)
 		}
 	}
-	checkReference, err := l.referenceCheck(ctx, legs)
+	checkReference, parents, err := l.referenceAndParentCheck(ctx, legs, queued)
 	if err != nil {
-		return fmt.Errorf("transaction validation failed: %w", err)
+		return nil, fmt.Errorf("transaction validation failed: %w", err)
 	}
 	for i, leg := range legs {
 		if runPreHooks && l.Hooks != nil {
 			if err := l.Hooks.ExecuteHooks(ctx, preHooks, blnkhooks.PreTransaction, leg.TransactionID, leg); err != nil {
-				return &postingError{leg: i, err: err}
+				return nil, &postingError{leg: i, err: err}
 			}
 		}
 		if err := checkReference(ctx, leg); err != nil {
-			return &postingError{leg: i, err: fmt.Errorf("transaction validation failed: %w", err)}
+			return nil, &postingError{leg: i, err: fmt.Errorf("transaction validation failed: %w", err)}
 		}
 	}
-	return nil
+	return parents, nil
 }
 
 // referenceCheck returns a function that refuses a leg whose reference is
 // already used, in the database or by a leg it was given before. The
 // references of several legs are looked up together.
 func (l *Blnk) referenceCheck(ctx context.Context, legs []*model.Transaction) (func(ctx context.Context, leg *model.Transaction) error, error) {
+	check, _, err := l.referenceAndParentCheck(ctx, legs, false)
+	return check, err
+}
+
+// referenceAndParentCheck builds the reference validator and, for queued
+// postings on datasources implementing postingParentLookup, loads parent
+// transactions in the same database round trip so delivery verification adds
+// no extra round trip inside the balance lock.
+func (l *Blnk) referenceAndParentCheck(ctx context.Context, legs []*model.Transaction, queued bool) (func(ctx context.Context, leg *model.Transaction) error, map[string]*model.Transaction, error) {
 	var lookedUp, used map[string]struct{}
-	if len(legs) > 1 && !l.Config().Transaction.DisableBatchReferenceCheck {
+	var parents map[string]*model.Transaction
+	batchRefs := !l.Config().Transaction.DisableBatchReferenceCheck
+
+	if queued {
+		if lookup, ok := l.datasource.(postingParentLookup); ok {
+			parentSeen := make(map[string]struct{}, len(legs))
+			parentIDs := make([]string, 0, len(legs))
+			for _, leg := range legs {
+				if leg.ParentTransaction != "" {
+					if _, seen := parentSeen[leg.ParentTransaction]; !seen {
+						parentSeen[leg.ParentTransaction] = struct{}{}
+						parentIDs = append(parentIDs, leg.ParentTransaction)
+					}
+				}
+			}
+			if len(parentIDs) > 0 {
+				var references []string
+				if len(legs) == 1 || batchRefs {
+					lookedUp = make(map[string]struct{}, len(legs))
+					references = make([]string, 0, len(legs))
+					for _, leg := range legs {
+						if leg.Reference != "" {
+							if _, seen := lookedUp[leg.Reference]; !seen {
+								lookedUp[leg.Reference] = struct{}{}
+								references = append(references, leg.Reference)
+							}
+						}
+					}
+				}
+				var err error
+				used, parents, err = lookup.LookupPostingReferencesAndParents(ctx, references, parentIDs)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+	if parents == nil && len(legs) > 1 && batchRefs {
 		var err error
 		if lookedUp, used, err = l.existingReferences(ctx, legs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	earlier := make(map[string]struct{}, len(legs))
@@ -352,7 +406,7 @@ func (l *Blnk) referenceCheck(ctx context.Context, legs []*model.Transaction) (f
 		}
 		earlier[leg.Reference] = struct{}{}
 		return nil
-	}, nil
+	}, parents, nil
 }
 
 // existingReferences returns the references of the transactions, and which of
@@ -404,7 +458,7 @@ func (l *Blnk) loadPostingBalances(ctx context.Context, legs []*model.Transactio
 
 // applyPostingLeg applies one leg to its balances in memory and returns what
 // to persist for it. A direct zero leg is returned as skipped.
-func (l *Blnk) applyPostingLeg(ctx context.Context, leg *model.Transaction, source, destination *model.Balance, queued bool) (work postedLeg, skipped bool, err error) {
+func (l *Blnk) applyPostingLeg(ctx context.Context, leg *model.Transaction, source, destination *model.Balance, queued bool, parents map[string]*model.Transaction) (work postedLeg, skipped bool, err error) {
 	txn := *leg
 	work = postedLeg{transaction: &txn}
 	if isZeroPreciseAmount(&txn) {
@@ -414,7 +468,7 @@ func (l *Blnk) applyPostingLeg(ctx context.Context, leg *model.Transaction, sour
 		return work, true, nil
 	}
 	if queued {
-		if err := l.consumeQueuedReservation(ctx, &txn, source, destination); err != nil {
+		if err := l.consumeQueuedReservationWithParents(ctx, &txn, source, destination, parents); err != nil {
 			return work, false, err
 		}
 	}

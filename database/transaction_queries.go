@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
@@ -390,3 +391,93 @@ func nullableTime(v sql.NullTime) time.Time {
 // - parentID: The ID of the parent transaction to retrieve totals for.
 // Returns:
 // - The total committed amount as *big.Int, or 0 if no transactions are found, along with an error if the retrieval fails.
+
+// LookupPostingReferencesAndParents checks which candidate references already
+// exist and loads any referenced parent transactions in one database round trip.
+// Queued postings use it so delivery verification adds zero round trips inside
+// the balance lock.
+func (d Datasource) LookupPostingReferencesAndParents(ctx context.Context, references, parentIDs []string) (map[string]struct{}, map[string]*model.Transaction, error) {
+	ctx, span := otel.Tracer("transaction.database").Start(ctx, "LookupPostingReferencesAndParents")
+	defer span.End()
+
+	used := make(map[string]struct{})
+	parents := make(map[string]*model.Transaction, len(parentIDs))
+	if len(references) == 0 && len(parentIDs) == 0 {
+		return used, parents, nil
+	}
+
+	rows, err := d.Conn.QueryContext(ctx, `
+		SELECT
+			'ref'::text AS kind,
+			reference,
+			''::text AS transaction_id,
+			''::text AS source,
+			''::text AS destination,
+			''::text AS currency,
+			0::double precision AS precision,
+			'0'::text AS precise_amount,
+			''::text AS status,
+			'{}'::jsonb AS meta_data
+		FROM blnk.transactions
+		WHERE reference = ANY($1)
+		UNION ALL
+		SELECT
+			'parent'::text AS kind,
+			reference,
+			transaction_id,
+			source,
+			destination,
+			currency,
+			precision,
+			precise_amount::text,
+			status,
+			COALESCE(meta_data, '{}'::jsonb)
+		FROM blnk.transactions
+		WHERE transaction_id = ANY($2)
+	`, pq.Array(references), pq.Array(parentIDs))
+	if err != nil {
+		span.RecordError(err)
+		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to lookup posting references and parents", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var kind, ref, txnID, src, dst, currency, preciseStr, status string
+		var precision float64
+		var metaJSON []byte
+		if err := rows.Scan(&kind, &ref, &txnID, &src, &dst, &currency, &precision, &preciseStr, &status, &metaJSON); err != nil {
+			span.RecordError(err)
+			return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to scan posting reference lookup", err)
+		}
+		if kind == "ref" {
+			used[ref] = struct{}{}
+			continue
+		}
+		precise, ok := new(big.Int).SetString(preciseStr, 10)
+		if !ok {
+			return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to parse parent precise_amount", nil)
+		}
+		var meta map[string]interface{}
+		if len(metaJSON) > 0 {
+			if err := json.Unmarshal(metaJSON, &meta); err != nil {
+				return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to unmarshal parent metadata", err)
+			}
+		}
+		parents[txnID] = &model.Transaction{
+			TransactionID: txnID,
+			Reference:     ref,
+			Source:        src,
+			Destination:   dst,
+			Currency:      currency,
+			Precision:     precision,
+			PreciseAmount: precise,
+			Status:        status,
+			MetaData:      meta,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, nil, apierror.NewAPIError(apierror.ErrInternalServer, "Error iterating posting reference lookup", err)
+	}
+	return used, parents, nil
+}
