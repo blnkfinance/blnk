@@ -40,7 +40,7 @@ func (d Datasource) GetTransaction(ctx context.Context, id string) (*model.Trans
 
 	// Execute the SQL query to retrieve the transaction by its ID
 	row := d.Conn.QueryRowContext(ctx, `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE transaction_id = $1
 	`, id)
@@ -50,7 +50,8 @@ func (d Datasource) GetTransaction(ctx context.Context, id string) (*model.Trans
 	var metaDataJSON []byte
 	var preciseAmountStr string
 	var parentTransaction sql.NullString
-	err := row.Scan(&txn.TransactionID, &txn.Source, &txn.Reference, &txn.Amount, &preciseAmountStr, &txn.Precision, &txn.Currency, &txn.Destination, &txn.Description, &txn.Status, &txn.CreatedAt, &metaDataJSON, &parentTransaction, &txn.Hash, &txn.EffectiveDate)
+	var scheduledFor sql.NullTime
+	err := row.Scan(&txn.TransactionID, &txn.Source, &txn.Reference, &txn.Amount, &preciseAmountStr, &txn.Precision, &txn.Currency, &txn.Destination, &txn.Description, &txn.Status, &txn.CreatedAt, &metaDataJSON, &parentTransaction, &txn.Hash, &txn.EffectiveDate, &scheduledFor)
 	// Handle errors, including no rows found
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -61,6 +62,7 @@ func (d Datasource) GetTransaction(ctx context.Context, id string) (*model.Trans
 		return nil, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve transaction", err)
 	}
 	txn.ParentTransaction = nullableString(parentTransaction)
+	txn.ScheduledFor = nullableTime(scheduledFor)
 
 	// Unmarshal the metadata JSON into the transaction's MetaData field
 	err = json.Unmarshal(metaDataJSON, &txn.MetaData)
@@ -158,6 +160,26 @@ func (d Datasource) TransactionExistsByRef(ctx context.Context, reference string
 	return exists, nil
 }
 
+// HasDirectSplit finds a direct split even when its only paid leg has a
+// suffix beyond the end of a shorter retry. Restrict the reference index
+// scan to the range of positive integer suffixes, then check the literal
+// prefix and suffix. A split parent has no row of its own.
+func (d Datasource) HasDirectSplit(ctx context.Context, reference string) (bool, error) {
+	var found bool
+	err := d.Conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM blnk.transactions leg
+			WHERE leg.reference BETWEEN $1 || '1' AND $1 || repeat('9', 19)
+			  AND starts_with(leg.reference, $1)
+			  AND substr(leg.reference, length($1) + 1) ~ '^[1-9][0-9]*$'
+			  AND leg.status IN ('APPLIED', 'INFLIGHT')
+			  AND leg.parent_transaction <> ''
+			  AND NOT starts_with(leg.parent_transaction, 'bulk_')
+			  AND NOT EXISTS (SELECT 1 FROM blnk.transactions parent WHERE parent.transaction_id = leg.parent_transaction)
+		)`, reference+"-").Scan(&found)
+	return found, err
+}
+
 // GetExistingTransactionReferences retrieves the subset of the provided references that already
 // exist in the database. It returns an empty set when the input is empty.
 func (d Datasource) GetExistingTransactionReferences(ctx context.Context, references []string) (map[string]struct{}, error) {
@@ -220,7 +242,7 @@ func (d Datasource) GetTransactionByRef(ctx context.Context, reference string) (
 
 	// Query the transaction by reference
 	row := d.Conn.QueryRowContext(ctx, `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE reference = $1
 	`, reference)
@@ -230,7 +252,8 @@ func (d Datasource) GetTransactionByRef(ctx context.Context, reference string) (
 	var metaDataJSON []byte
 	var preciseAmountStr string
 	var parentTransaction sql.NullString
-	err := row.Scan(&txn.TransactionID, &txn.Source, &txn.Reference, &txn.Amount, &preciseAmountStr, &txn.Precision, &txn.Currency, &txn.Destination, &txn.Description, &txn.Status, &txn.CreatedAt, &metaDataJSON, &parentTransaction, &txn.Hash, &txn.EffectiveDate)
+	var scheduledFor sql.NullTime
+	err := row.Scan(&txn.TransactionID, &txn.Source, &txn.Reference, &txn.Amount, &preciseAmountStr, &txn.Precision, &txn.Currency, &txn.Destination, &txn.Description, &txn.Status, &txn.CreatedAt, &metaDataJSON, &parentTransaction, &txn.Hash, &txn.EffectiveDate, &scheduledFor)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			span.RecordError(err)
@@ -240,6 +263,7 @@ func (d Datasource) GetTransactionByRef(ctx context.Context, reference string) (
 		return model.Transaction{}, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to retrieve transaction", err)
 	}
 	txn.ParentTransaction = nullableString(parentTransaction)
+	txn.ScheduledFor = nullableTime(scheduledFor)
 
 	// Unmarshal the metadata JSON into the transaction's MetaData field
 	err = json.Unmarshal(metaDataJSON, &txn.MetaData)

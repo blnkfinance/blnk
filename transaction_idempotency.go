@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -46,12 +47,12 @@ import (
 // Compared (they decide what money moves, where and when it is booked):
 // precise amount, precision, currency, source, destination (an @indicator
 // matches the balance it resolved to), inflight, allow_overdraft,
-// overdraft_limit, atomic, effective_date when the request sets one, the
-// split distributions (each derived leg is compared with its stored leg) and
-// the fund-lineage metadata keys.
+// overdraft_limit, atomic, scheduled_for, effective_date when the request
+// sets one, split distributions (each leg is compared with its stored leg)
+// and the fund-lineage metadata keys.
 //
 // Not compared: description, other meta_data keys, skip_queue and dry_run.
-// Neither are scheduled_for, inflight_expiry_date and inflight_commit_date.
+// Neither are inflight_expiry_date and inflight_commit_date.
 //
 // The unique reference index remains the only guard against double booking:
 // a request that loses a race on it looks the winner up and replays it.
@@ -468,6 +469,21 @@ func (l *Blnk) matchSplitReference(ctx context.Context, request, want *model.Tra
 		return referenceMatch{}, err
 	}
 	if len(existing) == 0 {
+		// Leading zero shares may leave no overlap with the suffixes
+		// requested by a shorter retry. PostgreSQL can check the full range.
+		if lookup, ok := l.datasource.(interface {
+			HasDirectSplit(context.Context, string) (bool, error)
+		}); ok {
+			found, err := lookup.HasDirectSplit(ctx, reference)
+			if err != nil {
+				return referenceMatch{}, err
+			}
+			if found {
+				return referenceMatch{found: true, diffs: []IdempotencyDifference{{
+					Field: "sources/destinations", Stored: "different paid split legs", Requested: strconv.Itoa(len(legs)) + " legs",
+				}}}, nil
+			}
+		}
 		return referenceMatch{}, nil
 	}
 
@@ -507,12 +523,14 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 	expected, recorded := 0, 0
 	parent := ""
 	for i, leg := range legs {
-		// A leg that rounds to zero is not recorded by the direct path.
-		if !queued && leg.PreciseAmount != nil && leg.PreciseAmount.Sign() == 0 {
+		// Direct posting omits rounded zero legs. If a row does exist,
+		// compare it: a retry cannot erase a previously paid leg.
+		_, exists := existing[legRef(i)]
+		if !exists && !queued && isZeroPreciseAmount(leg) {
 			continue
 		}
 		expected++
-		if _, ok := existing[legRef(i)]; !ok {
+		if !exists {
 			continue
 		}
 		stored, found, err := l.storedTransactionByRef(ctx, legRef(i))
@@ -524,7 +542,7 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 		}
 		recorded++
 		storedLegs[i] = stored
-		if owner, _ := stored.MetaData[idempotencyOwnerKey].(string); match.owner == "" {
+		if owner, _ := stored.MetaData[idempotencyOwnerKey].(string); recorded == 1 {
 			match.owner = owner
 		} else if owner != match.owner {
 			// Legs of one split share one creator; mixed creators mean the
@@ -570,6 +588,20 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 		match.incomplete = fmt.Sprintf("%d of %d split legs recorded", recorded, expected)
 		return match, true, nil
 	}
+	if !queued {
+		// A zero share can leave a gap before another paid leg. Checking
+		// just the next suffix cannot detect a shortened retry in that case.
+		extra, err := l.datasource.GetTransactionsByParent(ctx, parent, 1, int64(recorded))
+		if err != nil {
+			return referenceMatch{}, true, err
+		}
+		if len(extra) != 0 {
+			match.diffs = append(match.diffs, IdempotencyDifference{
+				Field: "sources/destinations", Stored: "more than " + strconv.Itoa(recorded) + " paid legs", Requested: strconv.Itoa(recorded) + " paid legs",
+			})
+			return match, true, nil
+		}
+	}
 	match.replay = replayFromSplitLegs(request, legs, storedLegs, parent, queued, match.batchID)
 	return match, true, nil
 }
@@ -606,27 +638,59 @@ func (l *Blnk) compareStoredTransaction(ctx context.Context, want, stored *model
 	storedInflight := metaBool(stored.MetaData, "inflight") || stored.Status == StatusInflight
 	add("inflight", strconv.FormatBool(storedInflight), strconv.FormatBool(want.Inflight))
 	add("allow_overdraft", strconv.FormatBool(metaBool(stored.MetaData, "allow_overdraft")), strconv.FormatBool(want.AllowOverdraft))
-	wantLimit := 0.0
-	if want.AllowOverdraft && want.OverdraftLimit > 0 {
-		wantLimit = want.OverdraftLimit
-	}
-	add("overdraft_limit", formatFloat(metaFloat(stored.MetaData, "overdraft_limit")), formatFloat(wantLimit))
-	if compareAtomic {
+	// A positive limit permits a bounded overdraft on its own. A negative
+	// limit with allow_overdraft set must remain distinct from unlimited.
+	add("overdraft_limit", formatFloat(metaFloat(stored.MetaData, "overdraft_limit")), formatFloat(want.OverdraftLimit))
+	// Direct bulk posts do not persist the batch's atomic flag.
+	if compareAtomic || stored.Status == StatusQueued || stored.Status == StatusScheduled {
 		add("atomic", strconv.FormatBool(metaBool(stored.MetaData, "atomic")), strconv.FormatBool(want.Atomic))
 	}
 
+	add("scheduled_for", idempotencyTime(stored.ScheduledFor), idempotencyTime(want.ScheduledFor))
 	if want.EffectiveDate != nil {
 		storedDate := "none"
 		if stored.EffectiveDate != nil {
-			storedDate = stored.EffectiveDate.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+			storedDate = idempotencyTime(*stored.EffectiveDate)
 		}
-		add("effective_date", storedDate, want.EffectiveDate.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano))
+		add("effective_date", storedDate, idempotencyTime(*want.EffectiveDate))
 	}
 
 	for _, key := range idempotencyLineageMetadataKeys {
-		add("meta_data."+key, metaJSON(stored.MetaData, key), metaJSON(want.MetaData, key))
+		got, requested := metaJSON(stored.MetaData, key), metaJSON(want.MetaData, key)
+		if key == LineageFundAllocation && got != "none" {
+			original, err := l.originalFundAllocation(ctx, stored.TransactionID, got, requested)
+			if err != nil {
+				return nil, err
+			}
+			got = original
+		}
+		add("meta_data."+key, got, requested)
 	}
 	return diffs, nil
+}
+
+// A debit worker writes the actual allocations back to the transaction.
+// Compare the input captured at posting, even after the worker finishes.
+func (l *Blnk) originalFundAllocation(ctx context.Context, id, stored, requested string) (string, error) {
+	entry, err := l.datasource.GetOutboxByTransactionID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if entry == nil || (entry.LineageType != model.LineageTypeDebit && entry.LineageType != model.LineageTypeBoth) {
+		return stored, nil
+	}
+	var payload LineageOutboxPayload
+	if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+		return "", fmt.Errorf("read original lineage allocation: %w", err)
+	}
+	if payload.RequestedAllocation != "" {
+		return payload.RequestedAllocation, nil
+	}
+	// Completed legacy debits retained only the computed allocation.
+	if requested == "none" && entry.Status == model.OutboxStatusCompleted {
+		return "none", nil
+	}
+	return stored, nil
 }
 
 // sameBalance reports whether a requested source or destination names the
@@ -659,7 +723,6 @@ func replayFromStored(request, stored *model.Transaction) *model.Transaction {
 	replay.OverdraftLimit = metaFloat(stored.MetaData, "overdraft_limit")
 	replay.Atomic = metaBool(stored.MetaData, "atomic")
 	replay.SkipQueue = request.SkipQueue
-	replay.ScheduledFor = request.ScheduledFor
 	replay.InflightExpiryDate = request.InflightExpiryDate
 	replay.InflightCommitDate = request.InflightCommitDate
 	return &replay
@@ -682,17 +745,19 @@ func replayFromSplitLegs(request *model.Transaction, legs, storedLegs []*model.T
 	}
 	if first != nil {
 		replay.CreatedAt = first.CreatedAt
-		if request.EffectiveDate == nil && first.EffectiveDate != nil {
+		replay.ScheduledFor = first.ScheduledFor
+		if first.EffectiveDate != nil {
 			effective := *first.EffectiveDate
 			replay.EffectiveDate = &effective
 		}
 	}
 
 	switch {
-	case queued && !replay.ScheduledFor.IsZero():
-		replay.Status = StatusScheduled
 	case queued:
 		replay.Status = StatusQueued
+		if !replay.ScheduledFor.IsZero() {
+			replay.Status = StatusScheduled
+		}
 		replay.MetaData["QUEUED_PARENT_TRANSACTION"] = parent
 		if batchID != "" {
 			replay.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
@@ -725,14 +790,7 @@ func replayFromSplitLegs(request *model.Transaction, legs, storedLegs []*model.T
 // cloneIdempotencyRequest deep-copies the parts of a transaction that matching
 // and the create path mutate.
 func cloneIdempotencyRequest(t *model.Transaction) *model.Transaction {
-	clone := cloneTransaction(t)
-	if t.PreciseAmount != nil {
-		clone.PreciseAmount = new(big.Int).Set(t.PreciseAmount)
-	}
-	clone.Sources = slices.Clone(t.Sources)
-	clone.Destinations = slices.Clone(t.Destinations)
-	clone.GroupIds = slices.Clone(t.GroupIds)
-	return clone
+	return t.Clone()
 }
 
 func metaBool(meta map[string]interface{}, key string) bool {
@@ -776,6 +834,16 @@ func formatFloat(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
+// PostgreSQL rounds fractional seconds to the nearest microsecond, with
+// half-microsecond ties going to the even value. Match that on both paths.
+func idempotencyTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	us := math.RoundToEven(float64(t.Nanosecond()) / 1000)
+	return t.UTC().Truncate(time.Second).Add(time.Duration(us) * time.Microsecond).Format(time.RFC3339Nano)
+}
+
 // Bulk batches
 //
 // A bulk request has no reference of its own; its items do. A retry is
@@ -811,7 +879,13 @@ func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.
 	ctx, span := tracer.Start(ctx, "Blnk.CreateBulkTransactionsIdempotent")
 	defer span.End()
 
-	if req == nil || !access.ReadAll || !l.idempotentReplayEnabled() || !bulkItemsHaveReferences(req) {
+	// Validate the caller's own references before choosing the replay or
+	// write-only path. One reference cannot identify two payments.
+	complete, err := validateBulkReferences(req)
+	if err != nil {
+		return nil, false, err
+	}
+	if !complete || !access.ReadAll || !l.idempotentReplayEnabled() {
 		result, err := l.CreateBulkTransactions(ctx, req)
 		return result, false, err
 	}
@@ -826,12 +900,12 @@ func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.
 	if !claimed {
 		existingBatch, existingFingerprint, _ := strings.Cut(existing, "|")
 		if req.RunAsync && existingFingerprint == fingerprint {
-			return bulkReplayResult(req, existingBatch), true, nil
+			return l.replayBulk(ctx, req, existingBatch)
 		}
 		match := l.awaitBulkMatch(ctx, requests, bulkIdempotencyWaitTimeout, claimKey)
 		switch match.state {
 		case bulkMatchComplete:
-			return bulkReplayResult(req, match.batchID), true, nil
+			return l.replayBulk(ctx, req, match.batchID)
 		case bulkMatchConflict, bulkMatchPartial:
 			return nil, false, match.err
 		}
@@ -846,7 +920,7 @@ func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.
 	switch match.state {
 	case bulkMatchComplete:
 		l.releaseBulkClaim(ctx, claimKey, claimValue)
-		return bulkReplayResult(req, match.batchID), true, nil
+		return l.replayBulk(ctx, req, match.batchID)
 	case bulkMatchConflict, bulkMatchPartial:
 		l.releaseBulkClaim(ctx, claimKey, claimValue)
 		return nil, false, match.err
@@ -858,16 +932,25 @@ func (l *Blnk) CreateBulkTransactionsIdempotent(ctx context.Context, req *model.
 	return result, false, err
 }
 
-func bulkItemsHaveReferences(req *model.BulkTransactionRequest) bool {
-	if len(req.Transactions) == 0 {
-		return false
+// validateBulkReferences reports whether every item has an idempotency key.
+// Reject repeats before any debit or claim, even for non-atomic batches.
+func validateBulkReferences(req *model.BulkTransactionRequest) (bool, error) {
+	if req == nil || len(req.Transactions) == 0 {
+		return false, nil
 	}
+	seen := make(map[string]struct{}, len(req.Transactions))
+	complete := true
 	for _, txn := range req.Transactions {
 		if txn == nil || txn.Reference == "" {
-			return false
+			complete = false
+			continue
 		}
+		if _, duplicate := seen[txn.Reference]; duplicate {
+			return false, newDuplicateReferenceError(txn.Reference)
+		}
+		seen[txn.Reference] = struct{}{}
 	}
-	return true
+	return complete, nil
 }
 
 // bulkIdempotencyRequests copies the items with the batch-level flags the
@@ -878,20 +961,32 @@ func bulkIdempotencyRequests(req *model.BulkTransactionRequest) []*model.Transac
 		item := cloneIdempotencyRequest(txn)
 		item.Inflight = req.Inflight
 		item.SkipQueue = req.SkipQueue
+		item.Atomic = req.Atomic || item.Atomic
 		requests[i] = item
 	}
 	return requests
 }
 
-func bulkReplayResult(req *model.BulkTransactionRequest, batchID string) *model.BulkTransactionResult {
+func (l *Blnk) replayBulk(ctx context.Context, req *model.BulkTransactionRequest, batchID string) (*model.BulkTransactionResult, bool, error) {
+	// Acceptance rows and the Redis claim outlive a worker's rejection.
+	// A durable rejection means the atomic batch cannot succeed.
+	if req.Atomic || slices.ContainsFunc(req.Transactions, func(txn *model.Transaction) bool { return txn.Atomic }) {
+		rejected, err := l.datasource.BatchHasRejectedTransaction(ctx, batchID)
+		if err != nil {
+			return nil, false, err
+		}
+		if rejected {
+			return &model.BulkTransactionResult{BatchID: batchID, Status: "failed", Error: ErrAtomicBatchFailed.Error()}, true, ErrAtomicBatchFailed
+		}
+	}
 	if req.RunAsync {
-		return &model.BulkTransactionResult{BatchID: batchID, Status: "processing"}
+		return &model.BulkTransactionResult{BatchID: batchID, Status: "processing"}, true, nil
 	}
 	status := "inflight"
 	if !req.Inflight {
 		status = "applied"
 	}
-	return &model.BulkTransactionResult{BatchID: batchID, Status: status, TransactionCount: len(req.Transactions)}
+	return &model.BulkTransactionResult{BatchID: batchID, Status: status, TransactionCount: len(req.Transactions)}, true, nil
 }
 
 // bulkIdempotencyClaimKey identifies a bulk request by its item references.
@@ -916,9 +1011,11 @@ func bulkFingerprint(req *model.BulkTransactionRequest, requests []*model.Transa
 		Destination    string               `json:"d"`
 		AllowOverdraft bool                 `json:"o"`
 		OverdraftLimit float64              `json:"ol"`
+		Atomic         bool                 `json:"atomic,omitempty"`
 		Sources        []model.Distribution `json:"ss"`
 		Destinations   []model.Distribution `json:"ds"`
 		EffectiveDate  string               `json:"e"`
+		ScheduledFor   string               `json:"scheduled_for,omitempty"`
 		Lineage        []string             `json:"l"`
 	}
 	items := make([]item, len(requests))
@@ -929,10 +1026,12 @@ func bulkFingerprint(req *model.BulkTransactionRequest, requests []*model.Transa
 			Reference: want.Reference, Precise: bigIntString(want.PreciseAmount), Precision: want.Precision,
 			Currency: want.Currency, Source: want.Source, Destination: want.Destination,
 			AllowOverdraft: want.AllowOverdraft, OverdraftLimit: want.OverdraftLimit,
+			Atomic:  want.Atomic,
 			Sources: want.Sources, Destinations: want.Destinations,
+			ScheduledFor: idempotencyTime(want.ScheduledFor),
 		}
 		if want.EffectiveDate != nil {
-			it.EffectiveDate = want.EffectiveDate.UTC().Format(time.RFC3339Nano)
+			it.EffectiveDate = idempotencyTime(*want.EffectiveDate)
 		}
 		for _, key := range idempotencyLineageMetadataKeys {
 			it.Lineage = append(it.Lineage, metaJSON(want.MetaData, key))
@@ -1022,22 +1121,29 @@ func (l *Blnk) awaitBulkMatch(ctx context.Context, requests []*model.Transaction
 func (l *Blnk) matchBulk(ctx context.Context, requests []*model.Transaction) bulkMatch {
 	reference := requests[0].Reference
 
-	// One query answers the common case of a first attempt.
-	candidates := make([]string, 0, 3*len(requests))
+	// One query answers the common case of a first attempt. A split has
+	// no parent row and can have any number of leading zero shares, so
+	// always use the full split lookup for those items.
+	candidates := make([]string, 0, len(requests))
+	hasSplit := false
 	for _, item := range requests {
-		candidates = append(candidates, item.Reference, item.Reference+"_1", item.Reference+"-1")
+		candidates = append(candidates, item.Reference)
+		hasSplit = hasSplit || len(item.Sources) > 0 || len(item.Destinations) > 0
 	}
 	existing, err := l.datasource.GetExistingTransactionReferences(ctx, candidates)
 	if err != nil {
 		return bulkMatch{state: bulkMatchConflict, err: err}
 	}
-	if len(existing) == 0 {
+	if len(existing) == 0 && !hasSplit {
 		return bulkMatch{state: bulkMatchNone}
 	}
 
 	var diffs []IdempotencyDifference
 	found, batchID, incomplete := 0, "", ""
 	for i, item := range requests {
+		if len(existing) == 0 && len(item.Sources) == 0 && len(item.Destinations) == 0 {
+			continue
+		}
 		match, err := l.matchReference(ctx, item, true)
 		if err != nil {
 			return bulkMatch{state: bulkMatchConflict, err: err}
