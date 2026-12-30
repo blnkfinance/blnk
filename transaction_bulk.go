@@ -172,7 +172,7 @@ func (l *Blnk) queueAtomicBulk(ctx context.Context, transactions []*model.Transa
 	}
 	var tasks []*model.Transaction
 	err = l.withQueuedSaveSlot(ctx, func(ctx context.Context) (err error) {
-		tasks, err = l.saveQueuedLegs(ctx, bulk.legs)
+		tasks, err = l.saveQueuedLegs(ctx, bulk.legs, false)
 		return err
 	})
 	if err != nil {
@@ -429,14 +429,34 @@ func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 	return batchID, true
 }
 
+// queuedAtomicSplitID returns the id of the atomic split when txn is the queue
+// copy of one of its legs. A single payment is no split: its queue copy has the
+// payment itself as parent.
+func queuedAtomicSplitID(txn *model.Transaction) (string, bool) {
+	if !txn.Atomic || txn.MetaData == nil {
+		return "", false
+	}
+	splitID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
+	return splitID, splitID != "" && splitID != txn.ParentTransaction
+}
+
+// queuedAtomicBatchOrSplitID returns the batch or split id when txn is a queued
+// item of an atomic bulk request or a leg of an atomic split.
+func queuedAtomicBatchOrSplitID(txn *model.Transaction) (string, bool) {
+	if batchID, ok := queuedAtomicBatchID(txn); ok {
+		return batchID, true
+	}
+	return queuedAtomicSplitID(txn)
+}
+
 // WithQueuedAtomicBatch runs process for one queued item of an atomic bulk
-// request while holding the batch lock, and tells it whether the batch has
-// already failed: a scheduled item, or one queued by a version that enqueued
-// items separately. When one is rejected, the rollback thus sees every item
-// applied before it, and no item is applied after it. Any other transaction
-// runs process directly.
+// request or split while holding the batch lock, and tells it whether the batch
+// has already failed: a leg of a split, a scheduled item, or one queued by a
+// version that enqueued items separately. When one is rejected, the rollback
+// thus sees every item applied before it, and no item is applied after it. Any
+// other transaction runs process directly.
 func (l *Blnk) WithQueuedAtomicBatch(ctx context.Context, txn *model.Transaction, process func(batchFailed bool) error) error {
-	batchID, ok := queuedAtomicBatchID(txn)
+	batchID, ok := queuedAtomicBatchOrSplitID(txn)
 	if !ok {
 		return process(false)
 	}

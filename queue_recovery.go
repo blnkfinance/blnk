@@ -227,7 +227,10 @@ func (p *QueuedTransactionRecoveryProcessor) processStuckTransaction(ctx context
 	if batchID, ok := queuedAtomicBatchID(stuckTxn); ok {
 		return p.recoverQueuedAtomicBatch(ctx, batchID)
 	}
-	return p.recoverStuckTransaction(ctx, stuckTxn, createQueueCopy(stuckTxn, stuckTxn.Reference))
+	queueCopy := createQueueCopy(stuckTxn, stuckTxn.Reference)
+	return p.blnk.WithQueuedAtomicBatch(ctx, queueCopy, func(batchFailed bool) error {
+		return p.recoverStuckTransaction(ctx, stuckTxn, queueCopy, batchFailed)
+	})
 }
 
 // settleOverdueHold does what the hold's first timer should have done: commit what is left of it,
@@ -311,7 +314,7 @@ func cannotPostOnRetry(err error) bool {
 	return errors.Is(err, model.ErrOverdraftLimitExceeded) || errors.Is(err, model.ErrCurrencyMismatch) || errors.Is(err, model.ErrPrecisionMismatch) || errors.Is(err, ErrZeroAmount)
 }
 
-func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context.Context, stuckTxn, queueCopy *model.Transaction) error {
+func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context.Context, stuckTxn, queueCopy *model.Transaction, batchFailed bool) error {
 	attempts := nextRecoveryAttempt(stuckTxn)
 
 	if isZeroPreciseAmount(stuckTxn) {
@@ -319,19 +322,10 @@ func (p *QueuedTransactionRecoveryProcessor) recoverStuckTransaction(ctx context
 		return p.rejectStuckTransaction(ctx, stuckTxn, "zero amount")
 	}
 
-	if stuckTxn.Atomic {
-		if parentID, ok := stuckTxn.MetaData["QUEUED_PARENT_TRANSACTION"].(string); ok && parentID != "" {
-			// A leg of an atomic split, whose legs have a task each. Redis
-			// markers may expire or be lost, so use durable rejection evidence.
-			rejected, err := p.blnk.datasource.BatchHasRejectedTransaction(ctx, parentID)
-			if err != nil {
-				return err
-			}
-			if rejected {
-				logrus.Infof("Rejecting stuck transaction %s: an atomic sibling is REJECTED", stuckTxn.TransactionID)
-				return p.rejectStuckTransaction(ctx, stuckTxn, ErrAtomicBatchFailed.Error())
-			}
-		}
+	// Another leg of the same atomic split was rejected.
+	if batchFailed {
+		logrus.Infof("Rejecting stuck transaction %s: an atomic sibling is REJECTED", stuckTxn.TransactionID)
+		return p.rejectStuckTransaction(ctx, stuckTxn, ErrAtomicBatchFailed.Error())
 	}
 
 	result, err := p.tryRecordRecoveredTransaction(ctx, queueCopy)

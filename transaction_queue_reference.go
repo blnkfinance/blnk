@@ -114,7 +114,7 @@ func (l *Blnk) resolveQueuedReferenceOutcomeWithDirectReplay(ctx context.Context
 		rejection.MetaData = make(map[string]interface{})
 	}
 	rejection.MetaData["blnk_rejection_reason"] = reason
-	if batchID, atomic := queuedAtomicBatchID(rejection); atomic {
+	if batchID, atomic := queuedAtomicBatchOrSplitID(rejection); atomic {
 		if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
 			return nil, false, err
 		}
@@ -139,7 +139,7 @@ func (l *Blnk) completeQueuedReferenceOutcome(ctx context.Context, outcome *mode
 		reason, _ := outcome.MetaData["blnk_rejection_reason"].(string)
 		l.runRejectedTransactionPostCommit(ctx, outcome, reason)
 	}
-	if batchID, atomic := queuedAtomicBatchID(outcome); atomic {
+	if batchID, atomic := queuedAtomicBatchOrSplitID(outcome); atomic {
 		if err := l.markQueuedAtomicBatchFailed(ctx, batchID); err != nil {
 			return &queuedReferenceResolutionError{cause: err}
 		}

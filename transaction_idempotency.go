@@ -523,10 +523,11 @@ func (l *Blnk) matchSplitLegs(ctx context.Context, request, want *model.Transact
 	expected, recorded := 0, 0
 	parent := ""
 	for i, leg := range legs {
-		// Direct posting omits rounded zero legs. If a row does exist,
-		// compare it: a retry cannot erase a previously paid leg.
+		// Direct posting omits rounded zero legs, and a queued atomic split
+		// does the same. If a row does exist, compare it: a retry cannot
+		// erase a previously paid leg.
 		_, exists := existing[legRef(i)]
-		if !exists && !queued && isZeroPreciseAmount(leg) {
+		if !exists && isZeroPreciseAmount(leg) && (!queued || want.Atomic) {
 			continue
 		}
 		expected++
