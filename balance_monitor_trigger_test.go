@@ -18,6 +18,7 @@ package blnk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -81,16 +82,25 @@ func newMonitorHarness(t *testing.T) *monitorHarness {
 	return &monitorHarness{blnk: b, ds: ds, inspector: inspector, queue: queue}
 }
 
-// enqueued reports how many webhook tasks are waiting on this harness's queue.
+// The queue also receives system.error when a transition fails. Only a
+// balance.monitor event is evidence that the monitor fired. No worker drains
+// this test queue, so all monitor notifications stay pending.
 func (h *monitorHarness) enqueued(t *testing.T) int {
 	t.Helper()
-	info, err := h.inspector.GetQueueInfo(h.queue)
-	if err != nil {
-		// asynq reports a queue it has never seen as not found, which is the
-		// same thing as empty for our purposes.
+	tasks, err := h.inspector.ListPendingTasks(h.queue)
+	if errors.Is(err, asynq.ErrQueueNotFound) {
 		return 0
 	}
-	return info.Pending + info.Active + info.Scheduled + info.Retry
+	require.NoError(t, err)
+	count := 0
+	for _, task := range tasks {
+		var event NewWebhook
+		require.NoError(t, json.Unmarshal(task.Payload, &event))
+		if event.Event == "balance.monitor" {
+			count++
+		}
+	}
+	return count
 }
 
 func monitorFor(trigger string) model.BalanceMonitor {

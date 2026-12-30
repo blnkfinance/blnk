@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -320,10 +321,10 @@ func applyPrecisionLogic(transaction *Transaction) *big.Int {
 	return transaction.PreciseAmount
 }
 
-// fetchTransactionPrecisionFromDB is a placeholder for fetching precision from the database.
-// In a real application, this would query your database.
-// It returns the precision, a boolean indicating if found, and an error.
-func fetchTransactionPrecisionFromDB(db *sql.DB, transactionID string) (float64, bool, error) {
+// LookupTransactionPrecision resolves a single transaction or a split whose
+// legs share a precision. Callers settling money must handle lookup errors
+// instead of assuming one minor unit per major unit.
+func LookupTransactionPrecision(ctx context.Context, db *sql.DB, transactionID string) (float64, bool, error) {
 	// Check cache first
 	if precision, found := getCachedPrecision(transactionID); found {
 		logrus.WithFields(logrus.Fields{
@@ -340,8 +341,9 @@ func fetchTransactionPrecisionFromDB(db *sql.DB, transactionID string) (float64,
 		FROM blnk.transactions
 		WHERE transaction_id = $1
 		OR parent_transaction = $1
+		ORDER BY (transaction_id = $1) DESC
 		LIMIT 1`
-	err := db.QueryRow(query, transactionID).Scan(&precision)
+	err := db.QueryRowContext(ctx, query, transactionID).Scan(&precision)
 	if err == sql.ErrNoRows {
 		return 0, false, nil
 	}
@@ -375,7 +377,7 @@ func ApplyPrecisionWithDBLookup(transaction *Transaction, db *sql.DB) *big.Int {
 	var err error
 
 	if db != nil && transaction.TransactionID != "" {
-		dbPrecision, found, err = fetchTransactionPrecisionFromDB(db, transaction.TransactionID)
+		dbPrecision, found, err = LookupTransactionPrecision(context.Background(), db, transaction.TransactionID)
 		if err != nil {
 			logrus.WithError(err).WithField("transaction_id", transaction.TransactionID).Warn("error fetching precision from DB, using local/default precision")
 			// Fall through to use local or default precision
@@ -438,7 +440,10 @@ func convertDecimalToPrecise(transaction *Transaction) *big.Int {
 
 	// Using decimal package approach
 	amountStr := strconv.FormatFloat(transaction.Amount, 'f', -1, 64)
-	precisionStr := strconv.FormatFloat(transaction.Precision, 'f', 0, 64)
+	// Use the same decimal scale as JSON, PostgreSQL and the overdraft
+	// calculation. Formatting with zero decimal places exposes the binary
+	// approximation for large scales (1000000000000000100 becomes ...0128).
+	precisionStr := strconv.FormatFloat(transaction.Precision, 'f', -1, 64)
 
 	amountDec, _ := decimal.NewFromString(amountStr)
 	precisionDec, _ := decimal.NewFromString(precisionStr)

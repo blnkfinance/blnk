@@ -380,18 +380,28 @@ func (p *QueuedTransactionRecoveryProcessor) tryRecordRecoveredTransaction(ctx c
 	return p.processQueuedTransaction(ctx, queueCopy, hotLane)
 }
 
+// The normal transaction metadata operation also patches children. PostgreSQL
+// provides a narrower write so a linked payment keeps its own retry budget.
+type queuedRecoveryWriter interface {
+	UpdateQueuedRecoveryMetadata(ctx context.Context, id string, patch map[string]interface{}) error
+}
+
 // updateRecoveryMetadata stores recovery attempt and status information on the stuck parent
 // transaction so later recovery passes can make bounded retry decisions.
 func (p *QueuedTransactionRecoveryProcessor) updateRecoveryMetadata(ctx context.Context, txn *model.Transaction, attempts int, status string) {
-	// Write a new map. A post-commit webhook may still be encoding the map
-	// this transaction held when it was applied.
-	meta := cloneMetadata(txn.MetaData)
-	meta["recovery_attempts"] = attempts
-	meta["recovery_status"] = status
-	meta["recovery_last_attempt"] = time.Now().UTC().Format(time.RFC3339)
-	txn.MetaData = meta
-
-	if err := p.blnk.datasource.UpdateTransactionMetadata(ctx, txn.TransactionID, meta); err != nil {
+	patch := map[string]interface{}{
+		"recovery_attempts":     attempts,
+		"recovery_status":       status,
+		"recovery_last_attempt": time.Now().UTC().Format(time.RFC3339),
+	}
+	// Keep the current snapshot up to date without writing stale user
+	// metadata over concurrent changes or mutating a webhook's map.
+	txn.MetaData = mergeMetadata(txn.MetaData, patch)
+	update := p.blnk.datasource.UpdateTransactionMetadata
+	if writer, ok := p.blnk.datasource.(queuedRecoveryWriter); ok {
+		update = writer.UpdateQueuedRecoveryMetadata
+	}
+	if err := update(ctx, txn.TransactionID, patch); err != nil {
 		logrus.Errorf("failed to update recovery metadata for transaction %s: %v", txn.TransactionID, err)
 		return
 	}

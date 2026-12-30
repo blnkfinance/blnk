@@ -242,7 +242,7 @@ func cloneTransaction(t *model.Transaction) *model.Transaction {
 func cloneTransactions(txns []*model.Transaction) []*model.Transaction {
 	clones := make([]*model.Transaction, len(txns))
 	for i, t := range txns {
-		clones[i] = cloneTransaction(t)
+		clones[i] = t.Clone()
 	}
 	return clones
 }
@@ -461,6 +461,12 @@ func setTransactionMetadata(transaction *model.Transaction) {
 		transaction.MetaData = make(map[string]interface{})
 	}
 
+	// A new payment starts with its own retry budget, even when its
+	// metadata was copied from an earlier payment (for example a refund).
+	for _, key := range queueRecoveryMetadataKeys {
+		delete(transaction.MetaData, key)
+	}
+
 	// These flags have no columns of their own. Coalescing and stuck-queue
 	// recovery copy them back off meta_data, so the stored keys must follow
 	// the struct. A client value already in meta_data is replaced, and a
@@ -509,6 +515,9 @@ func createQueueCopy(persistedTxn *model.Transaction, originalRef string) *model
 	if persistedTxn.MetaData != nil {
 		queueTxn.MetaData = cloneMetadata(persistedTxn.MetaData)
 	}
+	// Postgres rows keep inflight, atomic and overdraft flags in metadata.
+	// Restore them so a copy of an accepted row still describes that payment.
+	restoreTransactionFlagsFromMetadata(&queueTxn)
 	return &queueTxn
 }
 

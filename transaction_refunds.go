@@ -224,6 +224,7 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	if !opts.keepEffectiveDate && originalTxn.GetEffectiveDate().Before(time.Now()) {
 		newTransaction.EffectiveDate = nil
 	}
+	newTransaction.ScheduledFor = time.Time{} // The original payment schedule does not apply to its refund.
 
 	if opts.Description != "" {
 		newTransaction.Description = opts.Description
@@ -366,13 +367,20 @@ func (l *Blnk) refundTransaction(ctx context.Context, transactionID string, opts
 	// earlier keeps its reference, so this one takes the next free one.
 	refundTxnObject := prepareRefundTransaction(originalTxn, opts)
 	refundTxnObject.Reference, err = l.nextRefundReference(ctx, originalTxn.TransactionID)
-	if err != nil {
-		span.RecordError(err)
-		return nil, err
+	var queuedRefundTxn *model.Transaction
+	if err == nil {
+		queuedRefundTxn, err = l.queueRefund(ctx, refundTxnObject, originalTxn.TransactionID)
 	}
 
-	// 4. Queue the refund transaction for processing
-	queuedRefundTxn, err := l.queueRefund(ctx, refundTxnObject, originalTxn.TransactionID)
+	// An unrelated transaction can occupy the attempt reference before
+	// either the lookup or the insert. Only skip a leg during batch rollback
+	// when the original really has a matching reversal.
+	if isTransactionAlreadyRefundedError(err) {
+		err = l.validateTransactionForRefund(ctx, originalTxn)
+		if err == nil {
+			err = newDuplicateReferenceError(refundTxnObject.Reference)
+		}
+	}
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -386,10 +394,9 @@ func (l *Blnk) refundTransaction(ctx context.Context, transactionID string, opts
 // originalID: the first free one in the sequence of model.RefundAttemptReference.
 //
 // Attempts are numbered in order and a later number is only taken when every
-// earlier attempt was rejected, which is final. A taken reference whose attempt
-// was not rejected means a refund is recorded or under way, so the transaction
-// is already refunded, even if the already-refunded check ran before that
-// attempt was recorded (for example after the refund lock was lost).
+// earlier attempt was rejected, which is final. Return a live attempt's
+// reference alongside the conflict so refundTransaction can distinguish a
+// concurrent refund from an unrelated reference owner.
 //
 // This keeps the unique reference index the guarantee against a double refund:
 // two callers that both pass the already-refunded check either reach the same
@@ -407,7 +414,7 @@ func (l *Blnk) nextRefundReference(ctx context.Context, originalID string) (stri
 			return reference, nil
 		}
 		if !rejected {
-			return "", &errTransactionAlreadyRefunded{transactionID: originalID}
+			return reference, &errTransactionAlreadyRefunded{transactionID: originalID}
 		}
 	}
 }

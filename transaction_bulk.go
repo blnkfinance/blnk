@@ -85,6 +85,11 @@ func setBulkItemProperties(txn *model.Transaction, index int, batchID string, in
 		txn.MetaData = make(map[string]interface{})
 	}
 	txn.MetaData["sequence"] = index + 1
+	// Splitting replaces the direct parent with the split ID. Retain
+	// the owning batch on every leg for replay and compensation.
+	if len(txn.Sources) != 0 || len(txn.Destinations) != 0 {
+		txn.MetaData["QUEUED_PARENT_TRANSACTION"] = batchID
+	}
 }
 
 // bulkItemError names the item that stopped a bulk request. The index is

@@ -67,6 +67,10 @@ type LineageOutboxPayload struct {
 	Inflight      bool                `json:"inflight"`
 	ShadowHolds   *[]shadowHoldRecord `json:"shadow_holds,omitempty"`
 	InitialPlan   *initialLineagePlan `json:"initial_plan,omitempty"`
+
+	// The lineage worker replaces BLNK_FUND_ALLOCATION with its result.
+	// Keep the original request value for idempotency comparisons.
+	RequestedAllocation string `json:"requested_allocation,omitempty"`
 }
 
 // ProviderBreakdown represents the fund breakdown for a specific provider in a balance's lineage.

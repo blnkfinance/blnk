@@ -830,7 +830,10 @@ func TestUpdateMetadata_SequentialUpdatesPreserveEachCommit(t *testing.T) {
 	_, err = b.UpdateMetadata(context.Background(), "ldg_race", map[string]interface{}{"step": "b"})
 	require.NoError(t, err)
 
-	tasks := listWebhookTasks(t, b.Config().Redis.Dns, queueName)
+	// Count this ledger's metadata events only. A system.error from an
+	// earlier test's notify goroutine can share the process-wide sender
+	// and land on this queue.
+	tasks := metadataEvents(t, listWebhookTasks(t, b.Config().Redis.Dns, queueName), "ledger.metadata.updated", "ledger_id", "ldg_race")
 	require.Len(t, tasks, 2)
 
 	eventIDs := map[string]struct{}{}
@@ -1027,7 +1030,10 @@ func TestUpdateMetadata_ConcurrentUpdatesEachCarryOwnCommit(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	tasks := listWebhookTasks(t, b.Config().Redis.Dns, queueName)
+	// Count this ledger's metadata events only. A system.error from an
+	// earlier test's notify goroutine can share the process-wide sender
+	// and land on this queue.
+	tasks := metadataEvents(t, listWebhookTasks(t, b.Config().Redis.Dns, queueName), "ledger.metadata.updated", "ledger_id", "ldg_concurrent")
 	require.Len(t, tasks, updates, "every committed update must enqueue exactly one event")
 
 	eventIDs := map[string]struct{}{}

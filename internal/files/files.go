@@ -22,8 +22,10 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -35,6 +37,7 @@ import (
 	"time"
 
 	"github.com/blnkfinance/blnk/model"
+	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
 )
 
@@ -278,20 +281,22 @@ func processCSVRowsParallel(ctx context.Context, uploadID, source string, csvRea
 		}()
 	}
 
-	// Read CSV rows and send to workers
-	go func() {
-		rowNum := 1
-		for {
+	// The reader also reports errors, so wait for it before closing errChan.
+	wg.Go(func() {
+		defer close(rowChan)
+		for rowNum := 2; ctx.Err() == nil; rowNum++ {
 			record, err := csvReader.Read()
 			if err == io.EOF {
-				break
+				return
 			}
 			if err != nil {
 				errChan <- fmt.Errorf("error reading row %d: %w", rowNum, err)
+				var parseErr *csv.ParseError
+				if !errors.As(err, &parseErr) {
+					return
+				}
 				continue
 			}
-
-			rowNum++
 
 			// Make a copy since csvReader.ReuseRecord is true
 			recordCopy := make([]string, len(record))
@@ -299,26 +304,33 @@ func processCSVRowsParallel(ctx context.Context, uploadID, source string, csvRea
 
 			select {
 			case <-ctx.Done():
-				close(rowChan)
 				return
 			case rowChan <- recordCopy:
 			}
 		}
-		close(rowChan)
+	})
+
+	// Drain errors while producers run, even after reaching the sample limit.
+	go func() {
+		wg.Wait()
+		close(errChan)
 	}()
 
-	// Wait for workers to finish
-	wg.Wait()
-	close(errChan)
-
-	// Collect errors
+	const sampleLimit = 20
+	errorCount := 0
 	var errs []error
 	for err := range errChan {
-		errs = append(errs, err)
+		errorCount++
+		if len(errs) < sampleLimit {
+			errs = append(errs, err)
+		}
 	}
 
-	if len(errs) > 0 {
-		return int(totalCount), fmt.Errorf("encountered %d errors while processing CSV: %v", len(errs), errs)
+	if err := ctx.Err(); err != nil {
+		return int(totalCount), err
+	}
+	if errorCount > 0 {
+		return int(totalCount), fmt.Errorf("encountered %d errors while processing CSV (showing %d): %v", errorCount, len(errs), errs)
 	}
 
 	return int(totalCount), nil
@@ -416,15 +428,24 @@ func parseExternalTransaction(record []string, columnMap map[string]int, source 
 
 	amountStr, err := getRequiredField(record, columnMap, "amount")
 	if err != nil {
-		return model.ExternalTransaction{}, err
+		return model.ExternalTransaction{}, fmt.Errorf("record %q: %w", id, err)
+	}
+	amount, err := strconv.ParseFloat(amountStr, 64)
+	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return model.ExternalTransaction{}, fmt.Errorf("record %q: invalid amount %q", id, amountStr)
+	}
+	// ParseFloat can silently round a nonzero amount such as 1e-400 to zero.
+	if amount == 0 {
+		exact, err := decimal.NewFromString(amountStr)
+		if err != nil || !exact.IsZero() {
+			return model.ExternalTransaction{}, fmt.Errorf("record %q: invalid amount %q", id, amountStr)
+		}
 	}
 
 	currency, err := getRequiredField(record, columnMap, "currency")
 	if err != nil {
 		return model.ExternalTransaction{}, err
 	}
-
-	amount := parseFloat(amountStr)
 
 	reference, err := getRequiredField(record, columnMap, "reference")
 	if err != nil {
@@ -438,9 +459,12 @@ func parseExternalTransaction(record []string, columnMap map[string]int, source 
 
 	dateStr, err := getRequiredField(record, columnMap, "date")
 	if err != nil {
-		return model.ExternalTransaction{}, err
+		return model.ExternalTransaction{}, fmt.Errorf("record %q: %w", id, err)
 	}
-	date := parseTime(dateStr)
+	date, err := time.Parse(time.RFC3339, dateStr)
+	if err != nil {
+		return model.ExternalTransaction{}, fmt.Errorf("record %q: invalid date %q (expected RFC3339)", id, dateStr)
+	}
 
 	return model.ExternalTransaction{
 		ID:          id,
@@ -504,20 +528,4 @@ func ProcessJSON(ctx context.Context, uploadID, source string, reader io.Reader,
 	}
 
 	return total, nil
-}
-
-func parseFloat(s string) float64 {
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0
-	}
-	return f
-}
-
-func parseTime(s string) time.Time {
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
 }

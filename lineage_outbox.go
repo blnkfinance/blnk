@@ -80,6 +80,9 @@ func (l *Blnk) PrepareLineageOutbox(ctx context.Context, txn *model.Transaction,
 		SkipQueue:     true,
 		Inflight:      txn.Inflight,
 	}
+	if needsDebit {
+		payload.RequestedAllocation = metaJSON(txn.MetaData, LineageFundAllocation)
+	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		logrus.Errorf("failed to marshal lineage outbox payload: %v", err)

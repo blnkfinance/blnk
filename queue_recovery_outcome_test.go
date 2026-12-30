@@ -78,11 +78,13 @@ func TestQueueRecoveryUnresolvedDuplicateReferenceRemainsRetryable(t *testing.T)
 		return transactionExecutionResult{}, fmt.Errorf("transaction validation failed: %w", conflict)
 	}
 	ds.On("UpdateTransactionMetadata", mock.Anything, parent.TransactionID, mock.MatchedBy(func(meta map[string]interface{}) bool {
-		return meta["recovery_status"] == recoveryStatusFailed && meta["recovery_attempts"] == 1 && meta["customer_note"] == "preserve"
+		_, overwritesNote := meta["customer_note"]
+		return meta["recovery_status"] == recoveryStatusFailed && meta["recovery_attempts"] == 1 && !overwritesNote
 	})).Return(nil).Once()
 	require.ErrorIs(t, p.processStuckTransaction(context.Background(), parent), conflict,
 		"an occupied reference alone does not prove this queued payment has a terminal child")
 	require.Equal(t, 1, calls, "a duplicate result must not cause a second execution attempt")
+	require.Equal(t, "preserve", parent.MetaData["customer_note"])
 	ds.AssertNotCalled(t, "RecordTransaction", mock.Anything, mock.Anything)
 	ds.AssertExpectations(t)
 }

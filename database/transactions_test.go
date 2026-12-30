@@ -318,10 +318,10 @@ func TestGetTransaction_Success(t *testing.T) {
 
 	threeDaysAgo := time.Now().Add(-72 * time.Hour)
 
-	rows := sqlmock.NewRows([]string{"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency", "destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date"}).
-		AddRow("txn123", "src1", "ref123", 1000, 1000, 2, "USD", "dest1", "Test Transaction", "PENDING", time.Now(), metaDataJSON, "parent123", "hash123", threeDaysAgo)
+	rows := sqlmock.NewRows([]string{"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency", "destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date", "scheduled_for"}).
+		AddRow("txn123", "src1", "ref123", 1000, 1000, 2, "USD", "dest1", "Test Transaction", "PENDING", time.Now(), metaDataJSON, "parent123", "hash123", threeDaysAgo, threeDaysAgo)
 
-	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date FROM blnk.transactions WHERE transaction_id = ?").
+	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for FROM blnk.transactions WHERE transaction_id = ?").
 		WithArgs("txn123").
 		WillReturnRows(rows)
 
@@ -332,6 +332,7 @@ func TestGetTransaction_Success(t *testing.T) {
 	assert.Equal(t, "dest1", txn.Destination)
 	assert.Equal(t, "parent123", txn.ParentTransaction)
 	assert.Equal(t, "hash123", txn.Hash)
+	assert.True(t, txn.ScheduledFor.Equal(threeDaysAgo))
 	if assert.NotNil(t, txn.EffectiveDate, "GetTransaction dropped effective_date") {
 		assert.True(t, txn.EffectiveDate.Equal(threeDaysAgo), "expected effective_date %v, got %v", threeDaysAgo, txn.EffectiveDate)
 	}
@@ -351,14 +352,14 @@ func TestGetTransaction_NullParentDoesNotFailScan(t *testing.T) {
 	metaDataJSON, err := json.Marshal(map[string]interface{}{"key": "value"})
 	assert.NoError(t, err)
 
-	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date FROM blnk.transactions WHERE transaction_id = ?").
+	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for FROM blnk.transactions WHERE transaction_id = ?").
 		WithArgs("txn_root").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency",
-			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date",
+			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date", "scheduled_for",
 		}).AddRow(
 			"txn_root", "src1", "ref_root", 1000, "1000", 2, "USD",
-			"dest1", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, "hash_root", nil,
+			"dest1", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, "hash_root", nil, nil,
 		))
 
 	txn, err := ds.GetTransaction(ctx, "txn_root")
@@ -382,7 +383,7 @@ func TestGetTransaction_NotFound(t *testing.T) {
 
 	ds := Datasource{Conn: db}
 
-	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date FROM blnk.transactions WHERE transaction_id = ?").
+	mock.ExpectQuery("SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for FROM blnk.transactions WHERE transaction_id = ?").
 		WithArgs("txn123").
 		WillReturnError(sql.ErrNoRows)
 
@@ -1060,7 +1061,7 @@ func TestGetTransactionByRef_Success(t *testing.T) {
 	metaDataJSON, _ := json.Marshal(metaData)
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1071,15 +1072,16 @@ func TestGetTransactionByRef_Success(t *testing.T) {
 		WithArgs("ref_123").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency",
-			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date",
+			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date", "scheduled_for",
 		}).AddRow(
 			"txn_123", "bln_source", "ref_123", 1000.0, "100000", 100, "USD",
-			"bln_dest", "Test transaction", "APPLIED", time.Now(), metaDataJSON, "", "hash_123", threeDaysAgo,
+			"bln_dest", "Test transaction", "APPLIED", time.Now(), metaDataJSON, "", "hash_123", threeDaysAgo, threeDaysAgo,
 		))
 
 	txn, err := ds.GetTransactionByRef(ctx, "ref_123")
 	assert.NoError(t, err)
 	assert.Equal(t, "txn_123", txn.TransactionID)
+	assert.True(t, txn.ScheduledFor.Equal(threeDaysAgo))
 	if assert.NotNil(t, txn.EffectiveDate, "GetTransactionByRef dropped effective_date") {
 		assert.True(t, txn.EffectiveDate.Equal(threeDaysAgo), "expected effective_date %v, got %v", threeDaysAgo, txn.EffectiveDate)
 	}
@@ -1110,7 +1112,7 @@ func TestGetTransactionByRef_NullParentDoesNotFailScan(t *testing.T) {
 	assert.NoError(t, err)
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1119,10 +1121,10 @@ func TestGetTransactionByRef_NullParentDoesNotFailScan(t *testing.T) {
 		WithArgs("ref_root").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency",
-			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date",
+			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date", "scheduled_for",
 		}).AddRow(
 			"txn_root", "bln_source", "ref_root", 1000.0, "100000", 100, "USD",
-			"bln_dest", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, "hash_root", nil,
+			"bln_dest", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, "hash_root", nil, nil,
 		))
 
 	txn, err := ds.GetTransactionByRef(ctx, "ref_root")
@@ -1142,7 +1144,7 @@ func TestGetTransactionByRef_NotFound(t *testing.T) {
 	ctx := context.Background()
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1171,7 +1173,7 @@ func TestGetTransactionByRef_QueryError(t *testing.T) {
 	ctx := context.Background()
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date, scheduled_for
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -2801,4 +2803,22 @@ func TestGetTransactionsByShadowFor_PreservesEffectiveDate(t *testing.T) {
 	assert.Nil(t, transactions[1].EffectiveDate, "NULL effective_date must stay nil")
 
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDirectSplitLookupUsesLiteralPrefix(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	ds := Datasource{Conn: db}
+	for _, found := range []bool{true, false} {
+		mock.ExpectQuery(`SELECT EXISTS .*starts_with\(leg.reference, \$1\)`).WithArgs("a%_b-").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(found))
+		got, err := ds.HasDirectSplit(t.Context(), "a%_b")
+		require.NoError(t, err)
+		require.Equal(t, found, got)
+	}
+	mock.ExpectQuery("SELECT EXISTS").WillReturnError(sql.ErrConnDone)
+	_, err = ds.HasDirectSplit(t.Context(), "a%_b")
+	require.ErrorIs(t, err, sql.ErrConnDone)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

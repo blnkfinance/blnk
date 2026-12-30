@@ -427,8 +427,12 @@ func (transaction *Transaction) SplitTransactionPrecise(ctx context.Context) ([]
 		attribute.Int("distribution.count", len(ds)),
 	))
 
-	// Use PreciseAmount for distribution calculation
-	precisionInt := int64(transaction.Precision)
+	// Use the same decimal scale persisted with the parent. A direct int64
+	// cast can move minor units between a fixed leg and the remainder.
+	precisionInt, err := strconv.ParseInt(strconv.FormatFloat(transaction.Precision, 'f', -1, 64), 10, 64)
+	if err != nil {
+		return nil, errors.New("split precision must be an integer within int64 range")
+	}
 	distributions, err := CalculateDistributionsPrecise(ctx, transaction.PreciseAmount, ds, precisionInt)
 	if err != nil {
 		span.RecordError(err)
