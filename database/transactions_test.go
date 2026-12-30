@@ -1093,7 +1093,7 @@ func TestGetTransactionByRef_Success(t *testing.T) {
 	metaDataJSON, _ := json.Marshal(metaData)
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, currency, destination, description, status, created_at, meta_data, parent_transaction, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1103,11 +1103,11 @@ func TestGetTransactionByRef_Success(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(query)).
 		WithArgs("ref_123").
 		WillReturnRows(sqlmock.NewRows([]string{
-			"transaction_id", "source", "reference", "amount", "precise_amount", "currency",
-			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "effective_date",
+			"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency",
+			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date",
 		}).AddRow(
-			"txn_123", "bln_source", "ref_123", 1000.0, "100000", "USD",
-			"bln_dest", "Test transaction", "APPLIED", time.Now(), metaDataJSON, "", threeDaysAgo,
+			"txn_123", "bln_source", "ref_123", 1000.0, "100000", 100, "USD",
+			"bln_dest", "Test transaction", "APPLIED", time.Now(), metaDataJSON, "", "hash_123", threeDaysAgo,
 		))
 
 	txn, err := ds.GetTransactionByRef(ctx, "ref_123")
@@ -1121,6 +1121,8 @@ func TestGetTransactionByRef_Success(t *testing.T) {
 	assert.Equal(t, "bln_dest", txn.Destination)
 	assert.Equal(t, "APPLIED", txn.Status)
 	assert.Equal(t, "100000", txn.PreciseAmount.String())
+	assert.Equal(t, float64(100), txn.Precision)
+	assert.Equal(t, "hash_123", txn.Hash)
 
 	err = mock.ExpectationsWereMet()
 	assert.NoError(t, err)
@@ -1141,7 +1143,7 @@ func TestGetTransactionByRef_NullParentDoesNotFailScan(t *testing.T) {
 	assert.NoError(t, err)
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, currency, destination, description, status, created_at, meta_data, parent_transaction, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1149,17 +1151,19 @@ func TestGetTransactionByRef_NullParentDoesNotFailScan(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(query)).
 		WithArgs("ref_root").
 		WillReturnRows(sqlmock.NewRows([]string{
-			"transaction_id", "source", "reference", "amount", "precise_amount", "currency",
-			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "effective_date",
+			"transaction_id", "source", "reference", "amount", "precise_amount", "precision", "currency",
+			"destination", "description", "status", "created_at", "meta_data", "parent_transaction", "hash", "effective_date",
 		}).AddRow(
-			"txn_root", "bln_source", "ref_root", 1000.0, "100000", "USD",
-			"bln_dest", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, nil,
+			"txn_root", "bln_source", "ref_root", 1000.0, "100000", 100, "USD",
+			"bln_dest", "root transaction", "APPLIED", time.Now(), metaDataJSON, nil, "hash_root", nil,
 		))
 
 	txn, err := ds.GetTransactionByRef(ctx, "ref_root")
 	assert.NoError(t, err)
 	assert.Equal(t, "txn_root", txn.TransactionID)
 	assert.Equal(t, "", txn.ParentTransaction)
+	assert.Equal(t, float64(100), txn.Precision)
+	assert.Equal(t, "hash_root", txn.Hash)
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
@@ -1173,7 +1177,7 @@ func TestGetTransactionByRef_NotFound(t *testing.T) {
 	ctx := context.Background()
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, currency, destination, description, status, created_at, meta_data, parent_transaction, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
@@ -1202,7 +1206,7 @@ func TestGetTransactionByRef_QueryError(t *testing.T) {
 	ctx := context.Background()
 
 	query := `
-		SELECT transaction_id, source, reference, amount, precise_amount, currency, destination, description, status, created_at, meta_data, parent_transaction, effective_date
+		SELECT transaction_id, source, reference, amount, precise_amount, precision, currency, destination, description, status, created_at, meta_data, parent_transaction, hash, effective_date
 		FROM blnk.transactions
 		WHERE reference = $1
 	`
