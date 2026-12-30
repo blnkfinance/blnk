@@ -49,9 +49,7 @@ func realInfraConfig(t *testing.T) *config.Configuration {
 			BatchSize:    100,
 			MaxQueueSize: 1000,
 			MaxWorkers:   2,
-			// MockConfig runs validateAndAddDefaults, which interprets a
-			// non-zero LockDuration as SECONDS and multiplies by time.Second.
-			LockDuration: 30,
+			LockDuration: 30 * time.Second,
 		},
 	}
 	config.MockConfig(cfg)

@@ -134,11 +134,57 @@ type ServerConfig struct {
 }
 
 type DataSourceConfig struct {
-	Dns             string        `json:"dns"                envconfig:"BLNK_DATA_SOURCE_DNS"`
-	MaxOpenConns    int           `json:"max_open_conns"     envconfig:"BLNK_DATABASE_MAX_OPEN_CONNS"`
-	MaxIdleConns    int           `json:"max_idle_conns"     envconfig:"BLNK_DATABASE_MAX_IDLE_CONNS"`
+	Dns          string `json:"dns"                envconfig:"BLNK_DATA_SOURCE_DNS"`
+	MaxOpenConns int    `json:"max_open_conns"     envconfig:"BLNK_DATABASE_MAX_OPEN_CONNS"`
+	MaxIdleConns int    `json:"max_idle_conns"     envconfig:"BLNK_DATABASE_MAX_IDLE_CONNS"`
+	// ConnMaxLifetime and ConnMaxIdleTime follow the JSON seconds contract
+	// documented for blnk.json: bare integers are seconds, and strings are Go
+	// durations. See parseJSONSecondsDuration.
 	ConnMaxLifetime time.Duration `json:"conn_max_lifetime"  envconfig:"BLNK_DATABASE_CONN_MAX_LIFETIME"`
 	ConnMaxIdleTime time.Duration `json:"conn_max_idle_time" envconfig:"BLNK_DATABASE_CONN_MAX_IDLE_TIME"`
+}
+
+// MarshalJSON encodes data-source durations with the same contract UnmarshalJSON
+// accepts: whole seconds as integers, otherwise a Go duration string.
+func (d DataSourceConfig) MarshalJSON() ([]byte, error) {
+	type dataSourceConfigAlias DataSourceConfig
+	return json.Marshal(&struct {
+		dataSourceConfigAlias
+		ConnMaxLifetime any `json:"conn_max_lifetime"`
+		ConnMaxIdleTime any `json:"conn_max_idle_time"`
+	}{
+		dataSourceConfigAlias: dataSourceConfigAlias(d),
+		ConnMaxLifetime:       marshalJSONSecondsDuration(d.ConnMaxLifetime),
+		ConnMaxIdleTime:       marshalJSONSecondsDuration(d.ConnMaxIdleTime),
+	})
+}
+
+// UnmarshalJSON decodes DataSourceConfig while reading conn_max_lifetime and
+// conn_max_idle_time by JSON representation rather than as nanoseconds.
+func (d *DataSourceConfig) UnmarshalJSON(data []byte) error {
+	if d == nil {
+		return errors.New("DataSourceConfig: UnmarshalJSON on nil pointer")
+	}
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	type dataSourceConfigAlias DataSourceConfig
+	aux := struct {
+		*dataSourceConfigAlias
+		ConnMaxLifetime json.RawMessage `json:"conn_max_lifetime"`
+		ConnMaxIdleTime json.RawMessage `json:"conn_max_idle_time"`
+	}{
+		dataSourceConfigAlias: (*dataSourceConfigAlias)(d),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if err := applyJSONSecondsDuration(&d.ConnMaxLifetime, "data_source.conn_max_lifetime", aux.ConnMaxLifetime); err != nil {
+		return err
+	}
+	return applyJSONSecondsDuration(&d.ConnMaxIdleTime, "data_source.conn_max_idle_time", aux.ConnMaxIdleTime)
 }
 
 type RedisConfig struct {
@@ -190,9 +236,11 @@ type Notification struct {
 }
 
 type TransactionConfig struct {
-	BatchSize                  int           `json:"batch_size"                    envconfig:"BLNK_TRANSACTION_BATCH_SIZE"`
-	MaxQueueSize               int           `json:"max_queue_size"                envconfig:"BLNK_TRANSACTION_MAX_QUEUE_SIZE"`
-	MaxWorkers                 int           `json:"max_workers"                   envconfig:"BLNK_TRANSACTION_MAX_WORKERS"`
+	BatchSize    int `json:"batch_size"                    envconfig:"BLNK_TRANSACTION_BATCH_SIZE"`
+	MaxQueueSize int `json:"max_queue_size"                envconfig:"BLNK_TRANSACTION_MAX_QUEUE_SIZE"`
+	MaxWorkers   int `json:"max_workers"                   envconfig:"BLNK_TRANSACTION_MAX_WORKERS"`
+	// LockDuration and LockWaitTimeout use the same JSON seconds contract as
+	// the other documented integer-second fields. See parseJSONSecondsDuration.
 	LockDuration               time.Duration `json:"lock_duration"                 envconfig:"BLNK_TRANSACTION_LOCK_DURATION"`
 	LockWaitTimeout            time.Duration `json:"lock_wait_timeout"             envconfig:"BLNK_TRANSACTION_LOCK_WAIT_TIMEOUT"`
 	IndexQueuePrefix           string        `json:"index_queue_prefix"            envconfig:"BLNK_TRANSACTION_INDEX_QUEUE_PREFIX"`
@@ -216,11 +264,93 @@ type TransactionConfig struct {
 	QueuedSaveFlushers int `json:"queued_save_flushers" envconfig:"BLNK_TRANSACTION_QUEUED_SAVE_FLUSHERS"`
 }
 
+// MarshalJSON encodes lock durations with the JSON seconds contract.
+func (t TransactionConfig) MarshalJSON() ([]byte, error) {
+	type transactionConfigAlias TransactionConfig
+	return json.Marshal(&struct {
+		transactionConfigAlias
+		LockDuration    any `json:"lock_duration"`
+		LockWaitTimeout any `json:"lock_wait_timeout"`
+	}{
+		transactionConfigAlias: transactionConfigAlias(t),
+		LockDuration:           marshalJSONSecondsDuration(t.LockDuration),
+		LockWaitTimeout:        marshalJSONSecondsDuration(t.LockWaitTimeout),
+	})
+}
+
+// UnmarshalJSON decodes TransactionConfig while reading lock_duration and
+// lock_wait_timeout by JSON representation. Nested hash_chain durations are
+// decoded by HashChainConfig.UnmarshalJSON. Fields pre-seeded before decoding
+// (such as EnableCoalescing) stay intact when omitted from the JSON input.
+func (t *TransactionConfig) UnmarshalJSON(data []byte) error {
+	if t == nil {
+		return errors.New("TransactionConfig: UnmarshalJSON on nil pointer")
+	}
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	type transactionConfigAlias TransactionConfig
+	aux := struct {
+		*transactionConfigAlias
+		LockDuration    json.RawMessage `json:"lock_duration"`
+		LockWaitTimeout json.RawMessage `json:"lock_wait_timeout"`
+	}{
+		transactionConfigAlias: (*transactionConfigAlias)(t),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if err := applyJSONSecondsDuration(&t.LockDuration, "transaction.lock_duration", aux.LockDuration); err != nil {
+		return err
+	}
+	return applyJSONSecondsDuration(&t.LockWaitTimeout, "transaction.lock_wait_timeout", aux.LockWaitTimeout)
+}
+
 type ReconciliationConfig struct {
-	DefaultStrategy  string        `json:"default_strategy"  envconfig:"BLNK_RECONCILIATION_DEFAULT_STRATEGY"`
-	ProgressInterval int           `json:"progress_interval" envconfig:"BLNK_RECONCILIATION_PROGRESS_INTERVAL"`
-	MaxRetries       int           `json:"max_retries"       envconfig:"BLNK_RECONCILIATION_MAX_RETRIES"`
-	RetryDelay       time.Duration `json:"retry_delay"       envconfig:"BLNK_RECONCILIATION_RETRY_DELAY"`
+	DefaultStrategy  string `json:"default_strategy"  envconfig:"BLNK_RECONCILIATION_DEFAULT_STRATEGY"`
+	ProgressInterval int    `json:"progress_interval" envconfig:"BLNK_RECONCILIATION_PROGRESS_INTERVAL"`
+	MaxRetries       int    `json:"max_retries"       envconfig:"BLNK_RECONCILIATION_MAX_RETRIES"`
+	// RetryDelay is documented as integer seconds in blnk.json. See
+	// parseJSONSecondsDuration.
+	RetryDelay time.Duration `json:"retry_delay" envconfig:"BLNK_RECONCILIATION_RETRY_DELAY"`
+}
+
+// MarshalJSON encodes retry_delay with the JSON seconds contract.
+func (r ReconciliationConfig) MarshalJSON() ([]byte, error) {
+	type reconciliationConfigAlias ReconciliationConfig
+	return json.Marshal(&struct {
+		reconciliationConfigAlias
+		RetryDelay any `json:"retry_delay"`
+	}{
+		reconciliationConfigAlias: reconciliationConfigAlias(r),
+		RetryDelay:                marshalJSONSecondsDuration(r.RetryDelay),
+	})
+}
+
+// UnmarshalJSON decodes ReconciliationConfig while reading retry_delay by JSON
+// representation rather than as nanoseconds.
+func (r *ReconciliationConfig) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return errors.New("ReconciliationConfig: UnmarshalJSON on nil pointer")
+	}
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	type reconciliationConfigAlias ReconciliationConfig
+	aux := struct {
+		*reconciliationConfigAlias
+		RetryDelay json.RawMessage `json:"retry_delay"`
+	}{
+		reconciliationConfigAlias: (*reconciliationConfigAlias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	return applyJSONSecondsDuration(&r.RetryDelay, "reconciliation.retry_delay", aux.RetryDelay)
 }
 
 type QueueConfig struct {
@@ -261,25 +391,81 @@ type QueueConfig struct {
 }
 
 const (
-	maxHotPairTTLSeconds = int64(math.MaxInt64 / time.Second)
-	minHotPairTTLSeconds = int64(math.MinInt64 / time.Second)
+	maxJSONDurationSeconds = int64(math.MaxInt64 / time.Second)
+	minJSONDurationSeconds = int64(math.MinInt64 / time.Second)
+	maxHotPairTTLSeconds   = maxJSONDurationSeconds
+	minHotPairTTLSeconds   = minJSONDurationSeconds
 )
+
+// parseJSONSecondsDuration decodes one JSON duration field by representation.
+// Bare integers are seconds, matching the documented blnk.json contract already
+// used for transaction.lock_duration, lock_wait_timeout, and queue.hot_pair_ttl.
+// Strings use Go duration syntax via time.ParseDuration, so values such as
+// "30m" and "500ms" are accepted. Nanosecond integers are not a JSON form: a
+// count of seconds that cannot fit in time.Duration is rejected at startup
+// instead of being silently rescaled. Environment overrides keep Go duration
+// syntax through envconfig, and programmatic time.Duration values are used
+// verbatim. omitted and null leave the field unchanged.
+func parseJSONSecondsDuration(field string, raw json.RawMessage) (time.Duration, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false, nil
+	}
+
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, false, fmt.Errorf("invalid %s: %w", field, err)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid %s %q: %w", field, s, err)
+		}
+		return d, true, nil
+	}
+
+	var seconds int64
+	if err := json.Unmarshal(trimmed, &seconds); err != nil {
+		return 0, false, fmt.Errorf("invalid %s %s: %w", field, string(trimmed), err)
+	}
+	if seconds > maxJSONDurationSeconds || seconds < minJSONDurationSeconds {
+		return 0, false, fmt.Errorf("%s %d seconds overflows time.Duration", field, seconds)
+	}
+	return time.Duration(seconds) * time.Second, true, nil
+}
+
+func applyJSONSecondsDuration(dst *time.Duration, field string, raw json.RawMessage) error {
+	d, ok, err := parseJSONSecondsDuration(field, raw)
+	if err != nil {
+		return err
+	}
+	if ok {
+		*dst = d
+	}
+	return nil
+}
+
+// marshalJSONSecondsDuration encodes a duration with the same JSON contract
+// parseJSONSecondsDuration accepts: whole seconds as integers, otherwise a Go
+// duration string.
+func marshalJSONSecondsDuration(d time.Duration) any {
+	if d%time.Second != 0 {
+		return d.String()
+	}
+	return int64(d / time.Second)
+}
 
 // MarshalJSON encodes QueueConfig using the same hot_pair_ttl contract accepted
 // by UnmarshalJSON: zero and whole-second values encode as integer seconds, and
 // sub-second values encode as Go duration strings.
 func (q QueueConfig) MarshalJSON() ([]byte, error) {
 	type queueConfigAlias QueueConfig
-	var ttl any = int64(q.HotPairTTL / time.Second)
-	if q.HotPairTTL%time.Second != 0 {
-		ttl = q.HotPairTTL.String()
-	}
 	return json.Marshal(&struct {
 		queueConfigAlias
 		HotPairTTL any `json:"hot_pair_ttl"`
 	}{
 		queueConfigAlias: queueConfigAlias(q),
-		HotPairTTL:       ttl,
+		HotPairTTL:       marshalJSONSecondsDuration(q.HotPairTTL),
 	})
 }
 
@@ -307,33 +493,7 @@ func (q *QueueConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	rawTTL := bytes.TrimSpace(aux.HotPairTTL)
-	if len(rawTTL) == 0 || bytes.Equal(rawTTL, []byte("null")) {
-		return nil
-	}
-
-	if rawTTL[0] == '"' {
-		var s string
-		if err := json.Unmarshal(rawTTL, &s); err != nil {
-			return fmt.Errorf("invalid queue.hot_pair_ttl: %w", err)
-		}
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return fmt.Errorf("invalid queue.hot_pair_ttl %q: %w", s, err)
-		}
-		q.HotPairTTL = d
-		return nil
-	}
-
-	var seconds int64
-	if err := json.Unmarshal(rawTTL, &seconds); err != nil {
-		return fmt.Errorf("invalid queue.hot_pair_ttl %s: %w", string(rawTTL), err)
-	}
-	if seconds > maxHotPairTTLSeconds || seconds < minHotPairTTLSeconds {
-		return fmt.Errorf("queue.hot_pair_ttl %d seconds overflows time.Duration", seconds)
-	}
-	q.HotPairTTL = time.Duration(seconds) * time.Second
-	return nil
+	return applyJSONSecondsDuration(&q.HotPairTTL, "queue.hot_pair_ttl", aux.HotPairTTL)
 }
 
 type Configuration struct {
@@ -367,10 +527,55 @@ type Configuration struct {
 // to turn it off. Chaining is safe to run on every instance: instances take
 // turns on a database lock, so a transaction is sealed exactly once.
 type HashChainConfig struct {
-	Enabled       bool          `json:"enabled"        envconfig:"BLNK_TRANSACTION_HASHCHAIN_ENABLED"`
+	Enabled bool `json:"enabled"        envconfig:"BLNK_TRANSACTION_HASHCHAIN_ENABLED"`
+	// PollInterval and TrailingDelay are documented as integer seconds in
+	// blnk.json. See parseJSONSecondsDuration.
 	PollInterval  time.Duration `json:"poll_interval"  envconfig:"BLNK_TRANSACTION_HASHCHAIN_POLL_INTERVAL"`
 	BatchSize     int           `json:"batch_size"     envconfig:"BLNK_TRANSACTION_HASHCHAIN_BATCH_SIZE"`
 	TrailingDelay time.Duration `json:"trailing_delay" envconfig:"BLNK_TRANSACTION_HASHCHAIN_TRAILING_DELAY"`
+}
+
+// MarshalJSON encodes hash-chain durations with the JSON seconds contract.
+func (h HashChainConfig) MarshalJSON() ([]byte, error) {
+	type hashChainConfigAlias HashChainConfig
+	return json.Marshal(&struct {
+		hashChainConfigAlias
+		PollInterval  any `json:"poll_interval"`
+		TrailingDelay any `json:"trailing_delay"`
+	}{
+		hashChainConfigAlias: hashChainConfigAlias(h),
+		PollInterval:         marshalJSONSecondsDuration(h.PollInterval),
+		TrailingDelay:        marshalJSONSecondsDuration(h.TrailingDelay),
+	})
+}
+
+// UnmarshalJSON decodes HashChainConfig while reading poll_interval and
+// trailing_delay by JSON representation. Enabled stays intact when omitted so
+// the loader can seed the default-on value before the file is read.
+func (h *HashChainConfig) UnmarshalJSON(data []byte) error {
+	if h == nil {
+		return errors.New("HashChainConfig: UnmarshalJSON on nil pointer")
+	}
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	type hashChainConfigAlias HashChainConfig
+	aux := struct {
+		*hashChainConfigAlias
+		PollInterval  json.RawMessage `json:"poll_interval"`
+		TrailingDelay json.RawMessage `json:"trailing_delay"`
+	}{
+		hashChainConfigAlias: (*hashChainConfigAlias)(h),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if err := applyJSONSecondsDuration(&h.PollInterval, "transaction.hash_chain.poll_interval", aux.PollInterval); err != nil {
+		return err
+	}
+	return applyJSONSecondsDuration(&h.TrailingDelay, "transaction.hash_chain.trailing_delay", aux.TrailingDelay)
 }
 
 func (cnf *Configuration) RemoteMonitoringDSN() string {
@@ -584,15 +789,11 @@ func (cnf *Configuration) setTransactionDefaults() {
 	if cnf.Transaction.MaxWorkers == 0 {
 		cnf.Transaction.MaxWorkers = defaultTransaction.MaxWorkers
 	}
-	if cnf.Transaction.LockDuration == 0 {
+	if cnf.Transaction.LockDuration <= 0 {
 		cnf.Transaction.LockDuration = defaultTransaction.LockDuration
-	} else if cnf.Transaction.LockDuration > 0 && cnf.Transaction.LockDuration < time.Second {
-		cnf.Transaction.LockDuration = cnf.Transaction.LockDuration * time.Second
 	}
-	if cnf.Transaction.LockWaitTimeout == 0 {
+	if cnf.Transaction.LockWaitTimeout <= 0 {
 		cnf.Transaction.LockWaitTimeout = defaultTransaction.LockWaitTimeout
-	} else if cnf.Transaction.LockWaitTimeout > 0 && cnf.Transaction.LockWaitTimeout < time.Second {
-		cnf.Transaction.LockWaitTimeout = cnf.Transaction.LockWaitTimeout * time.Second
 	}
 	if cnf.Transaction.IndexQueuePrefix == "" {
 		cnf.Transaction.IndexQueuePrefix = defaultTransaction.IndexQueuePrefix
