@@ -911,6 +911,33 @@ func TestAuthMiddleware_ReadScopedKeysCanPOSTQueryRoutes(t *testing.T) {
 	}
 }
 
+func TestMissingIncludeReadPermission(t *testing.T) {
+	tests := []struct {
+		name     string
+		route    string
+		includes []string
+		scopes   []string
+		want     Resource
+	}{
+		{name: "balance without includes", route: "/balances/:id", scopes: []string{"balances:read"}},
+		{name: "balance identity requires identity read", route: "/balances/:id", includes: []string{"identity"}, scopes: []string{"balances:read"}, want: ResourceIdentities},
+		{name: "each include requires its own read scope", route: "/balances/:id", includes: []string{"identity", "ledger"}, scopes: []string{"balances:read", "identities:read"}, want: ResourceLedgers},
+		{name: "account balance requires balance read", route: "/accounts/:id", includes: []string{"balance"}, scopes: []string{"accounts:read"}, want: ResourceBalances},
+		{name: "account identity requires identity read", route: "/accounts/:id", includes: []string{"identity"}, scopes: []string{"accounts:read"}, want: ResourceIdentities},
+		{name: "account ledger requires ledger read", route: "/accounts/:id", includes: []string{"ledger"}, scopes: []string{"accounts:read"}, want: ResourceLedgers},
+		{name: "wildcard read covers account includes", route: "/accounts/:id", includes: []string{"balance", "ledger", "identity"}, scopes: []string{"*:read"}},
+		{name: "unrelated route ignores include", route: "/balances", includes: []string{"ledger"}, scopes: []string{"balances:read"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := missingIncludeReadPermission(tt.route, tt.includes, tt.scopes)
+			if got != tt.want {
+				t.Errorf("missing resource = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAuthorizeSearchCollections(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
