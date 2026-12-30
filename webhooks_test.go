@@ -17,6 +17,10 @@ limitations under the License.
 package blnk
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -25,8 +29,11 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/blnkfinance/blnk/config"
+	"github.com/blnkfinance/blnk/model"
+	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // MockConfigFetcher is a mock for the config fetching
@@ -263,4 +270,48 @@ func TestProcessWebhookWithReusedClient(t *testing.T) {
 	clientMutex.Lock()
 	assert.Same(t, clientUsed, blnk.httpClient, "Should use the same HTTP client instance")
 	clientMutex.Unlock()
+}
+
+func TestProcessWebhook_KeepsLargeAmountsExact(t *testing.T) {
+	bodies := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		bodies <- string(body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	mr := miniredis.RunT(t)
+	config.ConfigStore.Store(&config.Configuration{
+		Redis:        config.RedisConfig{Dns: mr.Addr()},
+		Queue:        config.QueueConfig{WebhookQueue: "webhook_queue", NumberOfQueues: 1},
+		Notification: config.Notification{Webhook: config.WebhookConfig{Url: server.URL}},
+	})
+	b, err := NewBlnk(nil)
+	require.NoError(t, err)
+	defer func() { _ = b.Close() }()
+
+	// Above 2^53 a float64 can't hold every integer.
+	amount, ok := new(big.Int).SetString("1234567890123456789", 10)
+	require.True(t, ok)
+	payload, err := json.Marshal(NewWebhook{
+		Event:   "transaction.applied",
+		Payload: &model.Transaction{TransactionID: "txn_1", PreciseAmount: amount},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, b.ProcessWebhook(context.Background(), asynq.NewTask("webhook_queue", payload)))
+	assert.Contains(t, <-bodies, `"precise_amount":1234567890123456789`)
+}
+
+func TestMetadataUpdatedWebhookData_KeepsLargeBalancesExact(t *testing.T) {
+	amount, ok := new(big.Int).SetString("1234567890123456789", 10)
+	require.True(t, ok)
+
+	data, err := metadataUpdatedWebhookData(&model.Balance{BalanceID: "bln_1", Balance: amount})
+	require.NoError(t, err)
+	body, err := json.Marshal(data)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"balance":1234567890123456789`)
 }

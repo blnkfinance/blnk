@@ -174,12 +174,17 @@ func (b *Blnk) ProcessWebhook(_ context.Context, task *asynq.Task) error {
 	if conf.Notification.Webhook.Url == "" {
 		return nil
 	}
-	var payload NewWebhook
+	// Keep data as the bytes that were queued. Decoding it into an interface{}
+	// turns every number into a float64, which rounds amounts above 2^53.
+	var payload struct {
+		Event string          `json:"event"`
+		Data  json.RawMessage `json:"data"`
+	}
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		logrus.Errorf("Error unmarshaling task payload: %v", err)
 		return err
 	}
-	err = processHTTP(payload, b.httpClient)
+	err = processHTTP(NewWebhook{Event: payload.Event, Payload: payload.Data}, b.httpClient)
 	if err != nil {
 		return err
 	}
