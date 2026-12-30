@@ -67,7 +67,7 @@ func TestHashChain_OnByDefault(t *testing.T) {
 }
 
 func TestHashChain_OnWhenOnlyTuningIsSet(t *testing.T) {
-	hc := loadHashChainConfig(t, `{"hash_chain": {"batch_size": 250, "poll_interval": 2000000000}}`, nil)
+	hc := loadHashChainConfig(t, `{"hash_chain": {"batch_size": 250, "poll_interval": 2}}`, nil)
 	if !hc.Enabled {
 		t.Fatal("setting tuning values without \"enabled\" must not switch the chain off")
 	}

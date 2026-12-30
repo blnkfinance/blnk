@@ -104,7 +104,7 @@ func TestValidateAndAddDefaults_TransactionLockWaitTimeout(t *testing.T) {
 			Dns: "localhost:6379",
 		},
 		Transaction: TransactionConfig{
-			LockWaitTimeout: 12,
+			LockWaitTimeout: 12 * time.Second,
 		},
 	}
 	withTestAuth(&cnf)
@@ -162,7 +162,7 @@ func TestLoadConfigFromFile(t *testing.T) {
 			Dns: "temp-redis",
 		},
 		Transaction: TransactionConfig{
-			LockWaitTimeout: 7,
+			LockWaitTimeout: 7 * time.Second,
 		},
 		Server: ServerConfig{
 			Secure:    true,
