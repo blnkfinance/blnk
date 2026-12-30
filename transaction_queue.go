@@ -382,6 +382,12 @@ func (l *Blnk) prepareQueuedLegs(ctx context.Context, legs []*model.Transaction)
 		if prepared[i], err = l.prepareTransactionForQueue(ctx, leg.Clone()); err != nil {
 			return nil, &postingError{leg: i, err: err}
 		}
+		// Resolve @indicators before this check: a destination alias of the
+		// source is a self-transfer, and accepting it would queue a leg the
+		// worker can never apply.
+		if prepared[i].Source == prepared[i].Destination {
+			return nil, &postingError{leg: i, err: fmt.Errorf("source and destination cannot be the same balance")}
+		}
 	}
 	return prepared, nil
 }

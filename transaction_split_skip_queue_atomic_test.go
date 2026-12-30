@@ -239,6 +239,37 @@ func TestSkipQueueSplitLateFailureLeavesNoIndicatorBalance(t *testing.T) {
 	}
 }
 
+func TestQueuedSplitRejectsResolvedSelfTransfer(t *testing.T) {
+	b, ds := newCoreTestBlnk(t)
+	isolateSplitAcceptanceQueue(t, b)
+	ctx := context.Background()
+	source, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: GeneralLedgerID, Indicator: "@" + model.GenerateUUIDWithSuffix("alias")})
+	require.NoError(t, err)
+	_, dest := newBalancePair(t, ds)
+	txn := &model.Transaction{
+		Source: source.BalanceID, Amount: 100, Currency: "USD", Precision: 100, AllowOverdraft: true,
+		Reference: model.GenerateUUIDWithSuffix("alias"),
+		Destinations: []model.Distribution{
+			{Identifier: dest.BalanceID, Distribution: "50%"},
+			{Identifier: source.Indicator, Distribution: "50%"},
+		},
+	}
+	_, err = b.QueueTransaction(ctx, txn)
+	require.Error(t, err, "a queued split that pays its source through an indicator alias must be refused")
+	require.ErrorContains(t, err, "source and destination cannot be the same balance")
+
+	children, err := ds.GetTransactionsByParent(ctx, txn.TransactionID, 10, 0)
+	require.NoError(t, err)
+	require.Empty(t, children, "a refused split must persist no legs")
+
+	after, err := ds.GetBalanceByIDLite(source.BalanceID)
+	require.NoError(t, err)
+	require.Equal(t, "0", after.Balance.String())
+	destAfter, err := ds.GetBalanceByIDLite(dest.BalanceID)
+	require.NoError(t, err)
+	require.Equal(t, "0", destAfter.Balance.String())
+}
+
 func TestConcurrentSkipQueueSplitsShareNewIndicatorBalances(t *testing.T) {
 	const splits = 8
 	b, ds := newCoreTestBlnk(t)
