@@ -18,6 +18,7 @@ const (
 	LineageTypeCredit       = "credit"
 	LineageTypeDebit        = "debit"
 	LineageTypeBoth         = "both"
+	LineageTypeRefundCredit = "refund_credit"
 	LineageTypeShadowCommit = "shadow_commit"
 	LineageTypeShadowVoid   = "shadow_void"
 )

@@ -198,9 +198,11 @@ type lineage interface {
 	DeleteLineageMapping(ctx context.Context, id int64) error                                                   // Deletes a lineage mapping
 
 	// Outbox methods for atomic lineage processing
-	InsertLineageOutboxInTx(ctx context.Context, tx *sql.Tx, outbox *model.LineageOutbox) error                              // Inserts outbox entry within a transaction
-	InsertLineageOutbox(ctx context.Context, outbox *model.LineageOutbox) error                                              // Inserts outbox entry directly (for shadow work)
-	UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error                              // Persists a planned allocation without changing delivery state
+	InsertLineageOutboxInTx(ctx context.Context, tx *sql.Tx, outbox *model.LineageOutbox) error // Inserts outbox entry within a transaction
+	InsertLineageOutbox(ctx context.Context, outbox *model.LineageOutbox) error                 // Inserts outbox entry directly (for shadow work)
+	UpdateLineageOutboxPayload(ctx context.Context, transactionID string, payload []byte) error // Persists a planned allocation without changing delivery state
+	SaveInitialLineagePlan(ctx context.Context, transactionID string, plan []byte) ([]byte, error)
+	EnsureInitialLineageMapping(ctx context.Context, mapping model.LineageMapping) error
 	ClaimPendingOutboxEntries(ctx context.Context, batchSize int, lockDuration time.Duration) ([]model.LineageOutbox, error) // Claims pending entries for processing
 	MarkOutboxCompleted(ctx context.Context, id int64) error                                                                 // Marks an outbox entry as completed
 	MarkOutboxFailed(ctx context.Context, id int64, errMsg string) error                                                     // Marks an outbox entry as failed
