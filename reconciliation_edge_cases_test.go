@@ -93,6 +93,28 @@ func TestRecon_MatchesGroup_ExactDecimalSumsAtZeroTolerance(t *testing.T) {
 		"59.99 must not match 60.00 at zero tolerance")
 }
 
+func TestRecon_MatchesGroup_PreservesMinorUnitsAcrossPrecisions(t *testing.T) {
+	b := &Blnk{}
+	group := []*model.Transaction{
+		{PreciseAmount: big.NewInt(100), Precision: 100, Amount: 1, Currency: "USD"},
+		{PreciseAmount: big.NewInt(1), Precision: 1e18, Amount: 1e-18, Currency: "ETH"},
+	}
+	match := func(single *model.Transaction, operator string, drift float64) bool {
+		return b.matchesGroup(single, group, []model.MatchingRule{{Criteria: []model.MatchingCriteria{
+			{Field: "amount", Operator: operator, AllowableDrift: drift},
+		}}})
+	}
+	one := &model.Transaction{Amount: 1}
+	require.False(t, match(one, "equals", 0), "1 must not equal 1+1e-18 at zero tolerance")
+	require.True(t, match(one, "less_than", 0))
+	require.True(t, match(one, "equals", 1e-18))
+	require.False(t, match(one, "equals", 9e-19))
+	exact := &model.Transaction{Amount: 1, PreciseAmount: big.NewInt(1_000_000_000_000_000_001), Precision: 1e18}
+	require.True(t, match(exact, "equals", 0))
+	require.False(t, match(exact, "greater_than", 0))
+	require.False(t, match(exact, "less_than", 0))
+}
+
 func TestRecon_MatchesEighteenDecimalAmountsAtZeroTolerance(t *testing.T) {
 	b := &Blnk{}
 	rules := []model.MatchingRule{{Criteria: []model.MatchingCriteria{{Field: "amount", Operator: "equals"}}}}
