@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -319,7 +320,9 @@ func (l *Blnk) processSingleTransaction(ctx context.Context, transaction *model.
 // either every leg is accepted or none is, and returns their queue copies.
 func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*model.Transaction, originalTxnID, originalRef string) ([]*model.Transaction, error) {
 	updateSplitTransactions(transactions, originalTxnID, originalRef)
-	tasks, err := l.saveQueuedLegs(ctx, transactions)
+	// The worker rejects a leg that rounds to zero, which would fail the whole
+	// atomic split, so it is not recorded, as on the direct path.
+	tasks, err := l.saveQueuedLegs(ctx, transactions, transactions[0].Atomic)
 	if leg, ok := failedLeg(err); ok {
 		return nil, fmt.Errorf("failed to prepare split transaction %d: %w", leg, err)
 	}
@@ -329,12 +332,16 @@ func (l *Blnk) processSplitTransactions(ctx context.Context, transactions []*mod
 // saveQueuedLegs saves legs that belong together as QUEUED in one write, and
 // returns their queue copies. An error names the leg that stopped it, when one
 // did (see failedLeg), and leaves none of them behind for recovery to post.
-func (l *Blnk) saveQueuedLegs(ctx context.Context, legs []*model.Transaction) ([]*model.Transaction, error) {
+// With dropZero, legs that round to zero are checked but not saved.
+func (l *Blnk) saveQueuedLegs(ctx context.Context, legs []*model.Transaction, dropZero bool) ([]*model.Transaction, error) {
 	// Check every leg before resolving @indicators. prepareQueuedLegs creates a
 	// missing indicator balance, so a later unknown id or reused reference
 	// would otherwise leave that empty row behind.
 	if err := l.validateQueuedLegs(ctx, legs); err != nil {
 		return nil, err
+	}
+	if dropZero {
+		legs = slices.DeleteFunc(slices.Clone(legs), isZeroPreciseAmount)
 	}
 	prepared, err := l.prepareQueuedLegs(ctx, legs)
 	if err != nil {

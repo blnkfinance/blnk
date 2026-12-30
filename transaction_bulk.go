@@ -167,7 +167,7 @@ func (l *Blnk) queueAtomicBulk(ctx context.Context, transactions []*model.Transa
 	}
 	var tasks []*model.Transaction
 	err = l.withQueuedSaveSlot(ctx, func(ctx context.Context) (err error) {
-		tasks, err = l.saveQueuedLegs(ctx, bulk.legs)
+		tasks, err = l.saveQueuedLegs(ctx, bulk.legs, false)
 		return err
 	})
 	if err != nil {
@@ -388,28 +388,42 @@ func atomicBatchProgressKey(batchID string) string { return "atomic-batch-progre
 func atomicBatchPendingKey(batchID string) string  { return "atomic-batch-pending:" + batchID }
 
 // queuedAtomicBatchID returns the batch id of txn when it is a queued item of
-// an atomic bulk request, or a queued leg of an atomic split, whose batch id is
-// the id of the split. For a single payment it is the payment's own id. A refund
-// is not atomic, so it is not taken for a batch item.
+// an atomic bulk request. A refund of such an item copies its metadata, but
+// the rollback applies its refunds directly, and a queued refund gets its own
+// QUEUED_PARENT_TRANSACTION, so a refund is not taken for a batch item.
 func queuedAtomicBatchID(txn *model.Transaction) (string, bool) {
 	if !txn.Atomic || txn.MetaData == nil {
 		return "", false
 	}
 	batchID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
-	if batchID == "" {
+	if !strings.HasPrefix(batchID, "bulk_") {
 		return "", false
 	}
 	return batchID, true
 }
 
+// queuedAtomicSplitID returns the id of the atomic split when txn is the queue
+// copy of one of its legs. A single payment is no split: its queue copy has the
+// payment itself as parent.
+func queuedAtomicSplitID(txn *model.Transaction) (string, bool) {
+	if !txn.Atomic || txn.MetaData == nil {
+		return "", false
+	}
+	splitID, _ := txn.MetaData["QUEUED_PARENT_TRANSACTION"].(string)
+	return splitID, splitID != "" && splitID != txn.ParentTransaction
+}
+
 // WithQueuedAtomicBatch runs process for one queued item of an atomic bulk
-// request while holding the batch lock, and tells it whether the batch has
-// already failed: a scheduled item, or one queued by a version that enqueued
-// items separately. When one is rejected, the rollback thus sees every item
-// applied before it, and no item is applied after it. Any other transaction
-// runs process directly.
+// request or split while holding the batch lock, and tells it whether the batch
+// has already failed: a leg of a split, a scheduled item, or one queued by a
+// version that enqueued items separately. When one is rejected, the rollback
+// thus sees every item applied before it, and no item is applied after it. Any
+// other transaction runs process directly.
 func (l *Blnk) WithQueuedAtomicBatch(ctx context.Context, txn *model.Transaction, process func(batchFailed bool) error) error {
 	batchID, ok := queuedAtomicBatchID(txn)
+	if !ok {
+		batchID, ok = queuedAtomicSplitID(txn)
+	}
 	if !ok {
 		return process(false)
 	}

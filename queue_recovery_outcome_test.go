@@ -124,6 +124,27 @@ func TestQueueRecoveryAtomicSiblingLookupFailureRemainsRetryable(t *testing.T) {
 	ds.AssertExpectations(t)
 }
 
+// Recovery of a split leg waits its turn like the worker does: while another leg
+// of the same atomic split is being applied, it posts nothing and tries later.
+func TestRecoveryOfAtomicSplitLegTakesTheBatchLock(t *testing.T) {
+	ds := new(dbmocks.MockDataSource)
+	leg := positiveStuckTxn()
+	leg.Atomic = true
+	leg.ParentTransaction = "txn_atomic_parent"
+	leg.MetaData["QUEUED_PARENT_TRANSACTION"] = "txn_atomic_parent"
+	b, _, _ := setupMetadataQueuesBlnk(t, ds, "")
+	require.NoError(t, b.redis.Set(context.Background(), atomicBatchLockKey("txn_atomic_parent"), "another leg", time.Minute).Err())
+	b.Config().Transaction.LockDuration = time.Minute
+	b.Config().Transaction.LockWaitTimeout = 0
+	p := NewQueuedTransactionRecoveryProcessor(b)
+	p.processQueuedTransaction = func(context.Context, *model.Transaction, bool) (transactionExecutionResult, error) {
+		t.Fatal("a leg must not be applied while another holds the batch lock")
+		return transactionExecutionResult{}, nil
+	}
+	require.ErrorContains(t, p.processStuckTransaction(context.Background(), leg), "failed to acquire lock for atomic batch")
+	ds.AssertExpectations(t)
+}
+
 func TestRecoveryAtomicFailureSurvivesLostRedisMarker(t *testing.T) {
 	ctx := context.Background()
 	b, ds := newCoreTestBlnk(t)
