@@ -806,11 +806,36 @@ func (d Datasource) FetchAndGroupExternalTransactions(ctx context.Context, uploa
 	return groupedTransactions, nil
 }
 
-func groupedExternalTransactionsQuery(groupCriteria string) (string, bool) {
+// groupedExternalTransactionColumn maps a grouping criterion to a constant SQL
+// column identifier. Returning a literal keeps request data out of the interpolated query.
+func groupedExternalTransactionColumn(groupCriteria string) (string, bool) {
 	switch groupCriteria {
-	case "id", "amount", "reference", "currency", "description", "date", "source":
-		// Paginate by group key so a multi-row group is never split across pages.
-		return fmt.Sprintf(`
+	case "id":
+		return "id", true
+	case "amount":
+		return "amount", true
+	case "reference":
+		return "reference", true
+	case "currency":
+		return "currency", true
+	case "description":
+		return "description", true
+	case "date":
+		return "date", true
+	case "source":
+		return "source", true
+	default:
+		return "", false
+	}
+}
+
+func groupedExternalTransactionsQuery(groupCriteria string) (string, bool) {
+	column, ok := groupedExternalTransactionColumn(groupCriteria)
+	if !ok {
+		return "", false
+	}
+	// Paginate by group key so a multi-row group is never split across pages.
+	return fmt.Sprintf(`
         SELECT %[1]s::text AS group_key, id, amount, reference, currency, description, date, source
         FROM blnk.external_transactions
         WHERE upload_id = $1 AND %[1]s::text IN (
@@ -821,8 +846,5 @@ func groupedExternalTransactionsQuery(groupCriteria string) (string, bool) {
             LIMIT $2 OFFSET $3
         )
         ORDER BY %[1]s::text, id
-    `, groupCriteria), true
-	default:
-		return "", false
-	}
+    `, column), true
 }
