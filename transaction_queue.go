@@ -515,6 +515,9 @@ func createQueueCopy(persistedTxn *model.Transaction, originalRef string) *model
 	if persistedTxn.MetaData != nil {
 		queueTxn.MetaData = cloneMetadata(persistedTxn.MetaData)
 	}
+	// Postgres rows keep inflight, atomic and overdraft flags in metadata.
+	// Restore them so a copy of an accepted row still describes that payment.
+	restoreTransactionFlagsFromMetadata(&queueTxn)
 	return &queueTxn
 }
 
