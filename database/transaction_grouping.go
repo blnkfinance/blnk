@@ -246,11 +246,38 @@ func (d Datasource) GroupTransactions(ctx context.Context, groupCriteria string,
 	return groupedTransactions, nil
 }
 
-func groupedTransactionsQuery(groupCriteria string) (string, bool) {
+// groupedTransactionColumn maps a grouping criterion to a constant SQL column
+// identifier. Returning a literal keeps request data out of the interpolated query.
+func groupedTransactionColumn(groupCriteria string) (string, bool) {
 	switch groupCriteria {
-	case "transaction_id", "parent_transaction", "source", "reference", "currency", "destination", "status", "created_at":
-		// Paginate by group key so a multi-row group is never split across pages.
-		return fmt.Sprintf(`
+	case "transaction_id":
+		return "transaction_id", true
+	case "parent_transaction":
+		return "parent_transaction", true
+	case "source":
+		return "source", true
+	case "reference":
+		return "reference", true
+	case "currency":
+		return "currency", true
+	case "destination":
+		return "destination", true
+	case "status":
+		return "status", true
+	case "created_at":
+		return "created_at", true
+	default:
+		return "", false
+	}
+}
+
+func groupedTransactionsQuery(groupCriteria string) (string, bool) {
+	column, ok := groupedTransactionColumn(groupCriteria)
+	if !ok {
+		return "", false
+	}
+	// Paginate by group key so a multi-row group is never split across pages.
+	return fmt.Sprintf(`
         SELECT %[1]s::text AS group_key, transaction_id, parent_transaction, source, reference,
                amount, precise_amount, precision, currency, destination,
                description, status, created_at, meta_data, scheduled_for, hash, effective_date
@@ -263,10 +290,7 @@ func groupedTransactionsQuery(groupCriteria string) (string, bool) {
             LIMIT $1 OFFSET $2
         )
         ORDER BY %[1]s::text, created_at, transaction_id
-    `, groupCriteria), true
-	default:
-		return "", false
-	}
+    `, column), true
 }
 
 // GetInflightTransactionsByParentID retrieves all inflight transactions associated with a given parent transaction ID.
