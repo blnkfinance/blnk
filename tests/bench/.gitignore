@@ -1,0 +1,6 @@
+bin/
+runs/
+balances.json
+hot.txt
+logs/
+migrate.log
