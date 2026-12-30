@@ -290,7 +290,7 @@ func (l *Blnk) refundBatchTransactions(ctx context.Context, batchID string) (int
 	var refunded int
 	var errs []error
 	for _, txn := range applied {
-		_, err := l.RefundTransactionWithOptions(ctx, txn.TransactionID, RefundOptions{SkipQueue: true})
+		_, err := l.RefundTransactionWithOptions(ctx, txn.TransactionID, RefundOptions{SkipQueue: true, keepEffectiveDate: true})
 		if err != nil && !isTransactionAlreadyRefundedError(err) {
 			errs = append(errs, err)
 			continue
