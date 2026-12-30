@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
@@ -45,36 +46,66 @@ func isRefundReferenceSQL(parent, reference string) string {
 
 func refundableTransactionsByParentIDSQL() string {
 	return fmt.Sprintf(`
-		SELECT 
-			t.transaction_id, t.parent_transaction, t.source, t.reference, t.amount, t.precise_amount, 
-			t.precision, t.currency, t.destination, t.description, t.status, t.created_at, 
-			t.meta_data, t.scheduled_for, t.hash
-		FROM 
-			blnk.transactions t
-		WHERE 
-			-- Case 1: The transaction is the parent itself and is APPLIED or VOID
-			(t.transaction_id = $1 AND t.status IN ('APPLIED', 'VOID'))
-			
-			-- Case 2: APPLIED/VOID children, excluding auto-refunds (model.IsRefundReference).
-			-- Split legs stay refundable; refund rows are excluded by reference, not parentage.
-			-- A VOID child is refunded by reopening the hold it released.
-			OR (t.parent_transaction = $1
-				AND t.status IN ('APPLIED', 'VOID')
-				AND NOT %[2]s)
-
-			-- Case 3: APPLIED/VOID rows linked via QUEUED_PARENT_TRANSACTION, same refund exclusion.
-			-- A refund copies the metadata of what it refunds, so the refund of a
-			-- queued bulk item is linked to the batch as well; it is excluded by its
-			-- own parent, as in Case 2.
-			OR (t.status IN ('APPLIED', 'VOID')
-				AND t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1
-				AND NOT %[3]s
-				AND NOT %[2]s)
-
-		ORDER BY 
-			t.created_at DESC, t.transaction_id
+		WITH requested AS (
+			SELECT transaction_id, reference, status, source, destination, currency, precision, precise_amount
+			FROM blnk.transactions WHERE transaction_id = $1
+		), targets AS (
+			-- A stored ID names one payment. Only split and bulk IDs (which
+			-- have no row of their own) expand to multiple payments.
+			SELECT * FROM requested
+			UNION ALL
+			SELECT transaction_id, reference, status, source, destination, currency, precision, precise_amount
+			FROM blnk.transactions t
+			WHERE NOT EXISTS (SELECT 1 FROM requested)
+			  AND NOT %[1]s
+			  AND (t.parent_transaction = $1 OR (
+			      t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1 AND NOT %[2]s
+			      -- Split legs can carry the batch only in metadata. A
+			      -- stored parent's descendants must instead be reached
+			      -- through that parent: legacy refunds copied metadata too.
+			      AND NOT EXISTS (SELECT 1 FROM blnk.transactions parent
+			                      WHERE parent.transaction_id = t.parent_transaction)
+			  ))
+		), executions AS (
+			-- Resolve an acceptance to its own execution even if other
+			-- payments share the same parent or batch.
+			SELECT child.transaction_id, child.status, child.source, child.destination, child.currency, child.precision
+			FROM targets t
+			JOIN blnk.transactions child ON child.parent_transaction = t.transaction_id
+			  AND child.reference = t.reference || '_q'
+			  AND child.source = t.source AND child.destination = t.destination
+			  AND child.currency = t.currency AND child.precision = t.precision
+			  AND child.precise_amount = t.precise_amount
+			WHERE t.status IN ('QUEUED', 'SCHEDULED')
+		), holds AS (
+			SELECT transaction_id, source, destination, currency, precision
+			FROM targets WHERE status = 'INFLIGHT'
+			UNION
+			SELECT transaction_id, source, destination, currency, precision
+			FROM executions WHERE status = 'INFLIGHT'
+		), refundable AS (
+			-- A leg can be reached through both its parent and inherited
+			-- batch metadata. Deduplicate IDs before paging the result.
+			SELECT transaction_id FROM targets WHERE status IN ('APPLIED', 'VOID')
+			UNION
+			SELECT transaction_id FROM executions WHERE status IN ('APPLIED', 'VOID')
+			UNION
+			-- A hold's commits and voids point to the booked hold, even when
+			-- QUEUED_PARENT_TRANSACTION carries the surrounding batch ID.
+			SELECT leg.transaction_id FROM holds hold
+			JOIN blnk.transactions leg ON leg.parent_transaction = hold.transaction_id
+			WHERE leg.status IN ('APPLIED', 'VOID')
+			  AND leg.source = hold.source AND leg.destination = hold.destination
+			  AND leg.currency = hold.currency AND leg.precision = hold.precision
+		)
+		SELECT transaction_id, parent_transaction, source, reference, amount, precise_amount,
+		       precision, currency, destination, description, status, created_at,
+		       meta_data, scheduled_for, hash
+		FROM refundable JOIN blnk.transactions USING (transaction_id)
+		-- The returned funds may be needed to reopen a voided remainder.
+		ORDER BY (status = 'VOID'), created_at DESC, transaction_id
 		LIMIT $2 OFFSET $3
-	`, model.RefundReferenceSuffix,
+	`,
 		isRefundReferenceSQL("t.parent_transaction", "t.reference"),
 		isRefundReferenceSQL("(t.meta_data->>'QUEUED_PARENT_TRANSACTION')", "t.reference"))
 }
@@ -82,6 +113,11 @@ func refundableTransactionsByParentIDSQL() string {
 func (d Datasource) GetRefundableTransactionsByParentID(ctx context.Context, parentTransactionID string, batchSize int, offset int64) ([]*model.Transaction, error) {
 	ctx, span := otel.Tracer("transaction.database").Start(ctx, "GetRefundableTransactionsByParentID")
 	defer span.End()
+
+	// Standalone payments share an empty parent. Never group them for a refund.
+	if strings.TrimSpace(parentTransactionID) == "" {
+		return nil, apierror.NewAPIError(apierror.ErrBadRequest, "Parent transaction ID is required for a refund", nil)
+	}
 
 	rows, err := d.Conn.QueryContext(ctx, refundableTransactionsByParentIDSQL(), parentTransactionID, batchSize, offset)
 	if err != nil {
