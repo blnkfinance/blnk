@@ -78,11 +78,19 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 			return nil, err
 		}
 		if recorded {
-			existing, err := l.finishRecordedAtomicItem(ctx, transaction, batchID)
+			existing, created, err := l.resolveQueuedReferenceOutcomeWithDirectReplay(ctx, transaction, reason, true)
 			if err != nil {
 				span.RecordError(err)
+				return nil, err
 			}
-			return existing, err
+			if created {
+				l.runRejectedTransactionPostCommit(ctx, existing, reason)
+			}
+			if err := l.finishRecordedAtomicItem(ctx, existing, batchID); err != nil {
+				span.RecordError(err)
+				return nil, &queuedReferenceResolutionError{cause: err}
+			}
+			return existing, nil
 		}
 
 		// The batch is marked before anything is recorded: if the mark is not
@@ -107,12 +115,36 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 	model.ApplyPrecision(transaction)
 
 	// Persist the transaction with the updated status and metadata
-	transaction, err := l.datasource.RecordTransaction(ctx, transaction)
+	persisted, err := l.datasource.RecordTransaction(ctx, transaction)
+	created := err == nil
+	resolvedConflict := IsDuplicateReferenceError(err)
+	if resolvedConflict {
+		persisted, created, err = l.resolveQueuedReferenceOutcomeWithDirectReplay(ctx, transaction, reason, true)
+	}
 	if err != nil {
 		span.RecordError(err)
 		logrus.WithError(err).Error("failed to save transaction to db")
 		return nil, err
 	}
+	transaction = persisted
+	if created {
+		l.runRejectedTransactionPostCommit(ctx, transaction, reason)
+	}
+	if batchID != "" {
+		if err := l.finishRecordedAtomicItem(ctx, transaction, batchID); err != nil {
+			span.RecordError(err)
+			if resolvedConflict {
+				return nil, &queuedReferenceResolutionError{cause: err}
+			}
+			return nil, err
+		}
+	}
+	return transaction, nil
+}
+
+func (l *Blnk) runRejectedTransactionPostCommit(ctx context.Context, transaction *model.Transaction, reason string) {
+	ctx, span := tracer.Start(ctx, "Rejected Transaction Post Commit")
+	defer span.End()
 
 	span.AddEvent("Transaction rejected", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 
@@ -139,36 +171,24 @@ func (l *Blnk) RejectTransaction(ctx context.Context, transaction *model.Transac
 
 	// For rejected transactions, no balances were updated, so pass nil
 	l.postTransactionActions(ctx, transaction, nil, nil)
-
-	if batchID != "" {
-		logrus.Info(transaction.ParentTransaction, "parent transaction", transaction.Atomic, "atomic", transaction.Inflight, "inflight")
-		if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, transaction.Inflight); err != nil {
-			span.RecordError(err)
-			return nil, err
-		}
-	}
-	return transaction, nil
 }
 
 // finishRecordedAtomicItem handles the rejection of an item of a queued atomic
 // batch that is recorded already: rejected by an attempt whose rollback did not
 // finish, applied before its batch failed, or applied with the whole batch. It
 // finishes the rollback of a failed batch, and leaves any other batch alone.
-func (l *Blnk) finishRecordedAtomicItem(ctx context.Context, item *model.Transaction, batchID string) (*model.Transaction, error) {
+func (l *Blnk) finishRecordedAtomicItem(ctx context.Context, item *model.Transaction, batchID string) error {
+	if item.Status == StatusRejected {
+		return l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, item.Inflight)
+	}
 	failed, err := l.queuedAtomicBatchFailed(ctx, batchID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if failed {
-		if err := l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, item.Inflight); err != nil {
-			return nil, err
-		}
+		return l.failQueuedAtomicBatch(ctx, errors.New("transaction rejected"), batchID, item.Inflight)
 	}
-	existing, err := l.datasource.GetTransactionByRef(ctx, item.Reference)
-	if err != nil {
-		return nil, err
-	}
-	return &existing, nil
+	return nil
 }
 
 // categorizeRejectionReason maps a free-text rejection reason to a bounded set of metric labels

@@ -153,6 +153,10 @@ func IsDuplicateReferenceError(err error) bool {
 		return false
 	}
 
+	var unresolved *queuedReferenceResolutionError
+	if errors.As(err, &unresolved) {
+		return false
+	}
 	var pqErr *pq.Error
 	if errors.As(err, &pqErr) {
 		return pqErr.Code == "23505" && strings.Contains(strings.ToLower(pqErr.Constraint), "reference")
@@ -254,16 +258,16 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: committed}, err
 	}
 
-	tryBatch, mode := l.TryRecordQueuedTransactionBatch, transactionExecutionModeQueuedBatch
+	mode := transactionExecutionModeQueuedBatch
 	if hotLane {
-		tryBatch, mode = l.TryRecordQueuedTransactionBatchForHotLane, transactionExecutionModeHotQueuedBatch
+		mode = transactionExecutionModeHotQueuedBatch
 	}
-	handled, err := tryBatch(ctx, transaction)
+	outcome, err := l.tryRecordQueuedTransactionBatch(ctx, transaction, hotLane)
 	if err != nil {
-		logrus.WithError(err).Warnf("coalesced processing attempt failed for transaction %s", transaction.TransactionID)
+		return transactionExecutionResult{}, err
 	}
-	if handled {
-		return transactionExecutionResult{mode: mode, transaction: transaction}, nil
+	if outcome != nil {
+		return transactionExecutionResult{mode: mode, transaction: outcome}, nil
 	}
 
 	recorded, err := l.applyPosting(ctx, posting{legs: []*model.Transaction{transaction}, queued: true})
@@ -274,6 +278,10 @@ func (l *Blnk) processQueuedTransaction(ctx context.Context, transaction *model.
 		return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: rejected}, err
 	}
 	if err != nil {
+		if IsDuplicateReferenceError(err) {
+			resolved, resErr := l.finishQueuedReference(ctx, transaction, "queued execution reference belongs to another transaction")
+			return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: resolved}, resErr
+		}
 		return transactionExecutionResult{}, err
 	}
 	return transactionExecutionResult{mode: transactionExecutionModeSingle, transaction: recorded[0]}, nil

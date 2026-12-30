@@ -63,7 +63,8 @@ type transaction interface {
 	UpdateIdentityMetadata(id string, metadata map[string]interface{}) (map[string]interface{}, error)
 	TransactionExistsByIDOrParentID(ctx context.Context, id string) (bool, error)
 	GetTransactionsByParent(ctx context.Context, parentID string, limit int, offset int64) ([]*model.Transaction, error) // Retrieves transactions by parent ID with pagination
-	IsTransactionRefunded(ctx context.Context, transaction *model.Transaction) (bool, error)                             // Checks if a transaction has already been refunded
+	RecordQueuedReferenceConflictRejection(ctx context.Context, rejection *model.Transaction) (*model.Transaction, bool, error)
+	IsTransactionRefunded(ctx context.Context, transaction *model.Transaction) (bool, error) // Checks if a transaction has already been refunded
 	GetTransactionsByCriteria(ctx context.Context, minAmount, maxAmount *float64, currency *string, minDate, maxDate *time.Time, limit int, offset int64) ([]*model.Transaction, error)
 	GetTransactionsByShadowFor(ctx context.Context, parentTransactionID string) ([]model.Transaction, error)                                        // Retrieves shadow transactions by parent transaction ID
 	GetStuckQueuedTransactions(ctx context.Context, threshold time.Duration, after *model.Transaction, batchSize int) ([]*model.Transaction, error) // Retrieves stuck QUEUED and overdue SCHEDULED transactions with no child, and open holds past a timer

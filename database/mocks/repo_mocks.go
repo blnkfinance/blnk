@@ -780,3 +780,12 @@ func (m *MockDataSource) CountUnchainedTransactions(ctx context.Context, cutoff 
 	args := m.Called(ctx, cutoff)
 	return args.Get(0).(int64), args.Error(1)
 }
+
+func (m *MockDataSource) RecordQueuedReferenceConflictRejection(ctx context.Context, rejection *model.Transaction) (*model.Transaction, bool, error) {
+	args := m.Called(ctx, rejection)
+	var transaction *model.Transaction
+	if args.Get(0) != nil {
+		transaction = args.Get(0).(*model.Transaction)
+	}
+	return transaction, args.Bool(1), args.Error(2)
+}

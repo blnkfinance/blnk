@@ -145,11 +145,6 @@ func (b *blnkInstance) recordQueuedTransaction(ctx context.Context, span oteltra
 // handleRecordingError retries or rejects a queued transaction that could not
 // be applied.
 func (b *blnkInstance) handleRecordingError(ctx context.Context, span oteltrace.Span, txn *model.Transaction, err error) error {
-	// The reference is already used: an earlier attempt recorded it.
-	if blnk.IsDuplicateReferenceError(err) {
-		span.RecordError(err)
-		return nil
-	}
 	// It may be recorded, so it is never rejected: the next attempt finds out.
 	if errors.Is(err, database.ErrPostingOutcomeUnknown) {
 		return err
