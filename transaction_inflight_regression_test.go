@@ -34,7 +34,6 @@ func TestQueuedInflightPendingIsRetryable(t *testing.T) {
 	}
 	ds.On("GetTransaction", mock.Anything, pending.TransactionID).Return(pending, nil)
 	ds.On("GetTransactionByRef", mock.Anything, "pending_ref_q").Return(model.Transaction{}, fmt.Errorf("transaction not found"))
-	ds.On("GetTotalCommittedTransactions", mock.Anything, pending.TransactionID).Return(big.NewInt(0), nil)
 
 	_, err := b.CommitInflightTransaction(ctx, pending.TransactionID, big.NewInt(0))
 	require.ErrorIs(t, err, ErrInflightPending)
@@ -45,11 +44,12 @@ func TestQueuedInflightPendingIsRetryable(t *testing.T) {
 	_, err = b.CommitInflightTransactionWithQueue(ctx, pending.TransactionID, big.NewInt(0))
 	require.ErrorIs(t, err, ErrInflightPending)
 
-	// Accept the action for asynchronous execution while the worker still
-	// refuses to settle. No Redis client or balance access is needed here.
-	validated, err := b.preValidateInflightAction(ctx, pending.TransactionID, InflightActionCommit, big.NewInt(0))
-	require.NoError(t, err)
-	assert.Equal(t, pending.TransactionID, validated.TransactionID)
+	// Queueing a commit or void while the hold is still queued is refused
+	// too: the caller retries after the worker books it.
+	ds.On("GetInflightTransactionsByParentID", mock.Anything, pending.TransactionID, mock.Anything, mock.Anything).
+		Return([]*model.Transaction{pending}, nil)
+	_, err = b.preValidateInflightAction(ctx, pending.TransactionID, InflightActionCommit, big.NewInt(0))
+	require.ErrorIs(t, err, ErrInflightPending)
 	ds.AssertExpectations(t)
 }
 
