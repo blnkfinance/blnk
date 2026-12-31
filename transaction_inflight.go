@@ -1018,19 +1018,23 @@ func (l *Blnk) RunInflightActionByParentWithOptions(ctx context.Context, parentT
 // pre-check does the same so queued commit does not 404 on a valid parent.
 func (l *Blnk) preValidateInflightAction(ctx context.Context, transactionID, action string, amount *big.Int) (*model.Transaction, error) {
 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
-	if err == nil || errors.Is(err, ErrInflightPending) {
-		// Queue acceptance may precede booking. The worker still requires the
-		// actual hold and will retry ErrInflightPending until it is persisted.
+	if err == nil {
 		return l.validateInflightActionAmount(ctx, transaction, action, amount)
 	}
 
-	if !shouldExpandInflightParent(err) {
+	pending := errors.Is(err, ErrInflightPending)
+	if !pending && !shouldExpandInflightParent(err) {
 		return nil, err
 	}
 
 	legs, legErr := l.collectInflightLegs(ctx, transactionID)
 	if legErr != nil {
 		return nil, legErr
+	}
+	if pending && !hasBookedInflightLeg(legs) {
+		// The hold is still queued. Do not enqueue a commit or void: the
+		// caller retries after the worker books it.
+		return nil, err
 	}
 	if len(legs) == 0 {
 		return nil, err
@@ -1052,6 +1056,18 @@ func (l *Blnk) preValidateInflightAction(ctx context.Context, transactionID, act
 	representative := *legs[0]
 	representative.TransactionID = transactionID
 	return &representative, nil
+}
+
+// hasBookedInflightLeg reports whether any collected leg has reached INFLIGHT.
+// Queued placeholders are included in the parent snapshot so a worker can wait
+// for them, but an API commit or void must not be accepted until a hold exists.
+func hasBookedInflightLeg(legs []*model.Transaction) bool {
+	for _, leg := range legs {
+		if leg != nil && leg.Status == StatusInflight {
+			return true
+		}
+	}
+	return false
 }
 
 // shouldExpandInflightParent reports whether a fetch/validate failure should
