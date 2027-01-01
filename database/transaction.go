@@ -139,6 +139,13 @@ func recordTransactionInTx(ctx context.Context, tx *sql.Tx, txn *model.Transacti
 	)
 	if err != nil {
 		span.RecordError(err)
+		// A reused reference keeps the same ErrTxnDuplicateReference that
+		// RecordTransaction returns for one row: single-leg postings come
+		// through here, and the race recovery only recognises that code.
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code.Name() == "unique_violation" && strings.Contains(pqErr.Constraint, "reference") {
+			return apierror.NewAPIError(apierror.ErrTxnDuplicateReference, fmt.Sprintf("reference %s has already been used", txn.Reference), err)
+		}
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record transaction", err)
 	}
 
