@@ -27,6 +27,7 @@ import (
 
 	"github.com/blnkfinance/blnk/config"
 	"github.com/blnkfinance/blnk/internal/hotpairs"
+	redlock "github.com/blnkfinance/blnk/internal/lock"
 	"github.com/blnkfinance/blnk/internal/metrics"
 	redis_db "github.com/blnkfinance/blnk/internal/redis-db"
 	"github.com/sirupsen/logrus"
@@ -85,7 +86,8 @@ type InflightActionPayload struct {
 
 // EnqueueInflightAction enqueues a commit or void to the inflight-commit queue.
 // The asynq TaskID dedups concurrent actions for the same transaction: a second
-// enqueue while one is pending/active returns ErrInflightActionQueued. The
+// enqueue while one is pending/active returns ErrInflightActionQueued. One whose
+// retries ran out is archived and will not run again, so it is replaced. The
 // "inflight-action:" prefix is intentionally distinct from the scheduled
 // auto-commit TaskID (the bare transaction ID) so a pre-scheduled
 // inflight_commit_date task does not block a manual commit/void.
@@ -95,16 +97,21 @@ func (q *Queue) EnqueueInflightAction(ctx context.Context, p InflightActionPaylo
 		return err
 	}
 
+	taskID := "inflight-action:" + p.TransactionID
 	taskOptions := []asynq.Option{
-		asynq.TaskID("inflight-action:" + p.TransactionID),
+		asynq.TaskID(taskID),
 		asynq.Queue(q.config.Queue.InflightCommitQueue),
 		asynq.MaxRetry(q.config.Queue.MaxRetryAttempts),
 	}
 
 	task := asynq.NewTask(q.config.Queue.InflightCommitQueue, payload, taskOptions...)
-	if _, err := q.Client.EnqueueContext(ctx, task); err != nil {
-		if errors.Is(err, asynq.ErrTaskIDConflict) {
-			return ErrInflightActionQueued
+	_, err = q.Client.EnqueueContext(ctx, task)
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		err = q.replaceArchivedInflightAction(ctx, task, taskID)
+	}
+	if err != nil {
+		if errors.Is(err, ErrInflightActionQueued) {
+			return err
 		}
 		logrus.WithError(err).WithField("transaction_id", p.TransactionID).Error("failed to enqueue inflight action")
 		return err
@@ -112,6 +119,44 @@ func (q *Queue) EnqueueInflightAction(ctx context.Context, p InflightActionPaylo
 
 	logrus.WithFields(logrus.Fields{"transaction_id": p.TransactionID, "action": p.Action}).Debug("successfully enqueued inflight action")
 	return nil
+}
+
+// replaceArchivedInflightAction enqueues task in place of an archived task with
+// the same ID, and returns ErrInflightActionQueued when that task can still run.
+// The lock keeps two callers that both see the archived task from deleting each
+// other's replacement: the payloads can differ, and both would report success.
+func (q *Queue) replaceArchivedInflightAction(ctx context.Context, task *asynq.Task, taskID string) error {
+	locker := redlock.NewLocker(q.redis, "replace-"+taskID, model.GenerateUUIDWithSuffix("loc"))
+	if err := locker.Lock(ctx, 30*time.Second); err != nil {
+		if errors.Is(err, redlock.ErrLockHeld) {
+			return ErrInflightActionQueued
+		}
+		return err
+	}
+	defer func() {
+		if err := locker.Unlock(ctx); err != nil {
+			logrus.WithError(err).WithField("task_id", taskID).Warn("failed to release inflight action lock")
+		}
+	}()
+
+	queueName := task.Type()
+	info, err := q.Inspector.GetTaskInfo(queueName, taskID)
+	switch {
+	case err == nil && info.State == asynq.TaskStateArchived:
+		if err := q.Inspector.DeleteTask(queueName, taskID); err != nil && !errors.Is(err, asynq.ErrTaskNotFound) {
+			return fmt.Errorf("delete archived task %s: %w", taskID, err)
+		}
+	case err == nil:
+		return ErrInflightActionQueued
+	case !errors.Is(err, asynq.ErrTaskNotFound):
+		return fmt.Errorf("inspect conflicting task %s: %w", taskID, err)
+	}
+
+	_, err = q.Client.EnqueueContext(ctx, task)
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		return ErrInflightActionQueued
+	}
+	return err
 }
 
 // NewQueue initializes a new Queue instance with the provided configuration.
