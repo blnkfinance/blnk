@@ -512,7 +512,7 @@ func TestRecordExternalTransaction_Success(t *testing.T) {
 	mock.ExpectExec("SELECT pg_advisory_xact_lock_shared").WithArgs(uploadID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT EXISTS").WithArgs(uploadID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.external_transactions").
-		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date, extTxn.Source, uploadID).
+		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date.UTC(), extTxn.Source, uploadID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	mock.ExpectCommit()
@@ -520,6 +520,33 @@ func TestRecordExternalTransaction_Success(t *testing.T) {
 	err = ds.RecordExternalTransaction(ctx, extTxn, uploadID)
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// The date column is a plain TIMESTAMP, which drops the offset of the value it
+// is given, so the date must be stored as UTC to keep the moment that was sent.
+func TestRecordExternalTransaction_KeepsInstant_RealDB(t *testing.T) {
+	ds := openRealTestDB(t)
+	ctx := context.Background()
+
+	for _, sent := range []string{
+		"2026-03-10T10:00:00Z",
+		"2026-03-10T10:00:00+01:00",
+		"2026-03-10T20:30:00-05:00",
+		"2026-03-10T02:00:00+05:30",
+	} {
+		t.Run(sent, func(t *testing.T) {
+			date, err := time.Parse(time.RFC3339, sent)
+			assert.NoError(t, err)
+			id := model.GenerateUUIDWithSuffix("ext")
+			assert.NoError(t, ds.RecordExternalTransaction(ctx, &model.ExternalTransaction{
+				ID: id, Amount: 10, Reference: id, Currency: "USD", Date: date, Source: "test",
+			}, id))
+
+			var stored time.Time
+			assert.NoError(t, ds.Conn.QueryRow(`SELECT date FROM blnk.external_transactions WHERE id = $1`, id).Scan(&stored))
+			assert.True(t, date.Equal(stored), "sent %s, stored %s", date.UTC(), stored.UTC())
+		})
+	}
 }
 
 func TestRecordExternalTransaction_Error(t *testing.T) {
@@ -545,7 +572,7 @@ func TestRecordExternalTransaction_Error(t *testing.T) {
 	mock.ExpectExec("SELECT pg_advisory_xact_lock_shared").WithArgs(uploadID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT EXISTS").WithArgs(uploadID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO blnk.external_transactions").
-		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date, extTxn.Source, uploadID).
+		WithArgs(extTxn.ID, extTxn.Amount, extTxn.Reference, extTxn.Currency, extTxn.Description, extTxn.Date.UTC(), extTxn.Source, uploadID).
 		WillReturnError(fmt.Errorf("insert error"))
 
 	mock.ExpectRollback()
