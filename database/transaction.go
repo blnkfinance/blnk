@@ -139,6 +139,10 @@ func recordTransactionInTx(ctx context.Context, tx *sql.Tx, txn *model.Transacti
 	)
 	if err != nil {
 		span.RecordError(err)
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" && strings.Contains(pqErr.Constraint, "reference") {
+			return apierror.NewAPIError(apierror.ErrTxnDuplicateReference, "transaction reference has already been used", err)
+		}
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record transaction", err)
 	}
 

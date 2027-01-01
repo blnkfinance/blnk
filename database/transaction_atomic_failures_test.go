@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +82,43 @@ func TestAtomicSinglePersistenceFailuresRollBack(t *testing.T) {
 			}
 			err = (Datasource{Conn: db}).RecordPosting(context.Background(), []*model.Transaction{txn}, nil, balances, []*model.LineageOutbox{outbox})
 			require.Error(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+// TestRecordPosting_SingleInsertErrors tests the error codes returned for single-row insert failures.
+// It triggers the [recordTransactionInTx] path and asserts the returned error for particular scenarios:
+// A single-row insert refused by the unique reference index is returned as a duplicate reference error
+// (just as it is for a batch insert). Any other failure is returned as an internal server error.
+func TestRecordPosting_SingleInsertErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		insertErr error
+		want      apierror.ErrorCode
+	}{
+		{"reference already used", &pq.Error{Code: "23505", Constraint: "idx_transactions_reference_unique"}, apierror.ErrTxnDuplicateReference},
+		{"other unique constraint", &pq.Error{Code: "23505", Constraint: "transactions_pkey"}, apierror.ErrInternalServer},
+		{"connection failure", errors.New("connection reset by peer"), apierror.ErrInternalServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			txn, balances, _ := atomicFailureFixture()
+
+			mock.ExpectBegin()
+			mock.ExpectQuery("UPDATE blnk.balances AS b").
+				WillReturnRows(sqlmock.NewRows([]string{"balance_id"}).AddRow(balances[0].BalanceID).AddRow(balances[1].BalanceID))
+			mock.ExpectExec("INSERT INTO blnk.transactions").WillReturnError(tc.insertErr)
+			mock.ExpectRollback()
+
+			err = (Datasource{Conn: db}).RecordPosting(context.Background(), []*model.Transaction{txn}, nil, balances, nil)
+			var apiErr apierror.APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tc.want, apiErr.Code)
+			// This check is necessary because [isConstraintViolation] reads the database error from the details.
+			require.Equal(t, tc.insertErr, apiErr.Details)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
