@@ -354,11 +354,13 @@ func (d Datasource) RecordExternalTransaction(ctx context.Context, tx *model.Ext
 		return err
 	}
 
+	// The date column is a plain TIMESTAMP, which drops the offset, and ledger
+	// dates are written as UTC.
 	_, err = txn.ExecContext(ctx,
 		`INSERT INTO blnk.external_transactions(
 			id, amount, reference, currency, description, date, source, upload_id
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		tx.ID, tx.Amount, tx.Reference, tx.Currency, tx.Description, tx.Date, tx.Source, uploadID,
+		tx.ID, tx.Amount, tx.Reference, tx.Currency, tx.Description, tx.Date.UTC(), tx.Source, uploadID,
 	)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record external transaction", err)

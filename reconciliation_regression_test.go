@@ -9,6 +9,7 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blnkfinance/blnk/config"
@@ -257,4 +258,77 @@ func TestReconRegression_ExactReferenceLookupPreservesMatchSemantics(t *testing.
 	require.NotContains(t, matched, prefix+"-ext-eur", "currency prefilter must still reject a different currency")
 	require.Equal(t, 5, rec.MatchedTransactions)
 	require.Equal(t, 3, rec.UnmatchedTransactions)
+}
+
+// A date rule must compare the moment a bank record names, whatever offset it is
+// written with. Rows 1 to 3 name the moment of the payment. Rows 4 and 5 are an
+// hour away from it, and row 5 shows the same clock time as the payment.
+func TestReconRegression_DateRuleHonoursOffset(t *testing.T) {
+	core, ds, raw := reconRegressionEnv(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("rr%d", time.Now().UnixNano())
+	src, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: GeneralLedgerID, Indicator: prefix + "-src"})
+	require.NoError(t, err)
+	dst, err := ds.CreateBalance(model.Balance{Currency: "USD", LedgerID: GeneralLedgerID, Indicator: prefix + "-dst"})
+	require.NoError(t, err)
+	rule, err := core.CreateMatchingRule(ctx, model.MatchingRule{Name: prefix, Criteria: []model.MatchingCriteria{
+		{Field: "reference", Operator: "equals"},
+		{Field: "date", Operator: "equals", AllowableDrift: 1800},
+	}})
+	require.NoError(t, err)
+
+	lagos := time.FixedZone("", 3600)
+	newYork := time.FixedZone("", -5*3600)
+	rows := func(run string) []model.ExternalTransaction {
+		out := make([]model.ExternalTransaction, 5)
+		for i := range out {
+			ref := fmt.Sprintf("%s-%s-%d", prefix, run, i+1)
+			txn, err := core.QueueTransaction(ctx, &model.Transaction{
+				Reference: ref, Source: src.BalanceID, Destination: dst.BalanceID,
+				Amount: 10, Currency: "USD", AllowOverdraft: true, Precision: 100, SkipQueue: true,
+			})
+			require.NoError(t, err)
+			at := txn.CreatedAt.UTC()
+			date := []time.Time{
+				at.In(lagos), at, at.In(newYork),
+				at.Add(time.Hour), at.Add(-time.Hour).In(lagos),
+			}[i]
+			out[i] = model.ExternalTransaction{ID: ref, Reference: ref, Amount: 10, Currency: "USD", Date: date, Source: "test"}
+		}
+		return out
+	}
+
+	for run, start := range map[string]func([]model.ExternalTransaction) (string, error){
+		"upload": func(ext []model.ExternalTransaction) (string, error) {
+			upload := model.GenerateUUIDWithSuffix("upload")
+			for i := range ext {
+				require.NoError(t, ds.RecordExternalTransaction(ctx, &ext[i], upload))
+			}
+			return core.StartReconciliation(ctx, upload, "one_to_one", "", []string{rule.RuleID}, false)
+		},
+		"instant": func(ext []model.ExternalTransaction) (string, error) {
+			return core.StartInstantReconciliation(ctx, ext, "one_to_one", "", []string{rule.RuleID}, false)
+		},
+	} {
+		t.Run(run, func(t *testing.T) {
+			ext := rows(run)
+			id, err := start(ext)
+			require.NoError(t, err)
+			rec := reconWaitCompleted(t, ds, id)
+
+			for i, row := range ext {
+				var matched int
+				require.NoError(t, raw.QueryRow(`SELECT count(*) FROM blnk.matches m
+					JOIN blnk.external_transactions e ON e.id = m.external_transaction_id
+					WHERE m.reconciliation_id = $1 AND e.reference = $2`, id, row.Reference).Scan(&matched))
+				want := 0
+				if i < 3 {
+					want = 1
+				}
+				assert.Equal(t, want, matched, "row %d, dated %s", i+1, row.Date.Format(time.RFC3339))
+			}
+			assert.Equal(t, 3, rec.MatchedTransactions)
+			assert.Equal(t, 2, rec.UnmatchedTransactions)
+		})
+	}
 }
