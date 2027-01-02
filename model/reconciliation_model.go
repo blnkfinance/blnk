@@ -17,8 +17,17 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+// ErrDuplicateExternalTransaction is returned when an external transaction
+// with the same ID and the same amount, currency and reference has already
+// been imported. Statement importers treat it as "already seen" and skip
+// the row, which makes re-uploading the same or an overlapping statement
+// idempotent. The same ID with different money details is a conflict error
+// instead, never this sentinel.
+var ErrDuplicateExternalTransaction = errors.New("external transaction already imported")
 
 type Match struct {
 	ExternalTransactionID string

@@ -1,0 +1,34 @@
+[
+  {
+    "id": "camt053_364605bfc1977064eb3af34fa7086791",
+    "amount": 250,
+    "reference": "SALARY-2026-01",
+    "currency": "EUR",
+    "description": "January salary",
+    "date": "2026-01-15T00:00:00Z"
+  },
+  {
+    "id": "camt053_7cbe2bb526876bf59d7768cead03b03b",
+    "amount": -120,
+    "reference": "INV-1",
+    "currency": "EUR",
+    "description": "Supplier One",
+    "date": "2026-01-20T09:30:00Z"
+  },
+  {
+    "id": "camt053_5b61d4781bbe74c086416349ddab3344",
+    "amount": -180,
+    "reference": "INV-2",
+    "currency": "EUR",
+    "description": "Invoice INV-2 payment",
+    "date": "2026-01-20T09:30:00Z"
+  },
+  {
+    "id": "camt053_0cc4919cea4ad08315ce37e65a8ea81a",
+    "amount": -40,
+    "reference": "REV001",
+    "currency": "EUR",
+    "description": "Reversal of duplicate credit",
+    "date": "2026-01-22T00:00:00Z"
+  }
+]

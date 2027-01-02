@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02">
+  <BkToCstmrStmt>
+    <GrpHdr>
+      <MsgId>MSG-2026-01-31-001</MsgId>
+      <CreDtTm>2026-02-01T06:00:00+01:00</CreDtTm>
+    </GrpHdr>
+    <Stmt>
+      <Id>STMT-2026-01</Id>
+      <ElctrncSeqNb>42</ElctrncSeqNb>
+      <CreDtTm>2026-02-01T06:00:00+01:00</CreDtTm>
+      <Acct>
+        <Id><IBAN>DE89 3704 0044 0532 0130 00</IBAN></Id>
+        <Ccy>EUR</Ccy>
+        <Nm>Operating Account</Nm>
+      </Acct>
+      <Bal>
+        <Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp>
+        <Amt Ccy="EUR">1000.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Dt><Dt>2026-01-01</Dt></Dt>
+      </Bal>
+      <Bal>
+        <Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp>
+        <Amt Ccy="EUR">910.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Dt><Dt>2026-01-31</Dt></Dt>
+      </Bal>
+      <Ntry>
+        <Amt Ccy="EUR">250.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts>BOOK</Sts>
+        <BookgDt><Dt>2026-01-15</Dt></BookgDt>
+        <ValDt><Dt>2026-01-15</Dt></ValDt>
+        <AcctSvcrRef>BANKREF001</AcctSvcrRef>
+        <NtryDtls>
+          <TxDtls>
+            <Refs><EndToEndId>SALARY-2026-01</EndToEndId></Refs>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">250.00</Amt></TxAmt></AmtDtls>
+            <RltdPties><Dbtr><Nm>ACME GmbH</Nm></Dbtr></RltdPties>
+            <AddtlTxInf>January salary</AddtlTxInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">300.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts>BOOK</Sts>
+        <BookgDt><DtTm>2026-01-20T10:30:00+01:00</DtTm></BookgDt>
+        <AcctSvcrRef>BATCHREF001</AcctSvcrRef>
+        <AddtlNtryInf>Supplier batch</AddtlNtryInf>
+        <NtryDtls>
+          <Btch>
+            <NbOfTxs>2</NbOfTxs>
+            <TtlAmt Ccy="EUR">300.00</TtlAmt>
+          </Btch>
+          <TxDtls>
+            <Refs><EndToEndId>INV-1</EndToEndId></Refs>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">120.00</Amt></TxAmt></AmtDtls>
+            <RltdPties><Cdtr><Nm>Supplier One</Nm></Cdtr></RltdPties>
+          </TxDtls>
+          <TxDtls>
+            <Refs><EndToEndId>INV-2</EndToEndId></Refs>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">180.00</Amt></TxAmt></AmtDtls>
+            <RltdPties><Cdtr><Nm>Supplier Two</Nm></Cdtr></RltdPties>
+            <RmtInf><Ustrd>Invoice INV-2 payment</Ustrd></RmtInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">40.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <RvslInd>true</RvslInd>
+        <Sts>BOOK</Sts>
+        <BookgDt><Dt>2026-01-22</Dt></BookgDt>
+        <AcctSvcrRef>REV001</AcctSvcrRef>
+        <AddtlNtryInf>Reversal of duplicate credit</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">999.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts>PDNG</Sts>
+        <BookgDt><Dt>2026-01-31</Dt></BookgDt>
+        <AcctSvcrRef>PENDING001</AcctSvcrRef>
+      </Ntry>
+    </Stmt>
+  </BkToCstmrStmt>
+</Document>
