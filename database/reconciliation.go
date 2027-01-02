@@ -21,10 +21,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/blnkfinance/blnk/internal/apierror"
 	"github.com/blnkfinance/blnk/model"
+	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -354,20 +357,49 @@ func (d Datasource) RecordExternalTransaction(ctx context.Context, tx *model.Ext
 		return err
 	}
 
-	_, err = txn.ExecContext(ctx,
+	result, err := txn.ExecContext(ctx,
 		`INSERT INTO blnk.external_transactions(
 			id, amount, reference, currency, description, date, source, upload_id
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (id) DO NOTHING`,
 		tx.ID, tx.Amount, tx.Reference, tx.Currency, tx.Description, tx.Date, tx.Source, uploadID,
 	)
 	if err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record external transaction", err)
+	}
+	if inserted, err := result.RowsAffected(); err == nil && inserted == 0 {
+		// The ID is already imported. Identical money details mean a
+		// re-uploaded or overlapping statement: report the duplicate
+		// sentinel so the importer can skip it. Different money details
+		// under a reused ID are a conflict the caller must see.
+		return duplicateExternalTransactionError(ctx, txn, tx)
 	}
 
 	if err := txn.Commit(); err != nil {
 		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to commit transaction", err)
 	}
 	return nil
+}
+
+// duplicateExternalTransactionError classifies an external-transaction ID
+// that already exists: identical amount, currency and reference returns
+// model.ErrDuplicateExternalTransaction; anything else is a conflict.
+func duplicateExternalTransactionError(ctx context.Context, txn *sql.Tx, tx *model.ExternalTransaction) error {
+	var amount, currency, reference string
+	err := txn.QueryRowContext(ctx,
+		`SELECT amount, currency, reference FROM blnk.external_transactions WHERE id = $1`, tx.ID,
+	).Scan(&amount, &currency, &reference)
+	if err != nil {
+		return apierror.NewAPIError(apierror.ErrInternalServer, "Failed to record external transaction", err)
+	}
+	storedAmount, storedErr := decimal.NewFromString(amount)
+	incomingAmount, incomingErr := decimal.NewFromString(strconv.FormatFloat(tx.Amount, 'f', -1, 64))
+	if storedErr == nil && incomingErr == nil && storedAmount.Equal(incomingAmount) &&
+		strings.EqualFold(currency, tx.Currency) && reference == tx.Reference {
+		return fmt.Errorf("%w: %s", model.ErrDuplicateExternalTransaction, tx.ID)
+	}
+	return apierror.NewAPIError(apierror.ErrGenConflict,
+		"External transaction ID already exists with different amount, currency or reference", tx.ID)
 }
 
 // GetExternalTransactionsByReconciliationID fetches all external transactions associated with a given reconciliation ID.

@@ -113,7 +113,7 @@ func createAndPopulateTempFile(filename string, reader io.Reader) (*os.File, err
 }
 
 func detectFileTypeFromTempFile(tempFile *os.File, filename string) (string, error) {
-	header := make([]byte, 512)
+	header := make([]byte, 8192)
 	n, err := tempFile.Read(header)
 	if err != nil && err != io.EOF {
 		return "", fmt.Errorf("error reading file header: %w", err)
@@ -138,6 +138,10 @@ func parseAndStoreData(ctx context.Context, uploadID, source string, reader io.R
 		return ProcessCSV(ctx, uploadID, source, reader, store)
 	case "application/json":
 		return ProcessJSON(ctx, uploadID, source, reader, store)
+	case Camt053FileType, "application/xml", "text/xml", "text/xml; charset=utf-8":
+		// Generic XML is routed here too so a non-camt.053 document fails
+		// with the parser's precise namespace/root error.
+		return ProcessCamt053(ctx, uploadID, source, reader, store)
 	default:
 		return 0, fmt.Errorf("unsupported file type: %s", fileType)
 	}
@@ -171,6 +175,12 @@ func cleanupTempFile(file *os.File) {
 }
 
 func DetectFileType(data []byte, filename string) (string, error) {
+	// Statement content wins over the filename: banks and users routinely
+	// deliver camt.053 as .xml, .txt, or with no extension at all, and a
+	// misnamed statement must not be fed to the CSV parser.
+	if LooksLikeCamt053(data) {
+		return Camt053FileType, nil
+	}
 	if mimeType := DetectByExtension(filename); mimeType != "" {
 		return mimeType, nil
 	}
@@ -179,6 +189,10 @@ func DetectFileType(data []byte, filename string) (string, error) {
 
 func DetectByExtension(filename string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".camt", ".camt053", ".053":
+		return Camt053FileType
+	}
 	return mime.TypeByExtension(ext)
 }
 
@@ -202,6 +216,9 @@ func DetectByContent(data []byte) (string, error) {
 }
 
 func AnalyzeTextContent(data []byte) (string, error) {
+	if LooksLikeCamt053(data) {
+		return Camt053FileType, nil
+	}
 	if LooksLikeCSV(data) {
 		return "text/csv", nil
 	}

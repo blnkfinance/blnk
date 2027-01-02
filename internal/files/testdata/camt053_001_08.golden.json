@@ -1,0 +1,18 @@
+[
+  {
+    "id": "camt053_b87283e4252f1a9e6170dc8236fdb51f",
+    "amount": 2000,
+    "reference": "TX-USD-1",
+    "currency": "USD",
+    "description": "Customer Inc",
+    "date": "2026-01-10T00:00:00Z"
+  },
+  {
+    "id": "camt053_27adefcc1e05d96e431e10a2de8ccc7f",
+    "amount": -19.99,
+    "reference": "USFEE001",
+    "currency": "USD",
+    "description": "Account fee",
+    "date": "2026-01-31T00:00:00Z"
+  }
+]

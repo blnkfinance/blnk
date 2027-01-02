@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<camt:Document xmlns:camt="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+  <camt:BkToCstmrStmt>
+    <camt:GrpHdr>
+      <camt:MsgId>MSG-USD-001</camt:MsgId>
+      <camt:CreDtTm>2026-02-01T05:00:00Z</camt:CreDtTm>
+    </camt:GrpHdr>
+    <camt:Stmt>
+      <camt:Id>STMT-USD-2026-01</camt:Id>
+      <camt:Acct>
+        <camt:Id><camt:Othr><camt:Id>US-ACCOUNT-123</camt:Id></camt:Othr></camt:Id>
+        <camt:Ccy>USD</camt:Ccy>
+      </camt:Acct>
+      <camt:Bal>
+        <camt:Tp><camt:CdOrPrtry><camt:Cd>OPBD</camt:Cd></camt:CdOrPrtry></camt:Tp>
+        <camt:Amt Ccy="USD">500.00</camt:Amt>
+        <camt:CdtDbtInd>DBIT</camt:CdtDbtInd>
+        <camt:Dt><camt:Dt>2026-01-01</camt:Dt></camt:Dt>
+      </camt:Bal>
+      <camt:Bal>
+        <camt:Tp><camt:CdOrPrtry><camt:Cd>CLBD</camt:Cd></camt:CdOrPrtry></camt:Tp>
+        <camt:Amt Ccy="USD">1480.01</camt:Amt>
+        <camt:CdtDbtInd>CRDT</camt:CdtDbtInd>
+        <camt:Dt><camt:Dt>2026-01-31</camt:Dt></camt:Dt>
+      </camt:Bal>
+      <camt:Ntry>
+        <camt:Amt Ccy="USD">2000.00</camt:Amt>
+        <camt:CdtDbtInd>CRDT</camt:CdtDbtInd>
+        <camt:Sts><camt:Cd>BOOK</camt:Cd></camt:Sts>
+        <camt:BookgDt><camt:Dt>2026-01-10</camt:Dt></camt:BookgDt>
+        <camt:AcctSvcrRef>USREF001</camt:AcctSvcrRef>
+        <camt:NtryDtls>
+          <camt:TxDtls>
+            <camt:Refs>
+              <camt:EndToEndId>NOTPROVIDED</camt:EndToEndId>
+              <camt:TxId>TX-USD-1</camt:TxId>
+              <camt:UETR>123e4567-e89b-12d3-a456-426614174000</camt:UETR>
+            </camt:Refs>
+            <camt:Amt Ccy="USD">2000.00</camt:Amt>
+            <camt:CdtDbtInd>CRDT</camt:CdtDbtInd>
+            <camt:RltdPties><camt:Dbtr><camt:Nm>Customer Inc</camt:Nm></camt:Dbtr></camt:RltdPties>
+          </camt:TxDtls>
+        </camt:NtryDtls>
+      </camt:Ntry>
+      <camt:Ntry>
+        <camt:Amt Ccy="USD">19.99</camt:Amt>
+        <camt:CdtDbtInd>DBIT</camt:CdtDbtInd>
+        <camt:Sts><camt:Cd>BOOK</camt:Cd></camt:Sts>
+        <camt:BookgDt><camt:Dt>2026-01-31</camt:Dt></camt:BookgDt>
+        <camt:AcctSvcrRef>USFEE001</camt:AcctSvcrRef>
+        <camt:AddtlNtryInf>Account fee</camt:AddtlNtryInf>
+      </camt:Ntry>
+    </camt:Stmt>
+  </camt:BkToCstmrStmt>
+</camt:Document>
